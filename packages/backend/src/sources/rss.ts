@@ -1,6 +1,7 @@
 // RSS 2.0 / Atom / RDF feeds.
 import { readPublicationDate } from "./dates.ts";
 import { XMLParser } from "fast-xml-parser";
+import * as cheerio from "cheerio";
 import { languageHeaders, requireOk } from "../lib/http-fetch.ts";
 import { fetchListing } from "./listing-fetch.ts";
 import { collapseWhitespace, escapeXml, stripTags } from "../lib/text.ts";
@@ -109,6 +110,29 @@ const TEASER_MARKS = [
   /\[\s*(?:…|\.\.\.)\s*\]\s*$/,
 ];
 
+/**
+ * The closing notice a publishing platform appends to the copy it ships: "The post <title> appeared first on
+ * <site>.". It names the platform, repeats the headline, and ends the feed's own text, so it is not kept as
+ * article text. Only a trailing one with that lead goes: a story that mentions the phrase keeps its words.
+ */
+const CLOSING_NOTICE = /\s*The (?:post|article)\b[\s\S]{0,300}?\bappeared first on\b[\s\S]{0,80}?\.\s*$/i;
+
+function withoutNoticeText(text: string): string {
+  return collapseWhitespace(text.replace(CLOSING_NOTICE, ""));
+}
+
+/** The notice as its own last block: dropped whole, so no half sentence or dangling link is left behind. */
+function withoutNoticeBlock(html: string): string {
+  const $ = cheerio.load(html, null, false);
+  const blocks = $.root().children().toArray().filter((el) => el.type === "tag");
+  if (blocks.length < 2) return html;
+  const last = $(blocks[blocks.length - 1]!);
+  if (!CLOSING_NOTICE.test(` ${last.text()}`)) return html;
+  last.remove();
+  const kept = $.html();
+  return kept.trim() ? kept : html;
+}
+
 export function isTeaser(text: string): boolean {
   const t = text.trim();
   return t.length < TEASER_BELOW && TEASER_MARKS.some((m) => m.test(t));
@@ -121,11 +145,17 @@ export function isTeaser(text: string): boolean {
  * declares its summary to be the body.
  */
 function feedText(bodyHtml: string | null, summaryText: string | null, source: SourceRow, hasPage = true, plainBody: string | null = null): Pick<Candidate, "excerpt" | "bodyHtml" | "bodyText" | "bodyStatus"> {
-  const bodyText = bodyHtml ? collapseWhitespace(plainBody ?? stripTags(bodyHtml)) : null;
-  const teaser = !!bodyText && readsWhole(source) && isTeaser(bodyText);
-  const excerpt = summaryText !== null ? collapseWhitespace(summaryText).slice(0, 2000) : teaser ? collapseWhitespace(bodyText!) : null;
+  // The teaser test reads the text as the feed shipped it: a notice is a teaser mark, and stripping it must not
+  // turn a short teaser into a body a source declared whole.
+  const rawText = bodyHtml ? collapseWhitespace(plainBody ?? stripTags(bodyHtml)) : null;
+  const teaser = !!rawText && readsWhole(source) && isTeaser(rawText);
+  const html = bodyHtml ? withoutNoticeBlock(bodyHtml) : null;
+  const bodyText = html ? withoutNoticeText(collapseWhitespace(plainBody ?? stripTags(html))) : null;
+  const summary = summaryText === null ? null : withoutNoticeText(collapseWhitespace(summaryText)) || null;
+  // A feed that ships nothing but the notice leaves no teaser text to stand in, so there is no excerpt either.
+  const excerpt = summary !== null ? summary.slice(0, 2000) : teaser ? bodyText || null : null;
   return !source.config.detail?.bodyUrlSuffix && bodyText && (bodyText.length > 280 || source.config.summaryIsBody === true) && !teaser
-    ? { excerpt, bodyHtml, bodyText, bodyStatus: "ok" }
+    ? { excerpt, bodyHtml: html, bodyText, bodyStatus: "ok" }
     : { excerpt, bodyHtml: null, bodyText: null, bodyStatus: hasPage ? "pending" : "none" };
 }
 

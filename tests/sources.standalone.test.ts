@@ -34,6 +34,27 @@ const pages: Record<string, () => string> = {
     `<content type="html"><![CDATA[<p>${"AMD announced today that it is acquiring World Labs in an all-stock deal. ".repeat(8)}</p><p>Read the full story at Example News.</p>]]></content></entry>` +
     `<entry><title>A whole post</title><link rel="alternate" href="https://example.org/whole"/><published>2026-09-28T10:00:00Z</published>` +
     `<content type="html"><![CDATA[<p>${"The feed carries this post whole, paragraph after paragraph. ".repeat(30)}</p>]]></content></entry></feed>`,
+  // A site whose feed appends its own closing notice, "The post <title> appeared first on <site>.", to every post.
+  "/trailer.xml": () => {
+    const notice = `<p>The post <a href="https://example.org/trailer/1">How a model reads a clock</a> appeared first on <a href="https://example.org/">Example Blog</a>.</p>`;
+    return `<?xml version="1.0"?><rss version="2.0"><channel><title>Blog</title>` +
+      `<item><title>How a model reads a clock</title><link>https://example.org/trailer/1</link><pubDate>Wed, 25 Nov 2026 09:00:00 GMT</pubDate>` +
+      `<description><![CDATA[<p>${"The benchmark ran on eight cards. ".repeat(4)}</p>${notice}]]></description>` +
+      `<content:encoded><![CDATA[<p>${"The benchmark ran on eight cards, and every run is repeatable. ".repeat(20)}</p>${notice}]]></content:encoded></item>` +
+      `<item><title>A note on clocks</title><link>https://example.org/trailer/2</link><pubDate>Wed, 25 Nov 2026 08:00:00 GMT</pubDate>` +
+      `<description><![CDATA[<p>A note on clocks, and nothing else.</p><p>The post <a href="https://example.org/trailer/2">A note on clocks</a> appeared first on <a href="https://example.org/">Example Blog</a>.</p>]]></description></item>` +
+      `<item><title>A story that mentions the notice</title><link>https://example.org/trailer/3</link><pubDate>Wed, 25 Nov 2026 07:00:00 GMT</pubDate>` +
+      `<content:encoded><![CDATA[<p>${"The relay reached the desk before the release did. ".repeat(30)}</p>` +
+      `<p>Its author said the model appeared first on a competitor's blog, which the archive confirms.</p>` +
+      `<p>It appeared first on a rival site, and the paper says so.</p>]]></content:encoded></item>` +
+      // The notice alone in the body, with no summary beside it: nothing is left to excerpt.
+      `<item><title>Only the notice</title><link>https://example.org/trailer/4</link><pubDate>Wed, 25 Nov 2026 06:00:00 GMT</pubDate>` +
+      `<content:encoded><![CDATA[<p>The post <a href="https://example.org/trailer/4">Only the notice</a> appeared first on <a href="https://example.org/">Example Blog</a>.</p>]]></content:encoded></item>` +
+      // The same sentence up front: only the closing one goes, the story keeps its words.
+      `<item><title>The notice opens</title><link>https://example.org/trailer/5</link><pubDate>Wed, 25 Nov 2026 05:00:00 GMT</pubDate>` +
+      `<content:encoded><![CDATA[<p>The post appeared first on Example Blog.</p>` +
+      `<p>${"The archive keeps every release, and the page explains how. ".repeat(30)}</p>]]></content:encoded></item></channel></rss>`;
+  },
   // A podcast whose feed summary is the whole episode note, in RSS and in Atom.
   "/notes.xml": () =>
     `<?xml version="1.0"?><rss version="2.0"><channel><title>Show</title><item><title>Episode 42</title><link>https://example.org/episodes/42</link>` +
@@ -217,6 +238,30 @@ test("feed text that only teases the article is a summary: the page is fetched b
   const used = await fetchRss({ id: "test-feed", config: { feedUrl: `${site}/teaser.xml` }, participation_mode: "isolated", uses: ["free-tokens"], cursor: null } as never, { force: true });
   assert.equal(used.candidates[0]!.bodyStatus, "pending");
   assert.equal(used.candidates[0]!.bodyText, null);
+});
+
+test("a feed's closing notice is not the article: the excerpt and the body end where the post does", async () => {
+  const read = async (summaryIsBody?: boolean) =>
+    (await fetchRss({ id: "test-feed", config: { feedUrl: `${site}/trailer.xml`, ...(summaryIsBody ? { summaryIsBody } : {}) }, participation_mode: "editorial", cursor: null } as never, { force: true })).candidates;
+  const [whole, note, decoy, onlyNotice, noticeFirst] = await read();
+  assert.ok(whole!.bodyText!.length > 1200, "the article itself is still the body");
+  assert.ok(/repeatable/.test(whole!.bodyText!), whole!.bodyText!);
+  assert.ok(!/appeared first on/.test(whole!.bodyText!), `the body ends with the article: ${whole!.bodyText!.slice(-120)}`);
+  assert.ok(!/appeared first on/.test(whole!.excerpt!), `the excerpt ends with the summary: ${whole!.excerpt}`);
+  assert.ok(!/appeared first on/.test(whole!.bodyHtml!), "the notice's paragraph is not kept in the stored html");
+  assert.equal(note!.excerpt, "A note on clocks, and nothing else.");
+  // The notice is a teaser mark: stripping it must not turn a teaser into a body a site declared whole.
+  const declared = (await read(true))[1]!;
+  assert.equal(declared.bodyStatus, "pending", "the notice still marks a teaser, so the page is fetched");
+  assert.equal(declared.bodyText, null);
+  // A story that mentions the phrase in passing keeps its paragraphs.
+  assert.ok(/competitor's blog/.test(decoy!.bodyText!), decoy!.bodyText!);
+  assert.ok(/appeared first on a rival site/.test(decoy!.bodyText!), "only the closing notice, the one its own lead marks, goes");
+  // Nothing but the notice is nothing to excerpt: the entry falls back to its page like any bare feed item.
+  assert.deepEqual([onlyNotice!.bodyStatus, onlyNotice!.bodyText, onlyNotice!.excerpt], ["pending", null, null], "a feed of nothing but the notice leaves no excerpt");
+  // The same sentence ahead of the story is the story's own words and stays.
+  assert.ok(/^The post appeared first on Example Blog\./.test(noticeFirst!.bodyText!), noticeFirst!.bodyText!.slice(0, 80));
+  assert.ok(/The archive keeps every release/.test(noticeFirst!.bodyText!), noticeFirst!.bodyText!);
 });
 
 test("a source that declares its feed summary the body keeps a short one, in RSS and Atom; a teaser is still a summary", async () => {

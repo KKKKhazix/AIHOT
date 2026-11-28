@@ -152,7 +152,7 @@ export default function FeedbackPage() {
   const navigate = useNavigate();
   const hydrated = useHydrated();
   const guide = hydrated && locale === "zh" ? guideFor(navigation) : null;
-  const [draft, setDraft] = useState<Draft>({ content: "", email: "", pageUrl: params.get("from") ?? "" });
+  const [draft, setDraft] = useState<Draft>({ content: "", email: "", pageUrl: "" });
   const [shot, setShot] = useState<{ file: File; url: string } | null>(null);
   const [state, setState] = useState<{ kind: "idle" | "sending" | "done" | "error"; message?: string; id?: number }>({ kind: "idle" });
   const [dragging, setDragging] = useState(false);
@@ -165,8 +165,9 @@ export default function FeedbackPage() {
     prefilled.current = signedInEmail();
     // The page the reader was on before coming here (tracked across in-site navigation, "更多" skipped);
     // a document the browser opened fresh falls back to its referrer.
-    const before = params.get("from") ? null : (lastPage() ?? (document.referrer.startsWith(location.origin) ? document.referrer : null));
-    const from = before ? new URL(before, location.origin).href : null;
+    const explicit = params.get("from");
+    const before = explicit ? null : (lastPage() ?? (document.referrer.startsWith(location.origin) ? document.referrer : null));
+    const from = explicit || (before ? new URL(before, location.origin).href : null);
     // What was just typed comes before an older draft; the email kept with that draft stays. It is taken once:
     // from here it is this page's draft, and a reload brings back what the reader has written since.
     const carried = carriedText(navigation);

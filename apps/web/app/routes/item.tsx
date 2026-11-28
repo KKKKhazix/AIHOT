@@ -45,8 +45,8 @@ export { pageHeaders as headers } from "../lib/api.server";
 
 const PosterSheet = lazy(() => import("../features/item/PosterSheet"));
 
-export function loader({ params, request }: Route.LoaderArgs) {
-  return loadItemPage(request, params.id, "default");
+export function loader({ params, request, pattern }: Route.LoaderArgs) {
+  return loadItemPage(request, params.id, pattern.endsWith("/original") ? "original" : "default");
 }
 
 type Loaded = { item: SiteItemDetail; followups: StoryFollowupsResponse | null };
@@ -60,7 +60,7 @@ const reuse = pageReuse<typeof loader>();
 export const { shouldRevalidate } = reuse;
 export async function clientLoader(args: ClientLoaderFunctionArgs) {
   const { params } = args;
-  const preview = isPhone() && params.id ? takePreview(params.id) : null;
+  const preview = isPhone() && params.id && !args.pattern.endsWith("/original") ? takePreview(params.id) : null;
   if (!preview) return reuse.clientLoader(args);
   return { item: null, preview, detail: reuse.clientLoader(args) } satisfies Preview;
 }

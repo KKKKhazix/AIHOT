@@ -17,7 +17,7 @@ export const READER_PAGES: readonly ReaderPage[] = [
   { path: "all/search-busy", file: "routes/search-busy.tsx", id: "all-search-busy" },
   { path: "search-busy", file: "routes/search-busy.tsx", id: "search-busy" },
   { path: "items/:id", file: "routes/item.tsx" },
-  { path: "items/:id/original", file: "routes/item-original.tsx", id: "item-original" },
+  { path: "items/:id/original", file: "routes/item.tsx", id: "item-original" },
   { path: "hot", file: "routes/hot.tsx" },
   { path: "story/:publicId", file: "routes/story.tsx" },
   { path: "daily", file: "routes/report-latest.tsx", id: "daily-latest" },

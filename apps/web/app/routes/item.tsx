@@ -12,6 +12,7 @@ import { linkMentions } from "@aihot/contracts/mentions";
 import { loadItemPage } from "../features/item/page.server";
 import { pageReuse } from "../lib/page-reuse";
 import { articleLd, breadcrumbLd, pageMeta, siteUrl, titled } from "../lib/seo";
+import { useHydrated } from "../lib/hydration";
 import { fullDateTime, timeAgo } from "../lib/format";
 import { markRead } from "../lib/local-state";
 import { copyText } from "../lib/clipboard";
@@ -237,6 +238,7 @@ function ItemView({ item, followups, arrived = false }: Loaded & { arrived?: boo
   const byline = isX ? null : bylineOf(item.author, item.source.name);
   // Without a reliable date from the original, the time shown is when it was collected, labelled as such.
   const shownAt = item.publishedAt ?? item.discoveredAt;
+  const relative = useHydrated() ? timeAgo(shownAt, undefined, locale) : null;
   const timeLabel = item.publishedAt ? t("发布时间", "Published") : t("收录时间", "Added");
   const summaryOnly = item.readingMode === "summary-only";
   const showOutline = item.outline.length >= 3;
@@ -338,8 +340,8 @@ function ItemView({ item, followups, arrived = false }: Loaded & { arrived?: boo
       <time dateTime={shownAt} className="mono mt-0.5 block text-ui-caption-lg text-ink-2">
         {fullDateTime(shownAt)}
       </time>
-      <div className="mt-0.5 text-ui-caption text-ink-4 empty:hidden" suppressHydrationWarning>
-        {timeAgo(shownAt, undefined, locale)}
+      <div className="mt-0.5 text-ui-caption text-ink-4 empty:hidden">
+        {relative}
       </div>
     </RailSection>
   );
@@ -435,7 +437,7 @@ function ItemView({ item, followups, arrived = false }: Loaded & { arrived?: boo
             <span>·</span>
             {!item.publishedAt && <span>{t("收录时间", "Added")}</span>}
             <time dateTime={shownAt} className="mono">{fullDateTime(shownAt)}</time>
-            <span className="empty:hidden" suppressHydrationWarning>{timeAgo(shownAt, undefined, locale) && `· ${timeAgo(shownAt, undefined, locale)}`}</span>
+            <span className="empty:hidden">{relative && `· ${relative}`}</span>
             {item.selected && (
               <span className="ml-1 side:hidden">
                 {item.sameEvent ? <SameEventBadge /> : <SelectedBadge />}

@@ -209,7 +209,7 @@ export function ApiPanel(props: AgentPanelProps) {
   return (
     <>
       <PanelHead label={`REST API · ${V}`} title={t("匿名 GET，拿来就能用", "Anonymous GET, ready to use")}>
-        {t(<>不用 token；浏览器跨域、curl 和各语言默认的 HTTP 客户端都能直接调。路径是 /api/v1，字段和错误码以 <a href="/openapi-v1.json" className={link}>OpenAPI</a> 为准。</>, <>No token needed: call it straight from a browser (cross-origin works), curl or any language's standard HTTP client. The path is /api/v1, and the <a href="/openapi-v1.json" className={link}>OpenAPI</a> definition is the reference for fields and error codes.{ENGLISH ? " Add lang=en for titles, summaries and page links in English." : ""}</>)}
+        {t(<>不用 token；浏览器跨域、curl 和各语言的 HTTP 客户端都能直接调。路径是 /api/v1，字段和错误码以 <a href="/openapi-v1.json" className={link}>OpenAPI</a> 为准。</>, <>No token needed: call it straight from a browser (cross-origin works), curl or any language's HTTP client. The path is /api/v1, and the <a href="/openapi-v1.json" className={link}>OpenAPI</a> definition is the reference for fields and error codes.{ENGLISH ? " Add lang=en for titles, summaries and page links in English." : ""}</>)}
       </PanelHead>
       <CodeBlock className="mt-6" title={t("第一个请求", "Your first request")} lang="bash" code={`${curl} '${items}'`} />
 

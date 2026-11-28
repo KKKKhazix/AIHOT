@@ -252,7 +252,11 @@ test("an unchanged shared page answers revalidation with an empty 304; a changed
     const missing = await fetch(origin + pathname);
     assert.equal(missing.status, 404, pathname);
     assert.equal(missing.headers.get("ETag"), null, `${pathname}: only shared successful pages carry a fingerprint`);
-    await missing.text();
+    const body = await missing.text();
+    if (pathname === "/items/missing") {
+      assert.match(body, /文章不存在/);
+      assert.doesNotMatch(body, /<script|modulepreload|stylesheet|api\/site\/track/i);
+    }
   }
 });
 

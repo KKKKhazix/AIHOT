@@ -52,7 +52,7 @@ const pages: Record<string, () => string> = {
       `<content:encoded><![CDATA[<p>The post <a href="https://example.org/trailer/4">Only the notice</a> appeared first on <a href="https://example.org/">Example Blog</a>.</p>]]></content:encoded></item>` +
       // The same sentence up front: only the closing one goes, the story keeps its words.
       `<item><title>The notice opens</title><link>https://example.org/trailer/5</link><pubDate>Wed, 25 Nov 2026 05:00:00 GMT</pubDate>` +
-      `<content:encoded><![CDATA[<p>The post appeared first on Example Blog.</p>` +
+      `<content:encoded><![CDATA[<p>The post The notice opens appeared first on Example Blog.</p>` +
       `<p>${"The archive keeps every release, and the page explains how. ".repeat(30)}</p>]]></content:encoded></item>` +
       // The story's own "the post" ahead of the notice: only the notice goes.
       `<item><title>Numbers</title><link>https://example.org/trailer/6</link><pubDate>Wed, 25 Nov 2026 04:00:00 GMT</pubDate>` +
@@ -80,10 +80,17 @@ const pages: Record<string, () => string> = {
       // The notice quoted by the author, with more said after the quote: nothing goes.
       `<item><title>Quoted</title><link>https://example.org/trailer/13</link><pubDate>Wed, 25 Nov 2026 00:05:00 GMT</pubDate>` +
       `<description>“The post Quoted appeared first on Example Blog.” We verified the numbers.</description></item>` +
+      `<item><title>Confirmed</title><link>https://example.org/trailer/15</link><pubDate>Wed, 25 Nov 2026 00:04:00 GMT</pubDate>` +
+      `<description>“The post Confirmed appeared first on Example Blog,” the editor confirmed.</description></item>` +
       // The story's picture shares the notice's paragraph: the paragraph stays, the text drops the notice.
       `<item><title>Pictured</title><link>https://example.org/trailer/14</link><pubDate>Wed, 25 Nov 2026 00:01:00 GMT</pubDate>` +
       `<content:encoded><![CDATA[<p>${"The chart sums up every run of the week. ".repeat(40)}</p>` +
-      `<p><img src="https://example.org/chart.png"> The post <a href="https://example.org/trailer/14">Pictured</a> appeared first on <a href="https://example.org/">Example Blog</a>.</p>]]></content:encoded></item></channel></rss>`;
+      `<p><img src="https://example.org/chart.png"> The post <a href="https://example.org/trailer/14">Pictured</a> appeared first on <a href="https://example.org/">Example Blog</a>.</p>]]></content:encoded></item>` +
+      // The author's note after the notice's paragraph, outside any block (the body's sanitizer makes it a paragraph of
+      // its own): the notice is not at the end, so it stays.
+      `<item><title>Noted</title><link>https://example.org/trailer/16</link><pubDate>Wed, 25 Nov 2026 00:00:30 GMT</pubDate>` +
+      `<content:encoded><![CDATA[<p>${"The note follows the last run of the week. ".repeat(40)}</p>` +
+      `<p>The post <a href="https://example.org/trailer/16">Noted</a> appeared first on <a href="https://example.org/">Example Blog</a>.</p> Editor's note: figures updated Monday.]]></content:encoded></item></channel></rss>`;
   },
   // A podcast whose feed summary is the whole episode note, in RSS and in Atom.
   "/notes.xml": () =>
@@ -273,7 +280,7 @@ test("feed text that only teases the article is a summary: the page is fetched b
 test("a feed's closing notice is not the article: the excerpt and the body end where the post does", async () => {
   const read = async (summaryIsBody?: boolean) =>
     (await fetchRss({ id: "test-feed", config: { feedUrl: `${site}/trailer.xml`, ...(summaryIsBody ? { summaryIsBody } : {}) }, participation_mode: "editorial", cursor: null } as never, { force: true })).candidates;
-  const [whole, note, decoy, onlyNotice, noticeFirst, ownWords, sharedBlock, after, correction, checked, twice, ownLead, quoted, pictured] = await read();
+  const [whole, note, decoy, onlyNotice, noticeFirst, ownWords, sharedBlock, after, correction, checked, twice, ownLead, quoted, confirmed, pictured, noted] = await read();
   assert.ok(whole!.bodyText!.length > 1200, "the article itself is still the body");
   assert.ok(/repeatable/.test(whole!.bodyText!), whole!.bodyText!);
   assert.ok(!/appeared first on/.test(whole!.bodyText!), `the body ends with the article: ${whole!.bodyText!.slice(-120)}`);
@@ -290,7 +297,7 @@ test("a feed's closing notice is not the article: the excerpt and the body end w
   // Nothing but the notice is nothing to excerpt: the entry falls back to its page like any bare feed item.
   assert.deepEqual([onlyNotice!.bodyStatus, onlyNotice!.bodyText, onlyNotice!.excerpt], ["pending", null, null], "a feed of nothing but the notice leaves no excerpt");
   // The same sentence ahead of the story is the story's own words and stays.
-  assert.ok(/^The post appeared first on Example Blog\./.test(noticeFirst!.bodyText!), noticeFirst!.bodyText!.slice(0, 80));
+  assert.ok(/^The post The notice opens appeared first on Example Blog\./.test(noticeFirst!.bodyText!), noticeFirst!.bodyText!.slice(0, 80));
   assert.ok(/The archive keeps every release/.test(noticeFirst!.bodyText!), noticeFirst!.bodyText!);
   // The story saying "the post" before the notice keeps that sentence.
   assert.equal(ownWords!.excerpt, "The team said so in the post, and the numbers back it.");
@@ -307,8 +314,10 @@ test("a feed's closing notice is not the article: the excerpt and the body end w
   assert.ok(/our website/.test(twice!.bodyHtml!) && !/Example Blog/.test(twice!.bodyHtml!), twice!.bodyHtml!.slice(-160));
   assert.equal(ownLead!.excerpt, "A short look back.");
   assert.equal(quoted!.excerpt, "“The post Quoted appeared first on Example Blog.” We verified the numbers.");
+  assert.equal(confirmed!.excerpt, "“The post Confirmed appeared first on Example Blog,” the editor confirmed.");
   assert.ok(/chart\.png/.test(pictured!.bodyHtml!), "the picture beside the notice is kept");
   assert.ok(!/appeared first on/.test(pictured!.bodyText!), pictured!.bodyText!.slice(-80));
+  assert.ok(/Noted appeared first on Example Blog ?\. Editor's note: figures updated Monday\.$/.test(noted!.bodyText!), noted!.bodyText!.slice(-120));
 });
 
 test("a source that declares its feed summary the body keeps a short one, in RSS and Atom; a teaser is still a summary", async () => {

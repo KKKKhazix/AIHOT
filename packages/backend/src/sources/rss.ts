@@ -114,12 +114,12 @@ const TEASER_MARKS = [
  * The closing notice a publishing platform appends to the copy it ships: "The post <title> appeared first on
  * <site>.". It names the platform, repeats the entry's own headline, and ends the feed's text, so it is not kept as
  * article text. Only that sentence at the very end goes: the headline must be the entry's, and the site name runs to
- * the final full stop without crossing the end of another sentence (a closing quote or bracket may follow its mark),
- * so a story that mentions the phrase, quotes it, or says more after it, keeps its words.
+ * the final full stop without crossing the end of another sentence (a closing quote or bracket may follow its mark)
+ * or a double quote, so a story that mentions the phrase, quotes it, or says more after it, keeps its words.
  */
 function closingNotice(title: string): RegExp {
   const headline = title.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s+");
-  return new RegExp(`\\s*\\bThe (?:post|article)\\s+${headline}\\s+appeared first on\\s+(?:(?![.!?]["'”’)\\]]*\\s)[\\s\\S]){1,80}?\\.\\s*$`);
+  return new RegExp(`\\s*\\bThe (?:post|article)\\s+${headline}\\s+appeared first on\\s+(?:(?![.!?]["'”’)\\]]*\\s)[^"“”]){1,80}?\\.\\s*$`);
 }
 
 function withoutNotice(text: string, notice: RegExp): string {

@@ -112,26 +112,28 @@ const TEASER_MARKS = [
 
 /**
  * The closing notice a publishing platform appends to the copy it ships: "The post <title> appeared first on
- * <site>.". It names the platform, repeats the headline, and ends the feed's own text, so it is not kept as
- * article text. Only a trailing one with that lead goes: a story that mentions the phrase keeps its words. The lead is
- * matched as the platform writes it and from its last occurrence, so "… in the post. The post X appeared first on Y."
- * keeps the sentence before the notice. The site name ends at the first full stop that ends a sentence (a dot inside a
- * name, as in a domain, does not), so text after the notice is not taken with it.
+ * <site>.". It names the platform, repeats the entry's own headline, and ends the feed's text, so it is not kept as
+ * article text. Only that sentence at the very end goes: the headline must be the entry's, and the site name runs to
+ * the final full stop without crossing the end of another sentence, so a story that mentions the phrase, or says more
+ * after it, keeps its words.
  */
-const CLOSING_NOTICE = /\s*\bThe (?:post|article)\b(?:(?!\bThe (?:post|article)\b)[\s\S]){0,300}?\bappeared first on\b(?:[^.]|\.(?!\s)){0,80}?\.\s*$/;
+function closingNotice(title: string): RegExp {
+  const headline = title.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s+");
+  return new RegExp(`\\s*\\bThe (?:post|article)\\s+${headline}\\s+appeared first on\\s+(?:(?![.!?]\\s)[\\s\\S]){1,80}?\\.\\s*$`);
+}
 
-function withoutNoticeText(text: string): string {
-  return collapseWhitespace(text.replace(CLOSING_NOTICE, ""));
+function withoutNotice(text: string, notice: RegExp): string {
+  return collapseWhitespace(text.replace(notice, ""));
 }
 
 /** The notice as its own last block: dropped whole, so no half sentence or dangling link is left behind. A last block
  * that also carries the story's own words is kept, and only the text drops the notice. */
-function withoutNoticeBlock(html: string): string {
+function withoutNoticeBlock(html: string, notice: RegExp): string {
   const $ = cheerio.load(html, null, false);
   const blocks = $.root().children().toArray().filter((el) => el.type === "tag");
   if (blocks.length < 2) return html;
   const last = $(blocks[blocks.length - 1]!);
-  if (!CLOSING_NOTICE.test(` ${last.text()}`) || withoutNoticeText(last.text())) return html;
+  if (!notice.test(last.text()) || withoutNotice(last.text(), notice)) return html;
   last.remove();
   const kept = $.html();
   return kept.trim() ? kept : html;
@@ -148,14 +150,17 @@ export function isTeaser(text: string): boolean {
  * page; an entry without a page has none. A short text is taken for a summary, unless the source
  * declares its summary to be the body.
  */
-function feedText(bodyHtml: string | null, summaryText: string | null, source: SourceRow, hasPage = true, plainBody: string | null = null): Pick<Candidate, "excerpt" | "bodyHtml" | "bodyText" | "bodyStatus"> {
+function feedText(title: string, bodyHtml: string | null, summaryText: string | null, source: SourceRow, hasPage = true, plainBody: string | null = null): Pick<Candidate, "excerpt" | "bodyHtml" | "bodyText" | "bodyStatus"> {
   // The teaser test reads the text as the feed shipped it: a notice is a teaser mark, and stripping it must not
   // turn a short teaser into a body a source declared whole.
   const rawText = bodyHtml ? collapseWhitespace(plainBody ?? stripTags(bodyHtml)) : null;
   const teaser = !!rawText && readsWhole(source) && isTeaser(rawText);
-  const html = bodyHtml ? withoutNoticeBlock(bodyHtml) : null;
-  const bodyText = html ? withoutNoticeText(collapseWhitespace(plainBody ?? stripTags(html))) : null;
-  const summary = summaryText === null ? null : withoutNoticeText(collapseWhitespace(summaryText)) || null;
+  const notice = closingNotice(title);
+  const html = bodyHtml ? withoutNoticeBlock(bodyHtml, notice) : null;
+  // Each text is cleaned once, from what the feed shipped: text read from html that already lost its notice block is
+  // not cleaned again, so the story's own last sentence cannot pass for a second notice.
+  const bodyText = rawText === null ? null : plainBody === null && html !== bodyHtml ? collapseWhitespace(stripTags(html!)) : withoutNotice(rawText, notice);
+  const summary = summaryText === null ? null : withoutNotice(collapseWhitespace(summaryText), notice) || null;
   // A feed that ships nothing but the notice leaves no teaser text to stand in, so there is no excerpt either.
   const excerpt = summary !== null ? summary.slice(0, 2000) : teaser ? bodyText || null : null;
   return !source.config.detail?.bodyUrlSuffix && bodyText && (bodyText.length > 280 || source.config.summaryIsBody === true) && !teaser
@@ -241,7 +246,7 @@ export async function fetchRss(source: SourceRow, opts: { force?: boolean } = {}
         title,
         author: text(it["dc:creator"]) || text(it.author) || null,
         ...readPublicationDate((text(it.pubDate) || text(it["dc:date"]) || text(it.published)).replace(/星期[一二三四五六日天]/, ""), source.config.publishedAtUtcOffset),
-        ...feedText(bodyHtml, description ? stripTags(description) : null, source, !mediaFile && !video),
+        ...feedText(title, bodyHtml, description ? stripTags(description) : null, source, !mediaFile && !video),
         ...(videoExcerpt ? { excerpt: videoExcerpt } : {}),
         media: media.slice(0, 6),
         categories: arr(it.category).map((c) => text(c)).filter(Boolean),
@@ -274,7 +279,7 @@ export async function fetchRss(source: SourceRow, opts: { force?: boolean } = {}
         // Atom updated describes a revision, not the original publication.
         ...readPublicationDate(text(e.published), source.config.publishedAtUtcOffset),
         sourceUpdatedAt: parseDate(text(e.updated)),
-        ...feedText(bodyHtml, summary, source, !video, plainBody),
+        ...feedText(title, bodyHtml, summary, source, !video, plainBody),
         ...(videoExcerpt ? { excerpt: videoExcerpt } : {}),
         media: bodyHtml ? imagesFrom(bodyHtml, entryUrl) : [],
         categories: arr(e.category).map((c: any) => c?.["@term"] ?? text(c)).filter(Boolean),

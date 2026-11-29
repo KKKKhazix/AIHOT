@@ -63,7 +63,20 @@ const pages: Record<string, () => string> = {
       `<p>Accuracy fell to 71%. The post <a href="https://example.org/trailer/7">Results</a> appeared first on <a href="https://example.org/">Example Blog</a>.</p>]]></content:encoded></item>` +
       // A sentence after the notice: the notice is not the end, so nothing goes.
       `<item><title>Verified</title><link>https://example.org/trailer/8</link><pubDate>Wed, 25 Nov 2026 02:00:00 GMT</pubDate>` +
-      `<description>The post appeared first on Example Blog. We independently verified the result.</description></item></channel></rss>`;
+      `<description>The post appeared first on Example Blog. We independently verified the result.</description></item>` +
+      // The author's own sentences that only look like a notice: another sentence ahead of "appeared first on", or
+      // more words after the site name.
+      `<item><title>A correction</title><link>https://example.org/trailer/9</link><pubDate>Wed, 25 Nov 2026 01:00:00 GMT</pubDate>` +
+      `<description>The article explains the result. A correction appeared first on Friday.</description></item>` +
+      `<item><title>Checked</title><link>https://example.org/trailer/10</link><pubDate>Wed, 25 Nov 2026 00:30:00 GMT</pubDate>` +
+      `<description>The post Checked appeared first on Yahoo! We verified the numbers.</description></item>` +
+      // The story ends on a sentence of the notice's shape, and the platform's notice follows: only the notice goes.
+      `<item><title>Twice</title><link>https://example.org/trailer/11</link><pubDate>Wed, 25 Nov 2026 00:20:00 GMT</pubDate>` +
+      `<content:encoded><![CDATA[<p>${"The archive lists every edition it keeps. ".repeat(40)}</p><p>The article appeared first on our website.</p>` +
+      `<p>The post <a href="https://example.org/trailer/11">Twice</a> appeared first on <a href="https://example.org/">Example Blog</a>.</p>]]></content:encoded></item>` +
+      // A headline that itself opens with "The article": the whole notice goes, not half of it.
+      `<item><title>The article that changed AI</title><link>https://example.org/trailer/12</link><pubDate>Wed, 25 Nov 2026 00:10:00 GMT</pubDate>` +
+      `<description>A short look back. The post The article that changed AI appeared first on Example Blog.</description></item></channel></rss>`;
   },
   // A podcast whose feed summary is the whole episode note, in RSS and in Atom.
   "/notes.xml": () =>
@@ -253,7 +266,7 @@ test("feed text that only teases the article is a summary: the page is fetched b
 test("a feed's closing notice is not the article: the excerpt and the body end where the post does", async () => {
   const read = async (summaryIsBody?: boolean) =>
     (await fetchRss({ id: "test-feed", config: { feedUrl: `${site}/trailer.xml`, ...(summaryIsBody ? { summaryIsBody } : {}) }, participation_mode: "editorial", cursor: null } as never, { force: true })).candidates;
-  const [whole, note, decoy, onlyNotice, noticeFirst, ownWords, sharedBlock, after] = await read();
+  const [whole, note, decoy, onlyNotice, noticeFirst, ownWords, sharedBlock, after, correction, checked, twice, ownLead] = await read();
   assert.ok(whole!.bodyText!.length > 1200, "the article itself is still the body");
   assert.ok(/repeatable/.test(whole!.bodyText!), whole!.bodyText!);
   assert.ok(!/appeared first on/.test(whole!.bodyText!), `the body ends with the article: ${whole!.bodyText!.slice(-120)}`);
@@ -279,6 +292,13 @@ test("a feed's closing notice is not the article: the excerpt and the body end w
   assert.ok(/Accuracy fell to 71%/.test(sharedBlock!.bodyHtml!), "the shared paragraph is kept in the html");
   // A full stop that ends a sentence ends the site name: what follows is not the notice's.
   assert.equal(after!.excerpt, "The post appeared first on Example Blog. We independently verified the result.");
+  // Only the entry's own headline makes the notice, and the site name does not run into another sentence.
+  assert.equal(correction!.excerpt, "The article explains the result. A correction appeared first on Friday.");
+  assert.equal(checked!.excerpt, "The post Checked appeared first on Yahoo! We verified the numbers.");
+  // The body is cleaned once: the story's last sentence stays in the text as in the html.
+  assert.ok(/The article appeared first on our website\.$/.test(twice!.bodyText!), twice!.bodyText!.slice(-80));
+  assert.ok(/our website/.test(twice!.bodyHtml!) && !/Example Blog/.test(twice!.bodyHtml!), twice!.bodyHtml!.slice(-160));
+  assert.equal(ownLead!.excerpt, "A short look back.");
 });
 
 test("a source that declares its feed summary the body keeps a short one, in RSS and Atom; a teaser is still a summary", async () => {

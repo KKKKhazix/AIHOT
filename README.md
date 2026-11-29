@@ -172,6 +172,11 @@ docker compose up -d --build
 
 发现 Bug 或有明确的功能建议，可以 [提交 Issue](https://github.com/KKKKhazix/AIHOT/issues/new/choose)。准备改代码前，先看 [贡献说明](CONTRIBUTING.md)；安全漏洞请走 [私密报告入口](SECURITY.md)。
 
+## 用 AIHOT 搭建的站点
+
+- [链小知](https://lianxiaozhi.com/) — 区块链行业的精选日报与链上工具查询站（中文）。
+
+
 ## 最后
 
 AIHOT 曾经只是我无数个深夜里，一个很小、很小的念头。

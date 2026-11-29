@@ -31,8 +31,10 @@ export function truncate(s: string, max: number, ellipsis = "…"): string {
  * title such as `title="Platforms > Xbox"` must not end the tag there and leak the
  * rest of it into the text.
  * This follows the small part of the HTML tokenizer needed here: an equals sign
- * starts a quoted value only after an attribute name. Comments, doctypes and
- * `< a>` keep the old first-`>` behavior because they are not element tags here.
+ * starts a quoted value only after an attribute name. A comment ends at its own
+ * close (`-->` or `--!>`), so a tag inside it does not cut it short; an unfinished
+ * comment, a doctype and `< a>` keep the old first-`>` behavior because they are
+ * not element tags here.
  */
 export function stripTagMarkup(html: string, replacement = " "): string {
   let out = "";
@@ -45,6 +47,13 @@ export function stripTagMarkup(html: string, replacement = " "): string {
     const firstEnd = html.indexOf(">", start + 1);
     if (firstEnd < 0) return out + html.slice(start);
     let end = firstEnd;
+    // A comment ends at its own close: a tag it carries has a `>` before the `--`, and stopping there leaves the tail as text.
+    if (html.startsWith("<!--", start)) {
+      const close = html.indexOf("-->", start + 4);
+      const bangClose = html.indexOf("--!>", start + 4);
+      const commentEnd = close < 0 ? bangClose : bangClose < 0 ? close : Math.min(close, bangClose);
+      if (commentEnd >= 0) end = commentEnd === close ? close + 2 : commentEnd + 3;
+    }
     // Only element attributes need quote handling; other markup keeps its existing behavior.
     if (/^<\/?[a-z]/i.test(html.slice(start, start + 3))) {
       let quote = "";

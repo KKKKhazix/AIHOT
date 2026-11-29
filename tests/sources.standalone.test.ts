@@ -451,6 +451,16 @@ test("a page of several megabytes is read directly, keeping its tables", async (
   assert.match(body?.html ?? "", /<table>.*LiveClaw.*45\.60.*<\/table>/s);
 });
 
+test("without a Jina key a page that cannot be read is no body, not a thrown error", async () => {
+  const key = process.env.JINA_API_KEY;
+  delete process.env.JINA_API_KEY;
+  try {
+    assert.equal(await extractFromUrl(`${site}/unreadable`, "article:fixture"), null);
+  } finally {
+    if (key !== undefined) process.env.JINA_API_KEY = key;
+  }
+});
+
 test("a source's language is an Accept-Language value, refused by kinds that read no pages", () => {
   for (const kind of ["rss", "web_list", "json_list"] as const) {
     assert.deepEqual(unsupportedConfig(kind, { acceptLanguage: "en-US,en;q=0.9" }), [], kind);

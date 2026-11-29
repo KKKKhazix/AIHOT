@@ -28,6 +28,16 @@ test("stripTags keeps existing comment handling without swallowing following tex
   }
 });
 
+test("a comment that holds a tag ends at its own close, and its tail is not text", () => {
+  // A feed escapes the markup it means to keep out of the page: the comment carries an image, so its body has a `>`.
+  assert.equal(stripTags('<!-- <img src="a"> -->hello'), "hello");
+  assert.equal(stripTags('<p>x</p><!-- <img src="a"> --><p>y</p>'), "x y");
+  // A comment that never closes keeps the old first-`>` behavior, so its tail still shows.
+  assert.equal(stripTags("a<!-- b > c"), "a c");
+  // The other close a comment may carry: `--!>` ends it too, even with a tag before it.
+  assert.equal(stripTags("<!-- a > b --!>tail"), "tail");
+});
+
 test("stripTags preserves existing spacing, entities, and hidden-content handling", () => {
   assert.equal(stripTags("<p>one</p><p>two</p>"), "one two");
   assert.equal(stripTags("a<br>b"), "a b");

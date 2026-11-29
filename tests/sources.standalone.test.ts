@@ -56,7 +56,14 @@ const pages: Record<string, () => string> = {
       `<p>${"The archive keeps every release, and the page explains how. ".repeat(30)}</p>]]></content:encoded></item>` +
       // The story's own "the post" ahead of the notice: only the notice goes.
       `<item><title>Numbers</title><link>https://example.org/trailer/6</link><pubDate>Wed, 25 Nov 2026 04:00:00 GMT</pubDate>` +
-      `<description><![CDATA[<p>The team said so in the post, and the numbers back it.</p><p>The post <a href="https://example.org/trailer/6">Numbers</a> appeared first on <a href="https://example.org/">Example Blog</a>.</p>]]></description></item></channel></rss>`;
+      `<description><![CDATA[<p>The team said so in the post, and the numbers back it.</p><p>The post <a href="https://example.org/trailer/6">Numbers</a> appeared first on <a href="https://example.org/">Example Blog</a>.</p>]]></description></item>` +
+      // The story's last words share the notice's paragraph: they stay in the body and the html.
+      `<item><title>Results</title><link>https://example.org/trailer/7</link><pubDate>Wed, 25 Nov 2026 03:00:00 GMT</pubDate>` +
+      `<content:encoded><![CDATA[<p>${"The run repeated the setup on every card. ".repeat(40)}</p>` +
+      `<p>Accuracy fell to 71%. The post <a href="https://example.org/trailer/7">Results</a> appeared first on <a href="https://example.org/">Example Blog</a>.</p>]]></content:encoded></item>` +
+      // A sentence after the notice: the notice is not the end, so nothing goes.
+      `<item><title>Verified</title><link>https://example.org/trailer/8</link><pubDate>Wed, 25 Nov 2026 02:00:00 GMT</pubDate>` +
+      `<description>The post appeared first on Example Blog. We independently verified the result.</description></item></channel></rss>`;
   },
   // A podcast whose feed summary is the whole episode note, in RSS and in Atom.
   "/notes.xml": () =>
@@ -246,7 +253,7 @@ test("feed text that only teases the article is a summary: the page is fetched b
 test("a feed's closing notice is not the article: the excerpt and the body end where the post does", async () => {
   const read = async (summaryIsBody?: boolean) =>
     (await fetchRss({ id: "test-feed", config: { feedUrl: `${site}/trailer.xml`, ...(summaryIsBody ? { summaryIsBody } : {}) }, participation_mode: "editorial", cursor: null } as never, { force: true })).candidates;
-  const [whole, note, decoy, onlyNotice, noticeFirst, ownWords] = await read();
+  const [whole, note, decoy, onlyNotice, noticeFirst, ownWords, sharedBlock, after] = await read();
   assert.ok(whole!.bodyText!.length > 1200, "the article itself is still the body");
   assert.ok(/repeatable/.test(whole!.bodyText!), whole!.bodyText!);
   assert.ok(!/appeared first on/.test(whole!.bodyText!), `the body ends with the article: ${whole!.bodyText!.slice(-120)}`);
@@ -267,6 +274,11 @@ test("a feed's closing notice is not the article: the excerpt and the body end w
   assert.ok(/The archive keeps every release/.test(noticeFirst!.bodyText!), noticeFirst!.bodyText!);
   // The story saying "the post" before the notice keeps that sentence.
   assert.equal(ownWords!.excerpt, "The team said so in the post, and the numbers back it.");
+  // The notice sharing the story's last paragraph: the paragraph's own sentence stays.
+  assert.ok(/Accuracy fell to 71%\.$/.test(sharedBlock!.bodyText!), sharedBlock!.bodyText!.slice(-80));
+  assert.ok(/Accuracy fell to 71%/.test(sharedBlock!.bodyHtml!), "the shared paragraph is kept in the html");
+  // A full stop that ends a sentence ends the site name: what follows is not the notice's.
+  assert.equal(after!.excerpt, "The post appeared first on Example Blog. We independently verified the result.");
 });
 
 test("a source that declares its feed summary the body keeps a short one, in RSS and Atom; a teaser is still a summary", async () => {

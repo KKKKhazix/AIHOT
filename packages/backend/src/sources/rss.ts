@@ -114,26 +114,28 @@ const TEASER_MARKS = [
  * The closing notice a publishing platform appends to the copy it ships: "The post <title> appeared first on
  * <site>.". It names the platform, repeats the entry's own headline, and ends the feed's text, so it is not kept as
  * article text. Only that sentence at the very end goes: the headline must be the entry's, and the site name runs to
- * the final full stop without crossing the end of another sentence, so a story that mentions the phrase, or says more
- * after it, keeps its words.
+ * the final full stop without crossing the end of another sentence (a closing quote or bracket may follow its mark),
+ * so a story that mentions the phrase, quotes it, or says more after it, keeps its words.
  */
 function closingNotice(title: string): RegExp {
   const headline = title.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s+");
-  return new RegExp(`\\s*\\bThe (?:post|article)\\s+${headline}\\s+appeared first on\\s+(?:(?![.!?]\\s)[\\s\\S]){1,80}?\\.\\s*$`);
+  return new RegExp(`\\s*\\bThe (?:post|article)\\s+${headline}\\s+appeared first on\\s+(?:(?![.!?]["'”’)\\]]*\\s)[\\s\\S]){1,80}?\\.\\s*$`);
 }
 
 function withoutNotice(text: string, notice: RegExp): string {
   return collapseWhitespace(text.replace(notice, ""));
 }
 
+const MEDIA = "img, picture, video, audio, iframe, svg";
+
 /** The notice as its own last block: dropped whole, so no half sentence or dangling link is left behind. A last block
- * that also carries the story's own words is kept, and only the text drops the notice. */
+ * that also carries the story's own words or media is kept, and only the text drops the notice. */
 function withoutNoticeBlock(html: string, notice: RegExp): string {
   const $ = cheerio.load(html, null, false);
   const blocks = $.root().children().toArray().filter((el) => el.type === "tag");
   if (blocks.length < 2) return html;
   const last = $(blocks[blocks.length - 1]!);
-  if (!notice.test(last.text()) || withoutNotice(last.text(), notice)) return html;
+  if (!notice.test(last.text()) || withoutNotice(last.text(), notice) || last.is(MEDIA) || last.find(MEDIA).length) return html;
   last.remove();
   const kept = $.html();
   return kept.trim() ? kept : html;

@@ -82,6 +82,10 @@ const pages: Record<string, () => string> = {
       `<description>“The post Quoted appeared first on Example Blog.” We verified the numbers.</description></item>` +
       `<item><title>Confirmed</title><link>https://example.org/trailer/15</link><pubDate>Wed, 25 Nov 2026 00:04:00 GMT</pubDate>` +
       `<description>“The post Confirmed appeared first on Example Blog,” the editor confirmed.</description></item>` +
+      `<item><title>Single</title><link>https://example.org/trailer/17</link><pubDate>Wed, 25 Nov 2026 00:03:00 GMT</pubDate>` +
+      `<description>‘The post Single appeared first on Example Blog,’ the editor confirmed.</description></item>` +
+      `<item><title>Attributed</title><link>https://example.org/trailer/18</link><pubDate>Wed, 25 Nov 2026 00:02:00 GMT</pubDate>` +
+      `<description>The post Attributed appeared first on Example Blog, according to the editor.</description></item>` +
       // The story's picture shares the notice's paragraph: the paragraph stays, the text drops the notice.
       `<item><title>Pictured</title><link>https://example.org/trailer/14</link><pubDate>Wed, 25 Nov 2026 00:01:00 GMT</pubDate>` +
       `<content:encoded><![CDATA[<p>${"The chart sums up every run of the week. ".repeat(40)}</p>` +
@@ -280,12 +284,12 @@ test("feed text that only teases the article is a summary: the page is fetched b
 test("a feed's closing notice is not the article: the excerpt and the body end where the post does", async () => {
   const read = async (summaryIsBody?: boolean) =>
     (await fetchRss({ id: "test-feed", config: { feedUrl: `${site}/trailer.xml`, ...(summaryIsBody ? { summaryIsBody } : {}) }, participation_mode: "editorial", cursor: null } as never, { force: true })).candidates;
-  const [whole, note, decoy, onlyNotice, noticeFirst, ownWords, sharedBlock, after, correction, checked, twice, ownLead, quoted, confirmed, pictured, noted] = await read();
+  const [whole, note, decoy, onlyNotice, noticeFirst, ownWords, sharedBlock, after, correction, checked, twice, ownLead, quoted, confirmed, single, attributed, pictured, noted] = await read();
   assert.ok(whole!.bodyText!.length > 1200, "the article itself is still the body");
   assert.ok(/repeatable/.test(whole!.bodyText!), whole!.bodyText!);
   assert.ok(!/appeared first on/.test(whole!.bodyText!), `the body ends with the article: ${whole!.bodyText!.slice(-120)}`);
-  assert.ok(!/appeared first on/.test(whole!.excerpt!), `the excerpt ends with the summary: ${whole!.excerpt}`);
-  assert.ok(!/appeared first on/.test(whole!.bodyHtml!), "the notice's paragraph is not kept in the stored html");
+  assert.equal(whole!.excerpt, "The benchmark ran on eight cards. ".repeat(4).trim(), "the excerpt is the summary, without the notice");
+  assert.ok(/every run is repeatable/.test(whole!.bodyHtml!) && !/appeared first on/.test(whole!.bodyHtml!), "the html keeps the story, not the notice's paragraph");
   assert.equal(note!.excerpt, "A note on clocks, and nothing else.");
   // The notice is a teaser mark: stripping it must not turn a teaser into a body a site declared whole.
   const declared = (await read(true))[1]!;
@@ -315,6 +319,8 @@ test("a feed's closing notice is not the article: the excerpt and the body end w
   assert.equal(ownLead!.excerpt, "A short look back.");
   assert.equal(quoted!.excerpt, "“The post Quoted appeared first on Example Blog.” We verified the numbers.");
   assert.equal(confirmed!.excerpt, "“The post Confirmed appeared first on Example Blog,” the editor confirmed.");
+  assert.equal(single!.excerpt, "‘The post Single appeared first on Example Blog,’ the editor confirmed.");
+  assert.equal(attributed!.excerpt, "The post Attributed appeared first on Example Blog, according to the editor.");
   assert.ok(/chart\.png/.test(pictured!.bodyHtml!), "the picture beside the notice is kept");
   assert.ok(!/appeared first on/.test(pictured!.bodyText!), pictured!.bodyText!.slice(-80));
   assert.ok(/Noted appeared first on Example Blog ?\. Editor's note: figures updated Monday\.$/.test(noted!.bodyText!), noted!.bodyText!.slice(-120));

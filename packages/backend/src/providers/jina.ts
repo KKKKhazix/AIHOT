@@ -18,6 +18,11 @@ export function stripJinaPrefix(url: string): string {
 /** Jina's answer starts with header lines (Title, URL Source, Published Time); the page follows this line. */
 const CONTENT = "\nMarkdown Content:\n";
 
+/** Whether a Jina key is configured: without one, Jina is not a path a caller may take. */
+export function jinaConfigured(): boolean {
+  return credential("collectors", "JINA_API_KEY") !== null;
+}
+
 /**
  * Reads a page through Jina: `raw` is the whole answer, `markdown` the page after its header lines.
  * The receipt key is the target URL plus the day, so a same-day retry of an article's body or detail

@@ -6,7 +6,7 @@ import { guardedFetch, languageHeaders } from "../lib/http-fetch.ts";
 import { assertPageContent, UnavailablePageError } from "../lib/page-content.ts";
 import { escapeXml, stripTags } from "../lib/text.ts";
 import { isVideoPageUrl } from "../lib/video-url.ts";
-import { jinaRead } from "../providers/jina.ts";
+import { jinaConfigured, jinaRead } from "../providers/jina.ts";
 import { BudgetExceededError } from "../providers/receipts.ts";
 import { getArticle } from "../providers/socialdata.ts";
 import type { SourceRow } from "../sources/types.ts";
@@ -58,7 +58,9 @@ export async function extractFromUrl(url: string, subject: string, rules: PageRu
   }
   // Outside the page's read: a failure of the store while checking the cover is no unreadable page.
   if (read) return { ...read.body, cover: await articleCover(read.body.cover ?? null, url, read.pageUrl, opts.sourceId) };
-  if (opts.paidFallback === false) return null;
+  // Jina is paid, and its key is what turns it on (deploy.md): without one an unreadable page has no
+  // body, rather than a read that throws and fails the article.
+  if (opts.paidFallback === false || !jinaConfigured()) return null;
   try {
     // The rendered text carries none of the page's metadata, so a body read this way has no cover.
     const extra = (DEPLOYMENT as { renderedArticleRemoveSelectors?: Record<string, string> }).renderedArticleRemoveSelectors?.[target.hostname];

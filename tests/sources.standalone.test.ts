@@ -53,7 +53,10 @@ const pages: Record<string, () => string> = {
       // The same sentence up front: only the closing one goes, the story keeps its words.
       `<item><title>The notice opens</title><link>https://example.org/trailer/5</link><pubDate>Wed, 25 Nov 2026 05:00:00 GMT</pubDate>` +
       `<content:encoded><![CDATA[<p>The post appeared first on Example Blog.</p>` +
-      `<p>${"The archive keeps every release, and the page explains how. ".repeat(30)}</p>]]></content:encoded></item></channel></rss>`;
+      `<p>${"The archive keeps every release, and the page explains how. ".repeat(30)}</p>]]></content:encoded></item>` +
+      // The story's own "the post" ahead of the notice: only the notice goes.
+      `<item><title>Numbers</title><link>https://example.org/trailer/6</link><pubDate>Wed, 25 Nov 2026 04:00:00 GMT</pubDate>` +
+      `<description><![CDATA[<p>The team said so in the post, and the numbers back it.</p><p>The post <a href="https://example.org/trailer/6">Numbers</a> appeared first on <a href="https://example.org/">Example Blog</a>.</p>]]></description></item></channel></rss>`;
   },
   // A podcast whose feed summary is the whole episode note, in RSS and in Atom.
   "/notes.xml": () =>
@@ -243,7 +246,7 @@ test("feed text that only teases the article is a summary: the page is fetched b
 test("a feed's closing notice is not the article: the excerpt and the body end where the post does", async () => {
   const read = async (summaryIsBody?: boolean) =>
     (await fetchRss({ id: "test-feed", config: { feedUrl: `${site}/trailer.xml`, ...(summaryIsBody ? { summaryIsBody } : {}) }, participation_mode: "editorial", cursor: null } as never, { force: true })).candidates;
-  const [whole, note, decoy, onlyNotice, noticeFirst] = await read();
+  const [whole, note, decoy, onlyNotice, noticeFirst, ownWords] = await read();
   assert.ok(whole!.bodyText!.length > 1200, "the article itself is still the body");
   assert.ok(/repeatable/.test(whole!.bodyText!), whole!.bodyText!);
   assert.ok(!/appeared first on/.test(whole!.bodyText!), `the body ends with the article: ${whole!.bodyText!.slice(-120)}`);
@@ -262,6 +265,8 @@ test("a feed's closing notice is not the article: the excerpt and the body end w
   // The same sentence ahead of the story is the story's own words and stays.
   assert.ok(/^The post appeared first on Example Blog\./.test(noticeFirst!.bodyText!), noticeFirst!.bodyText!.slice(0, 80));
   assert.ok(/The archive keeps every release/.test(noticeFirst!.bodyText!), noticeFirst!.bodyText!);
+  // The story saying "the post" before the notice keeps that sentence.
+  assert.equal(ownWords!.excerpt, "The team said so in the post, and the numbers back it.");
 });
 
 test("a source that declares its feed summary the body keeps a short one, in RSS and Atom; a teaser is still a summary", async () => {

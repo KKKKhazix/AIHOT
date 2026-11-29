@@ -113,9 +113,11 @@ const TEASER_MARKS = [
 /**
  * The closing notice a publishing platform appends to the copy it ships: "The post <title> appeared first on
  * <site>.". It names the platform, repeats the headline, and ends the feed's own text, so it is not kept as
- * article text. Only a trailing one with that lead goes: a story that mentions the phrase keeps its words.
+ * article text. Only a trailing one with that lead goes: a story that mentions the phrase keeps its words. The lead is
+ * matched as the platform writes it and from its last occurrence, so "… in the post. The post X appeared first on Y."
+ * keeps the sentence before the notice.
  */
-const CLOSING_NOTICE = /\s*The (?:post|article)\b[\s\S]{0,300}?\bappeared first on\b[\s\S]{0,80}?\.\s*$/i;
+const CLOSING_NOTICE = /\s*\bThe (?:post|article)\b(?:(?!\bThe (?:post|article)\b)[\s\S]){0,300}?\bappeared first on\b[\s\S]{0,80}?\.\s*$/;
 
 function withoutNoticeText(text: string): string {
   return collapseWhitespace(text.replace(CLOSING_NOTICE, ""));

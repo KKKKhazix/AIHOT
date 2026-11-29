@@ -115,21 +115,23 @@ const TEASER_MARKS = [
  * <site>.". It names the platform, repeats the headline, and ends the feed's own text, so it is not kept as
  * article text. Only a trailing one with that lead goes: a story that mentions the phrase keeps its words. The lead is
  * matched as the platform writes it and from its last occurrence, so "… in the post. The post X appeared first on Y."
- * keeps the sentence before the notice.
+ * keeps the sentence before the notice. The site name ends at the first full stop that ends a sentence (a dot inside a
+ * name, as in a domain, does not), so text after the notice is not taken with it.
  */
-const CLOSING_NOTICE = /\s*\bThe (?:post|article)\b(?:(?!\bThe (?:post|article)\b)[\s\S]){0,300}?\bappeared first on\b[\s\S]{0,80}?\.\s*$/;
+const CLOSING_NOTICE = /\s*\bThe (?:post|article)\b(?:(?!\bThe (?:post|article)\b)[\s\S]){0,300}?\bappeared first on\b(?:[^.]|\.(?!\s)){0,80}?\.\s*$/;
 
 function withoutNoticeText(text: string): string {
   return collapseWhitespace(text.replace(CLOSING_NOTICE, ""));
 }
 
-/** The notice as its own last block: dropped whole, so no half sentence or dangling link is left behind. */
+/** The notice as its own last block: dropped whole, so no half sentence or dangling link is left behind. A last block
+ * that also carries the story's own words is kept, and only the text drops the notice. */
 function withoutNoticeBlock(html: string): string {
   const $ = cheerio.load(html, null, false);
   const blocks = $.root().children().toArray().filter((el) => el.type === "tag");
   if (blocks.length < 2) return html;
   const last = $(blocks[blocks.length - 1]!);
-  if (!CLOSING_NOTICE.test(` ${last.text()}`)) return html;
+  if (!CLOSING_NOTICE.test(` ${last.text()}`) || withoutNoticeText(last.text())) return html;
   last.remove();
   const kept = $.html();
   return kept.trim() ? kept : html;

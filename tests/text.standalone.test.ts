@@ -39,6 +39,11 @@ test("a comment that holds a tag ends at its own close, and its tail is not text
   // An empty comment closes at once, so a later comment's close does not take the text between them.
   assert.equal(stripTags("<!-->abc<!-- c -->d"), "abc d");
   assert.equal(stripTags("<!--->abc<!-- c -->d"), "abc d");
+  // Each comment's close is found in one pass, so a long page of comments is not read again per comment.
+  const page = Array.from({ length: 5000 }, (_, i) => `<!-- wp:paragraph --><p>Paragraph ${i}.</p><!-- /wp:paragraph -->`).join("");
+  const begun = performance.now();
+  assert.equal(stripTags(page).split(" ").length, 10000);
+  assert.ok(performance.now() - begun < 500, "comments are stripped in one pass");
 });
 
 test("stripTags preserves existing spacing, entities, and hidden-content handling", () => {

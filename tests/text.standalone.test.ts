@@ -44,6 +44,11 @@ test("a comment that holds a tag ends at its own close, and its tail is not text
   const begun = performance.now();
   assert.equal(stripTags(page).split(" ").length, 10000);
   assert.ok(performance.now() - begun < 500, "comments are stripped in one pass");
+  // Comments that never close are not searched to the end again one by one either.
+  const unclosed = Array.from({ length: 5000 }, (_, i) => `<!-- <img src="${i}.png"> caption ${i}`).join(" ");
+  const started = performance.now();
+  assert.equal(stripTags(unclosed).split(" ").length, 10000);
+  assert.ok(performance.now() - started < 500, "unclosed comments are stripped in one pass");
 });
 
 test("stripTags preserves existing spacing, entities, and hidden-content handling", () => {

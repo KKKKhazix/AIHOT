@@ -49,7 +49,8 @@ export function stripTagMarkup(html: string, replacement = " "): string {
     let end = firstEnd;
     // A comment ends at its own close: a tag it carries has a `>` before the `--`, and stopping there leaves the tail as text.
     if (html.startsWith("<!--", start)) {
-      const close = html.indexOf("-->", start + 4);
+      // `<!-->` and `<!--->` are empty comments that close at once, so the search starts inside the opener.
+      const close = html.indexOf("-->", start + 2);
       const bangClose = html.indexOf("--!>", start + 4);
       const commentEnd = close < 0 ? bangClose : bangClose < 0 ? close : Math.min(close, bangClose);
       if (commentEnd >= 0) end = commentEnd === close ? close + 2 : commentEnd + 3;

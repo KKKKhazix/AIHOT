@@ -39,6 +39,8 @@ export function truncate(s: string, max: number, ellipsis = "…"): string {
 export function stripTagMarkup(html: string, replacement = " "): string {
   let out = "";
   let at = 0;
+  // Once a comment finds no close, no later one can: the rest of the page is part of what was searched.
+  let closeAhead = true;
   while (at < html.length) {
     const start = html.indexOf("<", at);
     if (start < 0) return out + html.slice(at);
@@ -48,7 +50,7 @@ export function stripTagMarkup(html: string, replacement = " "): string {
     if (firstEnd < 0) return out + html.slice(start);
     let end = firstEnd;
     // A comment ends at its own close: a tag it carries has a `>` before the `--`, and stopping there leaves the tail as text.
-    if (html.startsWith("<!--", start)) {
+    if (closeAhead && html.startsWith("<!--", start)) {
       // `<!-->` and `<!--->` are empty comments that close at once, so `-->` counts from inside the opener and
       // `--!>` only after it. One scan stops at the first close: a page of many comments stays linear.
       const closer = /--!?>/g;
@@ -59,6 +61,7 @@ export function stripTagMarkup(html: string, replacement = " "): string {
         close = closer.exec(html);
       }
       if (close) end = close.index + close[0].length - 1;
+      else closeAhead = false;
     }
     // Only element attributes need quote handling; other markup keeps its existing behavior.
     if (/^<\/?[a-z]/i.test(html.slice(start, start + 3))) {

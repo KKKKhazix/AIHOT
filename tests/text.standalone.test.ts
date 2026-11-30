@@ -36,6 +36,9 @@ test("a comment that holds a tag ends at its own close, and its tail is not text
   assert.equal(stripTags("a<!-- b > c"), "a c");
   // The other close a comment may carry: `--!>` ends it too, even with a tag before it.
   assert.equal(stripTags("<!-- a > b --!>tail"), "tail");
+  // An empty comment closes at once, so a later comment's close does not take the text between them.
+  assert.equal(stripTags("<!-->abc<!-- c -->d"), "abc d");
+  assert.equal(stripTags("<!--->abc<!-- c -->d"), "abc d");
 });
 
 test("stripTags preserves existing spacing, entities, and hidden-content handling", () => {

@@ -49,11 +49,16 @@ export function stripTagMarkup(html: string, replacement = " "): string {
     let end = firstEnd;
     // A comment ends at its own close: a tag it carries has a `>` before the `--`, and stopping there leaves the tail as text.
     if (html.startsWith("<!--", start)) {
-      // `<!-->` and `<!--->` are empty comments that close at once, so the search starts inside the opener.
-      const close = html.indexOf("-->", start + 2);
-      const bangClose = html.indexOf("--!>", start + 4);
-      const commentEnd = close < 0 ? bangClose : bangClose < 0 ? close : Math.min(close, bangClose);
-      if (commentEnd >= 0) end = commentEnd === close ? close + 2 : commentEnd + 3;
+      // `<!-->` and `<!--->` are empty comments that close at once, so `-->` counts from inside the opener and
+      // `--!>` only after it. One scan stops at the first close: a page of many comments stays linear.
+      const closer = /--!?>/g;
+      closer.lastIndex = start + 2;
+      let close = closer.exec(html);
+      while (close && close[0] === "--!>" && close.index < start + 4) {
+        closer.lastIndex = close.index + 1;
+        close = closer.exec(html);
+      }
+      if (close) end = close.index + close[0].length - 1;
     }
     // Only element attributes need quote handling; other markup keeps its existing behavior.
     if (/^<\/?[a-z]/i.test(html.slice(start, start + 3))) {

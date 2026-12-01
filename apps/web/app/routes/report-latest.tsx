@@ -55,7 +55,9 @@ export default function ReportLatestPage() {
   const locale = useLocale();
   const t = useT();
   return (
-    <ReportLayout kind={kind} groups={archiveGroups(kind, index, locale)} current={report?.key ?? null} today={today} outline={report ? reportOutline(report, locale) : []}>
+    // Another kind is another paper: a fresh layout, so an opened month, the titles it fetched and the outline
+    // sheet do not follow the reader across — the daily and weekly archives group their issues by the same YYYY-MM.
+    <ReportLayout key={kind} kind={kind} groups={archiveGroups(kind, index, locale)} current={report?.key ?? null} today={today} outline={report ? reportOutline(report, locale) : []}>
       {report ? <ReportPaper report={report} index={index} /> : <EmptyState title={t(subjectAfter("还没有发布", REPORT_NAMES[kind]), `No ${withSubject(REPORT_NAMES_EN[kind])} issues yet`)}>{t("第一期发布后会出现在这里。", "The first issue will appear here once it's out.")}</EmptyState>}
     </ReportLayout>
   );

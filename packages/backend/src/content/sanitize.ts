@@ -155,19 +155,109 @@ const TRAILING_CHROME = [
   /^follow us\b.{0,40}$/i, /^advertisement$/i,
 ];
 
+/**
+ * A Chinese page ends its article with a credit line ("某某网原创文章，未经授权禁止转载。详情见转载须知。") and
+ * bare share and related-article headings around it, or with the same line in a bracket at the end of the last
+ * sentence ("（本文首发于某某App，作者｜某某）"). The line reads like prose — it ends with a full stop — so the
+ * guard below would keep it with the article; these are fixed credits, matched by their own phrases, and only
+ * over the last block, which must be short.
+ */
+const TRAILING_CHROME_CJK = [
+  /^分享(?:到)?[：:]?$/, /^相关(?:文章|阅读|推荐|报道)$/, /^推荐阅读$/, /^热门(?:文章|阅读|评论)$/, /^猜你喜欢$/, /^更多(?:文章|内容|报道)$/,
+];
+const TRAILING_CREDIT_CJK = [
+  /^(?:.{0,48}?)(?:未经|未获).{0,10}(?:授权|许可).{0,16}(?:转载|翻录)/,
+  /^(?:.{0,48}?)(?:详情见|详见|参见).{0,10}(?:转载须知|版权声明)/,
+  /^(?:.{0,48}?)(?:版权归).{0,24}(?:所有)/,
+  /^(?:.{0,48}?)(?:免责声明|责任编辑)[：:]/,
+];
+const CREDIT_TAIL = /[（(][^（）()]{0,60}?(?:本文首发|本文由[^）)]{0,30}?(?:授权|发布)|本文系[^）)]{0,30}?(?:授权|原创)|责任编辑[：:]|编译[：:])[^）)]{0,40}?[）)][。.]?$/;
+/** The longest credit line worth reading; a longer block is the article's own text, not a credit. */
+const CREDIT_MAX = 60;
+
+const isCjkCredit = (text: string) => text.length <= CREDIT_MAX && TRAILING_CREDIT_CJK.some((re) => re.test(text));
+
 export function trimTrailingChrome(html: string): string {
   const $ = cheerio.load(html, null, false);
   let blocks = $.root().children().toArray();
   let removed = false;
   while (blocks.length > 1) {
     const last = $(blocks[blocks.length - 1]!);
+    if (last.find("img, video, picture").length) break;
     const text = collapse(last.text());
-    if (last.find("img, video, picture").length || /[.。!！?？:：]$/.test(text) || !TRAILING_CHROME.some((re) => re.test(text))) break;
-    last.remove();
-    blocks = blocks.slice(0, -1);
-    removed = true;
+    if (!text) {
+      // An empty block between the article and its footer is invisible: it does not stop the trim.
+      last.remove();
+      blocks = blocks.slice(0, -1);
+      removed = true;
+      continue;
+    }
+    // Bare share headings read as a colon at the end ("分享："), so they are checked before the full-stop guard.
+    const heading = text.length <= 12 && TRAILING_CHROME_CJK.some((re) => re.test(text));
+    if (heading || isCjkCredit(text)) {
+      last.remove();
+      blocks = blocks.slice(0, -1);
+      removed = true;
+      continue;
+    }
+    if (!/[.。!！?？:：]$/.test(text)) {
+      if (!TRAILING_CHROME.some((re) => re.test(text))) break;
+      last.remove();
+      blocks = blocks.slice(0, -1);
+      removed = true;
+      continue;
+    }
+    break;
   }
+  // The credit line can also close the last sentence, inside its own brackets: the body stays, the credit goes.
+  if (dropTrailingCredit($.root()[0] as unknown as { children?: unknown[] })) removed = true;
   return removed ? $.html() : html;
+}
+
+/** Takes a closing credit out of the body, keeping the article's own sentences that share its block. */
+function dropTrailingCredit(root: { children?: unknown[] }): boolean {
+  const nodes = textNodes(root);
+  if (!nodes.length) return false;
+  const raw = nodes.map((n) => n.data).join("");
+  const end = raw.trimEnd().length;
+  // A credit line closing the body, after the article's own full stop — possibly behind a link or two.
+  // Only the last CREDIT_MAX characters are candidates, so one pass over the body's tail, not over its length.
+  for (let i = Math.max(0, end - CREDIT_MAX - 1); i < end - 1; i++) {
+    if (raw[i] !== "。") continue;
+    const cand = collapse(raw.slice(i + 1, end));
+    if (cand.length > CREDIT_MAX || !TRAILING_CREDIT_CJK.some((re) => re.test(cand))) continue;
+    truncateText(nodes, i + 1);
+    return true;
+  }
+  // Or the credit closes the last sentence inside its own brackets, with the body's last character inside them.
+  const trimmed = raw.slice(0, end);
+  const match = CREDIT_TAIL.exec(trimmed);
+  if (!match) return false;
+  truncateText(nodes, end - match[0].length);
+  return true;
+}
+
+/** Keeps the first `keep` characters of the block's text and drops everything after them. */
+function truncateText(nodes: Array<{ data: string; node?: unknown }>, keep: number): void {
+  let at = 0;
+  for (const entry of nodes) {
+    const len = entry.data.length;
+    if (at + len <= keep) { at += len; continue; }
+    if (at < keep) entry.data = entry.data.slice(0, keep - at).trimEnd();
+    else entry.data = "";
+    at += len;
+  }
+}
+
+function textNodes(node: { children?: unknown[] } | undefined): Array<{ data: string }> {
+  if (!node?.children) return [];
+  const out: Array<{ data: string }> = [];
+  for (const child of node.children) {
+    const c = child as { type?: string; data?: string; children?: unknown[] };
+    if (c.type === "text") out.push(c as { data: string });
+    else if (c.children?.length) out.push(...textNodes(c));
+  }
+  return out;
 }
 
 const collapse = (s: string) => s.replace(/\s+/g, " ").trim();

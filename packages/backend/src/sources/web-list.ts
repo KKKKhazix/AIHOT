@@ -3,7 +3,7 @@ import * as cheerio from "cheerio";
 import { marked } from "marked";
 import { guardedFetch, languageHeaders, requireOk } from "../lib/http-fetch.ts";
 import { contentDocument, UnavailablePageError } from "../lib/page-content.ts";
-import { fetchListing } from "./listing-fetch.ts";
+import { fetchConditionalListing, fetchListing, type ListingRead, type ListingValidator } from "./listing-fetch.ts";
 import { identityKeyForUrl, normalizeUrl } from "../lib/url.ts";
 import { collapseWhitespace, stripTags } from "../lib/text.ts";
 import { isSignInRedirect, isSignInUrl, pagePublicationDate, pageRules, readableDocument, type ExtractedBody } from "../content/readable.ts";
@@ -72,7 +72,7 @@ function absolute(href: string | undefined, base: string): string | null {
   }
 }
 
-async function fetchListingText(source: SourceRow): Promise<{ text: string; viaJina: boolean; base: string }> {
+async function fetchListingText(source: SourceRow, opts: { force?: boolean } = {}): Promise<{ text: string; viaJina: boolean; base: string; validator: ListingValidator | null; notModified: boolean }> {
   const url = String(source.config.url ?? "");
   if (!url) throw new FetchError("url missing");
   if (url.startsWith(JINA_PREFIX)) {
@@ -81,12 +81,21 @@ async function fetchListingText(source: SourceRow): Promise<{ text: string; viaJ
     // still gets its dates and titles from the markup); otherwise Jina's Markdown.
     const format = source.config.parseMode === "html" ? "html" : undefined;
     const page = await jinaRead(target, { purpose: "source_listing", subject: `source:${source.id}`, cacheToleranceSeconds: source.config.cacheToleranceSeconds, format, perRead: true });
-    return { text: page.markdown, viaJina: true, base: source.config.baseUrl ?? target };
+    return { text: page.markdown, viaJina: true, base: source.config.baseUrl ?? target, validator: null, notModified: false };
   }
-  const res = requireOk(await fetchListing(url, { headers: { accept: "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8", ...languageHeaders(source.config.acceptLanguage) }, timeoutMs: 25_000 }));
+  const plain = { accept: "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8", ...languageHeaders(source.config.acceptLanguage) };
+  if (source.config.adapter === "mimo_home") {
+    const res = requireOk(await fetchListing(url, { headers: plain, timeoutMs: 25_000 }));
+    const text = res.text();
+    contentDocument(text);
+    return { text, viaJina: false, base: source.config.baseUrl ?? res.url, validator: null, notModified: false };
+  }
+  const { res, validator, notModified } = await fetchConditionalListing(url, source, plain, { force: opts.force, cursorKey: "listing", timeoutMs: 25_000 });
+  if (notModified) return { text: "", viaJina: false, base: source.config.baseUrl ?? res.url, validator, notModified: true };
+  requireOk(res);
   const text = res.text();
   contentDocument(text);
-  return { text, viaJina: false, base: source.config.baseUrl ?? res.url };
+  return { text, viaJina: false, base: source.config.baseUrl ?? res.url, validator, notModified: false };
 }
 
 /** A listing title that is no headline: a label that swallowed its summary, or a call to action. */
@@ -355,8 +364,9 @@ async function fromMimoHome(html: string, base: string, source: SourceRow): Prom
   throw new FetchError("mimo_home: no Blog list in the homepage's chunks");
 }
 
-export async function fetchWebList(source: SourceRow): Promise<Candidate[]> {
-  const { text, viaJina, base } = await fetchListingText(source);
+export async function readWebList(source: SourceRow, opts: { force?: boolean } = {}): Promise<ListingRead> {
+  const { text, viaJina, base, validator, notModified } = await fetchListingText(source, opts);
+  if (notModified) return { candidates: [], validator, notModified: true };
   const mode = source.config.adapter === "mimo_home" ? "mimo_home" : source.config.parseMode ?? (viaJina ? "markdown" : "html");
   let out: Candidate[];
   if (mode === "mimo_home") out = await fromMimoHome(text, base, source);
@@ -366,7 +376,11 @@ export async function fetchWebList(source: SourceRow): Promise<Candidate[]> {
   else if (mode === "intercom_changelog") out = fromIntercomChangelog(text, base, source);
   else out = fromHtml(text, base, source);
   if (out.length === 0) throw new FetchError(`no items matched (${mode})`);
-  return out;
+  return { candidates: out, validator, notModified: false };
+}
+
+export async function fetchWebList(source: SourceRow): Promise<Candidate[]> {
+  return (await readWebList(source, { force: true })).candidates;
 }
 
 export interface DetailNeed {

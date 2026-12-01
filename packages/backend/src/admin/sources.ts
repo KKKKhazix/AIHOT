@@ -12,11 +12,11 @@ import { enqueue, QUEUES } from "../jobs/queue.ts";
 import { republishKey, requestRepublish } from "../jobs/publication.ts";
 import { normalizeUrl } from "../lib/url.ts";
 import { serverModules } from "../modules.ts";
-import { stripJinaPrefix } from "../providers/jina.ts";
+import { JINA_PREFIX, stripJinaPrefix } from "../providers/jina.ts";
 import { fetchJsonList } from "../sources/json-list.ts";
 import { fetchRss } from "../sources/rss.ts";
 import { assertSupportedConfig, UnsupportedConfig } from "../sources/config-keys.ts";
-import { applyUsePace, enrichDetails, listingEntries, storedDetails } from "../sources/collect.ts";
+import { applyUsePace, enrichDetails, listingEntries, PAID_LISTING_FLOOR, storedDetails } from "../sources/collect.ts";
 import { filterPublicationWindow } from "../sources/filters.ts";
 import { FetchError, type Candidate, type SourceRow } from "../sources/types.ts";
 import { fetchWebList } from "../sources/web-list.ts";
@@ -179,12 +179,18 @@ async function saveSource(id: string, patch: z.infer<typeof EDITABLE>, input: { 
       const dup = moved ? await findDuplicateSource(nextKind, patch.config, id, tx) : null;
       if (dup) throw new Conflict(`与已有信源重复：${dup.name}（${dup.id}）`);
     }
+    const nextConfig = (patch.config ?? before.config) as Record<string, unknown>;
+    if (String(nextConfig?.url ?? "").startsWith(JINA_PREFIX)) {
+      const currentFloor = patch.interval_minutes ?? Number(before.interval_minutes);
+      if (currentFloor < PAID_LISTING_FLOOR) patch.interval_minutes = PAID_LISTING_FLOOR;
+    }
     const keys = Object.keys(patch) as Array<keyof typeof patch>;
     if (!keys.length) return before;
     const values = Object.fromEntries(keys.map((k) => [k, k === "config" ? tx.json(patch.config as never) : patch[k]]));
     const cursor = before.cursor ? { ...before.cursor as Record<string, unknown> } : null;
     if (kindChanged && cursor) {
       delete cursor.rss;
+      delete cursor.listing;
       delete cursor.detailRules;
     }
     // A module that collects this kind hears of the resume first, in the same transaction, so the row
@@ -237,7 +243,7 @@ const CreateSchema = z
     tier: z.enum(["T1", "T1_5", "T2", "EXCLUDE_MP"]).default("T2"),
     selection_class: SelectionClass.default(null),
     participation_mode: z.enum(["editorial", "hot_signal", "isolated"]).default("editorial"),
-    interval_minutes: z.number().int().min(1).max(1440).default(30),
+    interval_minutes: z.number().int().min(1).max(1440).optional(),
     tags: z.array(z.string()).default([]),
     uses: SourceUses.default([]),
     site_fulltext: z.boolean().default(SOURCE_DEFAULTS.siteFulltext),
@@ -269,7 +275,13 @@ export async function findDuplicateSource(kind: string, config: Record<string, u
 }
 
 export async function createSource(input: unknown, actor: string): Promise<BeforeJson<AdminSourceCreated>> {
-  const s = CreateSchema.parse(input);
+  const parsed = CreateSchema.parse(input);
+  const paidListing = String(parsed.config.url ?? "").startsWith(JINA_PREFIX);
+  const firstPartyFast = parsed.tier === "T1" && parsed.participation_mode === "editorial"
+    && parsed.kind !== "x_search" && parsed.kind !== "mp_account" && parsed.kind !== "external"
+    && !paidListing;
+  const rawInterval = parsed.interval_minutes ?? (paidListing ? PAID_LISTING_FLOOR : firstPartyFast ? 10 : 30);
+  const s = { ...parsed, interval_minutes: paidListing ? Math.max(PAID_LISTING_FLOOR, rawInterval) : rawInterval };
   assertSupportedConfig(s.kind, s.config);
   const result = await sql.begin(async (tx) => {
     await tx`SELECT pg_advisory_xact_lock(hashtext('admin-source-identity'))`;

@@ -125,7 +125,7 @@ test("a post a module reads (sources.uses) has its X Article fetched while it is
     return (await sql<{ name: string }[]>`SELECT name FROM pgboss.job WHERE singleton_key = ${articleId} ORDER BY created_on DESC LIMIT 1`)[0]?.name;
   };
   assert.equal(await queuedFor(used, String(BASE + 10n)), QUEUES.extractBody);
-  assert.equal(await queuedFor(unused, String(BASE + 11n)), QUEUES.group);
+  assert.equal(await queuedFor(unused, String(BASE + 11n)), QUEUES.groupSignal);
 });
 
 const block = (type: string, text: string, extra: Record<string, unknown> = {}) => ({ type, text, inlineStyleRanges: [], entityRanges: [], ...extra });

@@ -16,8 +16,7 @@ export const sql = postgres(config.databaseUrl, {
   connect_timeout: 10,
   onnotice: () => {},
   // Prepared statements keep PostgreSQL's plan cache: planning a detail read took longer than running
-  // it. Searches plan every execution instead (withCustomPlans). JIT compilation costs more than
-  // these short queries ever run.
+  // it. JIT compilation costs more than these short queries ever run.
   connection: { jit: "off" },
   types: {
     int8: numberType(20),
@@ -28,18 +27,6 @@ export const sql = postgres(config.databaseUrl, {
 export type Sql = typeof sql;
 export type Tx = postgres.TransactionSql;
 export type Db = Sql | Tx;
-
-/**
- * Runs queries with plans made for their actual values. A cached generic plan cannot tell a
- * two-character search term (no usable trigram) from a longer one and would scan the whole trigram
- * index, so every search goes through here.
- */
-export function withCustomPlans<T>(fn: (db: Tx) => Promise<T>): Promise<T> {
-  return sql.begin(async (tx) => {
-    await tx`SET LOCAL plan_cache_mode = force_custom_plan`;
-    return fn(tx);
-  }) as Promise<T>;
-}
 
 export async function closeDb(): Promise<void> {
   await sql.end({ timeout: 5 });

@@ -1,14 +1,23 @@
-// Daily housekeeping: expired leases, old run history, events the hub took, feedback screenshots left behind and derived caches,
-// and the site's modules' own periods (their server.ts retention). Paid receipts and their raw responses are
-// kept: they stop a request being paid for twice and are the record for reviewing a result. Embedding
-// vectors are the exception: kept in the embeddings table, not twice (providers/embeddings.ts).
+// Daily housekeeping: expired leases, old run history, events the hub took, feedback screenshots left behind,
+// derived caches, aged-out recall vectors, and raw provider payloads on settled receipts past their review
+// window (keeping every receipt row, logical key, request summary, usage and attempt ledger intact), plus the
+// site's modules' own periods (their server.ts retention).
 import { readdir, stat, unlink } from "node:fs/promises";
 import path from "node:path";
 import { config } from "../config.ts";
 import { sql } from "../db.ts";
+import { READING_DAYS, RECALL_DAYS } from "../events/recall.ts";
 import { expireFeedbackBans, feedbackScreenshotsDir, pruneFeedbackSubmissionState, screenshotsForwarded } from "./feedback.ts";
 import { serverModules } from "../modules.ts";
 import { pruneAcceptedAgentEvents } from "../notify/agent.ts";
+import { pruneExpiredEmbeddings } from "../providers/embeddings.ts";
+import { pruneCompletedReceiptResponses } from "../providers/receipts.ts";
+
+const DAY_MS = 86_400_000;
+/** Proxied images and share cards are derived disk caches behind the CDN; older items rebuild on demand. */
+const DERIVED_CACHE_DAYS = 7;
+/** Settled receipts keep raw provider payloads for two months of review before compacting to a marker. */
+const RECEIPT_PAYLOAD_DAYS = 60;
 
 /** Removes files under `dir` last written more than `maxAgeMs` ago. */
 async function removeOlderThan(dir: string, maxAgeMs: number, now: number): Promise<number> {
@@ -40,8 +49,9 @@ export async function dailyRetention(now = new Date()) {
   const expiredFeedbackBans = await sql.begin(tx => expireFeedbackBans(tx, now));
   const expiredFeedbackState = await pruneFeedbackSubmissionState(now);
   // Scheduled-task history: 30 days (failures 90) is enough for the runs view.
-  const runs = await sql`DELETE FROM job_runs WHERE started_at < ${new Date(now.getTime() - 30 * 86400_000)} AND (status IS DISTINCT FROM 'failed' OR started_at < ${new Date(now.getTime() - 90 * 86400_000)})`;
-  const monthMs = 30 * 86400_000;
+  const runs = await sql`DELETE FROM job_runs WHERE started_at < ${new Date(now.getTime() - 30 * DAY_MS)} AND (status IS DISTINCT FROM 'failed' OR started_at < ${new Date(now.getTime() - 90 * DAY_MS)})`;
+  const monthMs = 30 * DAY_MS;
+  const derivedCacheMs = DERIVED_CACHE_DAYS * DAY_MS;
   // Events the hub took (notify/agent.ts): their readers look back a day (handoff counts) or a week (Token
   // 羊毛's effectiveness). Undelivered ones stay for their retries. An agent-only problem still open after
   // the month is handed over once more, which is wanted.
@@ -49,9 +59,14 @@ export async function dailyRetention(now = new Date()) {
   // Feedback screenshots that only wait to be forwarded (the database then keeps just the Feishu image
   // key). The forwarding sweep gives up after a week; anything older is removed, whether or not
   // forwarding ever ran for it. Without the internal chat they are the screenshots themselves and stay.
-  const deletedScreenshots = screenshotsForwarded() ? await removeOlderThan(feedbackScreenshotsDir(), 8 * 86400_000, now.getTime()) : 0;
+  const deletedScreenshots = screenshotsForwarded() ? await removeOlderThan(feedbackScreenshotsDir(), 8 * DAY_MS, now.getTime()) : 0;
   // Derived caches (proxied images, share cards and posters) are rebuilt on demand.
-  const prunedCache = (await removeOlderThan(path.join(config.dataDir, "imgcache"), monthMs, now.getTime())) + (await removeOlderThan(path.join(config.dataDir, "ogcache"), monthMs, now.getTime()));
+  const prunedCache = (await removeOlderThan(path.join(config.dataDir, "imgcache"), derivedCacheMs, now.getTime())) + (await removeOlderThan(path.join(config.dataDir, "ogcache"), derivedCacheMs, now.getTime()));
+  const prunedReceiptPayloads = await pruneCompletedReceiptResponses(new Date(now.getTime() - RECEIPT_PAYLOAD_DAYS * DAY_MS));
+  const prunedEmbeddings = await pruneExpiredEmbeddings({
+    candidateBefore: new Date(now.getTime() - (RECALL_DAYS + 7) * DAY_MS),
+    selectedBefore: new Date(now.getTime() - (READING_DAYS + 5) * DAY_MS),
+  });
   return {
     ...modules,
     deletedLeases: leases.count,
@@ -61,5 +76,7 @@ export async function dailyRetention(now = new Date()) {
     deletedAgentEvents,
     deletedScreenshots,
     prunedCache,
+    prunedReceiptPayloads,
+    prunedEmbeddings,
   };
 }

@@ -15,7 +15,7 @@
     "@aihot/contracts": "*",
     "@aihot/industry": "*",
     "@aihot/site": "*",
-    "@react-router/node": "8.4.0",
+    "@react-router/node": "8.5.3",
     "highlight.js": "11.12.0",
     "isbot": "5.2.2",
     "react": "19.3.0",

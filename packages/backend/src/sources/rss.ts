@@ -3,11 +3,10 @@ import { readPublicationDate } from "./dates.ts";
 import { XMLParser } from "fast-xml-parser";
 import * as cheerio from "cheerio";
 import { languageHeaders, requireOk } from "../lib/http-fetch.ts";
-import { fetchListing } from "./listing-fetch.ts";
+import { fetchConditionalListing, type ListingValidator } from "./listing-fetch.ts";
 import { collapseWhitespace, escapeXml, stripTags } from "../lib/text.ts";
 import { sanitizeBody } from "../content/sanitize.ts";
 import { identityKeyFor } from "../content/materials.ts";
-import { sha256, stableJson } from "../lib/ids.ts";
 import { normalizeUrl } from "../lib/url.ts";
 import { isVideoPageUrl } from "../lib/video-url.ts";
 import { FetchError, type Candidate, type SourceRow } from "./types.ts";
@@ -171,40 +170,18 @@ function feedText(title: string, bodyHtml: string | null, summaryText: string | 
     : { excerpt, bodyHtml: null, bodyText: null, bodyStatus: hasPage ? "pending" : "none" };
 }
 
-interface RssValidator {
-  configHash: string;
-  responseUrl: string;
-  etag: string | null;
-  lastModified: string | null;
-}
-
 export interface RssRead {
   candidates: Candidate[];
-  validator: RssValidator;
+  validator: ListingValidator;
   notModified: boolean;
 }
 
 export async function fetchRss(source: SourceRow, opts: { force?: boolean } = {}): Promise<RssRead> {
   const url = String(source.config.feedUrl ?? "");
   if (!url) throw new FetchError("feedUrl missing");
-  // Config changes can alter parsing/filtering even when the upstream bytes did not change.
-  const configHash = sha256(stableJson(source.config));
-  const previous = !opts.force && source.cursor?.rss?.configHash === configHash ? source.cursor.rss as RssValidator : null;
   const plain = { accept: "application/rss+xml, application/atom+xml, application/xml;q=0.9, */*;q=0.8", ...languageHeaders(source.config.acceptLanguage) };
-  const headers: Record<string, string> = { ...plain };
-  if (previous?.etag) headers["if-none-match"] = previous.etag;
-  if (previous?.lastModified) headers["if-modified-since"] = previous.lastModified;
-  let res = await fetchListing(url, { headers, timeoutMs: 25_000 });
-  // A redirect may have changed destinations, whose ETag namespace is unrelated to the old one.
-  if (res.status === 304 && previous && res.url !== previous.responseUrl) {
-    res = await fetchListing(url, { headers: plain, timeoutMs: 25_000 });
-  }
-  const validator: RssValidator = {
-    configHash, responseUrl: res.url,
-    etag: res.headers.get("etag") ?? (res.status === 304 ? previous?.etag ?? null : null),
-    lastModified: res.headers.get("last-modified") ?? (res.status === 304 ? previous?.lastModified ?? null : null),
-  };
-  if (res.status === 304 && previous && (previous.etag || previous.lastModified) && res.url === previous.responseUrl) {
+  const { res, validator, notModified } = await fetchConditionalListing(url, source, plain, { force: opts.force, cursorKey: "rss", timeoutMs: 25_000 });
+  if (notModified) {
     return { candidates: [], validator, notModified: true };
   }
   requireOk(res);

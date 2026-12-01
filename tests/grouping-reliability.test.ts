@@ -190,7 +190,7 @@ test("primary timeout continues through the backup; two timeouts wait for releas
 });
 
 /** The sweep's jobs, queued a minute ago: the fetch's `start_after <= now` holds even when the VM's clock steps back (on the CI VMs by as much as 0.4 s). */
-const queuedMinuteAgo = () => sql`UPDATE pgboss.job SET start_after = start_after - interval '1 minute' WHERE name = ${QUEUES.group} AND state = 'created'`;
+const queuedMinuteAgo = () => sql`UPDATE pgboss.job SET start_after = start_after - interval '1 minute' WHERE name IN (${QUEUES.group}, ${QUEUES.groupSignal}) AND state = 'created'`;
 
 /** Ways a grouping attempt can fail to reach any model: each runs the attempt while it lasts. */
 const waits: Record<string, (attempt: () => Promise<unknown>) => Promise<void>> = {
@@ -230,15 +230,16 @@ for (const [cause, during] of Object.entries(waits)) for (const material of ["re
     await sql`UPDATE articles SET created_at=now()-interval '5 minutes' WHERE id=${id}`;
     assert.equal((await sweepUngrouped()).enqueued, 1);
     assert.equal((await sweepUngrouped()).enqueued, 0);
-    const [queued] = await sql<{ priority: number }[]>`SELECT priority FROM pgboss.job WHERE name=${QUEUES.group} AND data->>'articleId'=${id} AND state='created'`;
+    const queue = signalOnly ? QUEUES.groupSignal : QUEUES.group;
+    const [queued] = await sql<{ priority: number }[]>`SELECT priority FROM pgboss.job WHERE name=${queue} AND data->>'articleId'=${id} AND state='created'`;
     assert.equal(queued!.priority, signalOnly ? -1 : 0, "queued again in its first place");
     const boss = await getBoss();
     await queuedMinuteAgo();
-    const jobs = await boss.fetch(QUEUES.group);
+    const jobs = await boss.fetch(queue);
     assert.deepEqual(jobs.map(job => job.data), [signalOnly ? { articleId: id, signalOnly } : { articleId: id }]);
     const { verdict } = await groupArticle(id, { signalOnly });
     if (!signalOnly) assert.equal(verdict, "same-fact");
-    await boss.complete(QUEUES.group, jobs[0]!.id);
+    await boss.complete(queue, jobs[0]!.id);
     assert.equal((await sql`SELECT grouping_status FROM articles WHERE id=${id}`)[0]!.grouping_status, "complete");
   });
 }

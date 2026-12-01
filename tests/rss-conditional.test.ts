@@ -18,6 +18,20 @@ const server = http.createServer((req, res) => {
   const path = req.url ?? '/';
   requests.push({ path, etag: req.headers['if-none-match'], modified: req.headers['if-modified-since'] });
   if (path === '/redirect') { res.writeHead(302, { location: redirectNew ? '/new.xml' : '/old.xml' }); res.end(); return; }
+  if (path === '/web.html') {
+    const webEtag = `"web-v${version}"`;
+    if (req.headers['if-none-match'] === webEtag) { res.writeHead(304, { etag: webEtag }); res.end(); return; }
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', etag: webEtag });
+    res.end(`<html><body><article><a href="https://example.org/web-cond-${T}/${version}"><h3>Web Entry ${version} ${T}</h3></a></article></body></html>`);
+    return;
+  }
+  if (path === '/list.json') {
+    const jsonEtag = `"json-v${version}"`;
+    if (req.headers['if-none-match'] === jsonEtag) { res.writeHead(304, { etag: jsonEtag }); res.end(); return; }
+    res.writeHead(200, { 'content-type': 'application/json', etag: jsonEtag });
+    res.end(JSON.stringify({ items: [{ title: `JSON Entry ${version} ${T}`, url: `https://example.org/json-cond-${T}/${version}` }] }));
+    return;
+  }
   const etag = path === '/modified.xml' ? undefined : path === '/feed.xml' ? `"v${version}"` : '"shared"';
   if ((etag && req.headers['if-none-match'] === etag) || (!etag && req.headers['if-modified-since'] === modified)) {
     res.writeHead(304, { ...(etag ? { etag } : {}), 'last-modified': modified }); res.end(); return;
@@ -83,4 +97,28 @@ test('Last-Modified works without ETag and changing redirect targets cannot acce
   assert.equal((await collectSource(redirect)).created, 1, 'new destination is fetched without old destination validators');
   assert.equal(requests.at(-1)!.path, '/new.xml');
   assert.equal(requests.at(-1)!.etag, undefined);
+});
+
+test('web_list and json_list honour conditional 304 and revalidate after config edits', async () => {
+  version = 1;
+  const webId = `web-conditional-${T}`;
+  await sql`INSERT INTO sources (id,name,kind,config,tier,participation_mode,cursor,next_fetch_at)
+    VALUES (${webId},'Web conditional test','web_list',${sql.json({ url: `${base}/web.html`, parseMode: 'html', itemSelector: 'article a', titleSelector: 'h3' })},'T1','editorial',${sql.json({ initializedAt: new Date().toISOString() })},'2100-01-01')`;
+  assert.equal((await collectSource(webId)).created, 1);
+  assert.equal((await cursor(webId)).listing.etag, '"web-v1"');
+  const secondWeb = await collectSource(webId);
+  assert.deepEqual([secondWeb.status, secondWeb.found, secondWeb.created], ['ok', 0, 0]);
+  assert.equal(requests.at(-1)!.etag, '"web-v1"');
+
+  const jsonId = `json-conditional-${T}`;
+  await sql`INSERT INTO sources (id,name,kind,config,tier,participation_mode,cursor,next_fetch_at)
+    VALUES (${jsonId},'JSON conditional test','json_list',${sql.json({ url: `${base}/list.json`, itemsPath: 'items', titlePaths: ['title'], urlTemplate: '{raw:url}' })},'T1','editorial',${sql.json({ initializedAt: new Date().toISOString() })},'2100-01-01')`;
+  assert.equal((await collectSource(jsonId)).created, 1);
+  assert.equal((await cursor(jsonId)).listing.etag, '"json-v1"');
+  const secondJson = await collectSource(jsonId);
+  assert.deepEqual([secondJson.status, secondJson.found, secondJson.created], ['ok', 0, 0]);
+  assert.equal(requests.at(-1)!.etag, '"json-v1"');
+  await sql`UPDATE sources SET config = config || '{"acceptLanguage":"en"}'::jsonb WHERE id = ${jsonId}`;
+  await collectSource(jsonId);
+  assert.equal(requests.at(-1)!.etag, undefined, 'config edits bypass old listing validator');
 });

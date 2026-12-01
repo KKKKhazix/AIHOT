@@ -139,3 +139,14 @@ test('unchanged pool and timeline revalidate with 304 while a content change ret
     assert.equal(changed.statusCode, 200, path);
   }
 });
+
+test('in-memory search tracks body-only pool_search updates via incremental publication watermarks', async () => {
+  const token = `bodydelta_${tag()}`;
+  // Warm the index before mutating pool_search while touching publications.updated_at (as publishArticleTx does).
+  assert.equal((await loadPool({ ...filters, tag: null, tab: 'relevance', q: token, now })).total, 0);
+  await sql`UPDATE pool_search SET body = body || ' ' || ${token} WHERE article_id = ${id(2)}`;
+  await sql`UPDATE publications SET updated_at = now() WHERE article_id = ${id(2)}`;
+  const afterAdd = await loadPool({ ...filters, tag: null, tab: 'relevance', q: token, now });
+  assert.deepEqual(afterAdd.items.map((i) => i.id), [id(2)]);
+  assert.equal((await v1Items({ mode: 'all', window: '7d', by: 'timeline', category: null, q: token, limit: 10, cursor: null }, now)).items[0]?.id, id(2));
+});

@@ -367,11 +367,17 @@ export async function publishArticleTx(tx: Tx, articleId: string, options: Publi
   // The pool search row follows eligibility; its body part only covers full text the site may show.
   if (eligible) {
     const body = bodyMode === "full" ? (article.body_text ?? "").slice(0, 12000).toLowerCase() : "";
-    await tx`INSERT INTO pool_search (article_id, direct, body) VALUES (${articleId}, ${searchText}, ${body})
+    const poolChanged = await tx`INSERT INTO pool_search (article_id, direct, body) VALUES (${articleId}, ${searchText}, ${body})
              ON CONFLICT (article_id) DO UPDATE SET direct = EXCLUDED.direct, body = EXCLUDED.body
              WHERE pool_search.direct IS DISTINCT FROM EXCLUDED.direct OR pool_search.body IS DISTINCT FROM EXCLUDED.body`;
+    if (poolChanged.count > 0 && !changed) {
+      await tx`UPDATE publications SET updated_at = now() WHERE article_id = ${articleId}`;
+    }
   } else {
-    await tx`DELETE FROM pool_search WHERE article_id = ${articleId}`;
+    const poolDeleted = await tx`DELETE FROM pool_search WHERE article_id = ${articleId}`;
+    if (poolDeleted.count > 0 && !changed) {
+      await tx`UPDATE publications SET updated_at = now() WHERE article_id = ${articleId}`;
+    }
   }
 
   // Content-group push: once, for an item that arrives live and becomes selected (never for imports,

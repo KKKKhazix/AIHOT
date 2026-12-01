@@ -16,7 +16,7 @@
 // reports and by the posts already attached to a fact; one that found no story gets another look,
 // while it still counts for heat, whenever a fact close to it gains evidence (rematchSignals). History
 // (isHistorical) founds no event. A report about to open a card is compared with the cards readers
-// already see (cards.ts). Runs serially (queue concurrency 1).
+// already see (cards.ts). Editorial reports run serially (concurrency 1) while discussion posts run concurrently on events.group-signal.
 import { modelFor, modelRoute } from "../editorial/models.ts";
 import { beijingDate, beijingMidnight } from "@aihot/contracts/time";
 import { sql, type Db, type Tx } from "../db.ts";
@@ -264,7 +264,20 @@ export interface GroupOptions {
   regroup?: boolean;
 }
 
+let editorialSerial: Promise<void> = Promise.resolve();
+
+function withEditorialSerial<T>(fn: () => Promise<T>): Promise<T> {
+  const run = editorialSerial.then(fn);
+  editorialSerial = run.then(() => {}, () => {});
+  return run;
+}
+
 export async function groupArticle(articleId: string, opts: GroupOptions = {}): Promise<GroupResult> {
+  if (!opts.signalOnly) return withEditorialSerial(() => runGroupArticle(articleId, opts));
+  return runGroupArticle(articleId, opts);
+}
+
+async function runGroupArticle(articleId: string, opts: GroupOptions): Promise<GroupResult> {
   const input = await sql.begin(async tx => {
     const [current] = await tx<{ revision: number; grouping_status: string; selection_adds_value: boolean | null }[]>`
       SELECT revision, grouping_status, selection_adds_value FROM articles WHERE id = ${articleId} FOR UPDATE`;
@@ -291,10 +304,10 @@ export async function groupArticle(articleId: string, opts: GroupOptions = {}): 
     return result;
   } catch (error) {
     // A late failed model call must not undo an editor's completed decision, or a fact already
-    // committed before an optional downstream operation failed. Shutdown, budget waits and an unbilled
-    // provider outage (every route rejected the request as retryable) leave work pending for the repair sweep.
+    // committed before an optional downstream operation failed. Shutdown, budget waits, transient
+    // receipt/embedding contention, and an unbilled provider outage leave work pending for retry/sweep.
     const kind = failureKind(error);
-    const waiting = shutdownSignal.signal.aborted || kind === "budget" || kind === "outage";
+    const waiting = shutdownSignal.signal.aborted || kind === "budget" || kind === "outage" || kind === "busy";
     await sql`UPDATE articles SET grouping_status = ${waiting ? 'pending' : 'failed'},
       grouped_at = NULL, grouping_receipt_id = ${failedReceiptId(error)}, grouping_error = ${String(error).slice(0, 2000)}
       WHERE id = ${articleId} AND revision = ${revision} AND grouping_status <> 'complete' AND ${!(error instanceof GroupingSupersededError)}`;
@@ -624,7 +637,7 @@ async function reclaimWaiting(tweetId: string): Promise<number> {
     SELECT a.id FROM articles a JOIN sources s ON s.id = a.source_id
     WHERE a.discovered_at > now() - make_interval(hours => ${WAIT_HOURS}) AND ${unattachedSignal}
       AND (a.x_post->>'replyTo' = ${tweetId} OR ${quotedTweetIdSql()} = ${tweetId})`;
-  for (const p of posts) await enqueue(QUEUES.group, { articleId: p.id, signalOnly: true }, { singletonKey: p.id, priority: articlePriority({ signal: true, historical: false }) });
+  for (const p of posts) await enqueue(QUEUES.groupSignal, { articleId: p.id, signalOnly: true }, { singletonKey: p.id, priority: articlePriority({ signal: true, historical: false }) });
   return posts.length;
 }
 
@@ -650,7 +663,7 @@ async function rematchSignals(articleId: string, queryText: string, factId: numb
     const v = vectors.get(p.id);
     if (!v || cosine32(mine, v) < minScore) continue;
     // A post still waiting in the queue keeps that job (same key): it will meet the new evidence anyway.
-    await enqueue(QUEUES.group, { articleId: p.id, signalOnly: true }, { singletonKey: p.id, priority: articlePriority({ signal: true, historical: false }) });
+    await enqueue(QUEUES.groupSignal, { articleId: p.id, signalOnly: true }, { singletonKey: p.id, priority: articlePriority({ signal: true, historical: false }) });
     close += 1;
   }
   return close;

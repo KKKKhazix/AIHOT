@@ -5,7 +5,8 @@ import { decodeCursor, encodeCursor, InvalidCursorError, queryBinding } from "..
 import { newShortId } from "../lib/ids.ts";
 import { publicCategoryCondition, API_ITEM_COLUMNS, API_ITEM_FROM, rowToV1, type V1ItemPayload, type ApiItemRow } from "./items.ts";
 import { browsedCondition, listedCondition, seatedCondition } from "./scope.ts";
-import { publicMatchCondition, searchTerms, withSearchCapacity } from "./pool.ts";
+import { searchTerms, withSearchCapacity } from "./pool.ts";
+import { searchV1Ids } from "./search-index.ts";
 import { sharedSearch } from "../lib/cache.ts";
 
 export interface V1ItemsQuery {
@@ -49,13 +50,37 @@ async function queryItems(query: V1ItemsQuery, now: Date): Promise<V1ItemsResult
   const scope = query.mode === "selected" ? seatedCondition(now) : query.q ? listedCondition(now) : browsedCondition(now);
   const terms = query.q ? searchTerms(query.q) : [];
 
-  const run = (db: Db) => db<(ApiItemRow & { sort_at: Date })[]>`
-    SELECT ${API_ITEM_COLUMNS}, ${sortCol} AS sort_at ${API_ITEM_FROM}
-    WHERE ${scope} ${publicCategoryCondition(query.category)} ${publicMatchCondition(terms)}
-      AND ${sortCol} >= ${windowStart} AND ${sortCol} <= ${now}
-      ${after ? sql`AND (${sortCol}, p.article_id) < (${new Date(after.a)}, ${after.i})` : sql``}
-    ORDER BY ${sortCol} DESC, p.article_id DESC
-    LIMIT ${query.limit + 1}`;
+  const run = async (db: Db) => {
+    if (terms.length > 0) {
+      const ids = await searchV1Ids(db, {
+        mode: query.mode,
+        by: query.by,
+        category: query.category,
+        terms,
+        windowStartMs: windowStart.getTime(),
+        nowMs: now.getTime(),
+        after,
+        limit: query.limit + 1,
+      });
+      if (ids.length === 0) return [];
+      const fetched = await db<(ApiItemRow & { sort_at: Date })[]>`
+        SELECT ${API_ITEM_COLUMNS}, ${sortCol} AS sort_at ${API_ITEM_FROM}
+        WHERE p.article_id = ANY(${ids}::text[]) AND ${scope} ${publicCategoryCondition(query.category)}
+          AND ${sortCol} >= ${windowStart} AND ${sortCol} <= ${now}`;
+      const byId = new Map(fetched.map((r) => [r.id, r]));
+      return ids.flatMap((id) => {
+        const row = byId.get(id);
+        return row ? [row] : [];
+      });
+    }
+    return db<(ApiItemRow & { sort_at: Date })[]>`
+      SELECT ${API_ITEM_COLUMNS}, ${sortCol} AS sort_at ${API_ITEM_FROM}
+      WHERE ${scope} ${publicCategoryCondition(query.category)}
+        AND ${sortCol} >= ${windowStart} AND ${sortCol} <= ${now}
+        ${after ? sql`AND (${sortCol}, p.article_id) < (${new Date(after.a)}, ${after.i})` : sql``}
+      ORDER BY ${sortCol} DESC, p.article_id DESC
+      LIMIT ${query.limit + 1}`;
+  };
   const rows = terms.length ? await withSearchCapacity(run) : await run(sql);
 
   const page = rows.slice(0, query.limit);

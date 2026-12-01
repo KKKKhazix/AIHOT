@@ -744,3 +744,37 @@ test("long report and fact titles stay complete on stories and story development
   assert.equal(framedRow!.story_title, frameTitle);
   assert.equal(framedRow!.fact_title, frameTitle);
 });
+
+test("concurrent editorial reports of the same new occurrence serialize without duplicate facts or double billing", async () => {
+  hold = gate();
+  hold.open();
+  const sharedTopic = `${randomText()} 联合发布全新一代多模态推理架构`;
+  // Seed an unrelated candidate that recalls via shared phrasing so even the first report exercises judgeBatch.
+  await storyWithRoot(`${sharedTopic} 早期技术预告`, "conc-prior", new Date(Date.now() - 3600_000));
+  const firstId = await report("conc-first", `${sharedTopic} 正式开源公告`, `${sharedTopic} 完整参数与开源协议细节`);
+  const secondId = await report("conc-second", `${sharedTopic} 媒体跟进报道`, `${sharedTopic} 完整参数与开源协议细节补充报道`);
+
+  const beforeHits = provider.hits();
+  let callIndex = 0;
+  const origRelation = relation;
+  try {
+    // First report sees only conc-prior (UNRELATED -> founds new story); second report runs serially after it and joins that new fact.
+    relation = "UNRELATED";
+    const p1 = groupArticle(firstId).then((res) => { relation = "SAME_OCCURRENCE"; return res; });
+    const p2 = groupArticle(secondId);
+    const [r1, r2] = await Promise.all([p1, p2]);
+    callIndex = provider.hits() - beforeHits;
+    assert.equal(r1.verdict, "new-story");
+    assert.equal(r2.verdict, "same-fact");
+    assert.equal(r1.storyId, r2.storyId);
+    assert.equal(r1.factId, r2.factId);
+    assert.equal(callIndex, 3, "1 batch call for firstId + 1 batch + 1 pair review for secondId (no duplicate batch call)");
+  } finally {
+    relation = origRelation;
+  }
+
+  const batchReceipts = await sql<{ subject: string; status: string }[]>`
+    SELECT subject, status FROM receipts WHERE purpose = 'group_article' AND subject IN (${`article:${firstId}`}, ${`article:${secondId}`})`;
+  assert.equal(batchReceipts.length, 2, "each report pays for exactly one group_article batch receipt");
+  assert.ok(batchReceipts.every((r) => r.status === 'completed'), "no receipt is left in received");
+});

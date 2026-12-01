@@ -378,6 +378,33 @@ test("hidden page parts are dropped whole, and a news page's closing blocks are 
   assert.equal(trimTrailingChrome(article), article);
 });
 
+test("a Chinese page's credit line and share headings go, its last sentence stays", () => {
+  const article = "<p>合资品牌已经不再只是慢了一步的旁观者。</p><p>竞争格局都将是另一番景象。</p>";
+  // A credit line is a whole block of its own, and it ends with a full stop like any other sentence.
+  assert.equal(trimTrailingChrome(`${article}<p>某某网原创文章，未经授权禁止转载。详情见转载须知。</p>`), article);
+  // Some pages put the share block after the credit line, others before it, and the headings come bare.
+  assert.equal(trimTrailingChrome(`${article}<p>某某网原创文章，未经授权禁止转载。详情见转载须知。</p><p>分享：</p><p>相关文章</p>`), article);
+  assert.equal(trimTrailingChrome(`${article}<p>分享：</p><p>相关文章</p><p>某某网原创文章，未经授权禁止转载。详情见转载须知。</p>`), article);
+  // An empty block between the article and its footer does not stop the trim.
+  assert.equal(trimTrailingChrome(`${article}<p>某某网原创文章，未经授权禁止转载。详情见转载须知。</p><p></p><p>分享：</p><p>相关文章</p>`), article);
+  // The credit line can be split by links, and still goes with the body's last full stop.
+  assert.equal(
+    trimTrailingChrome(`${article}<p>某某网原创文章，<a href="https://example.org/terms">未经授权禁止转载</a>。详情见<a href="https://example.org/reprint">转载须知</a>。</p>`),
+    article,
+  );
+  assert.equal(
+    trimTrailingChrome("<p>循环还在加速，而我们到底何时踩刹车。（本文首发于某某App，作者｜某某）</p>"),
+    "<p>循环还在加速，而我们到底何时踩刹车。</p>",
+  );
+  // A sentence that merely mentions a credit line is the article's own text.
+  assert.equal(trimTrailingChrome("<p>该站声明未经授权禁止转载，但这篇报道仍然可以引用。</p>"), "<p>该站声明未经授权禁止转载，但这篇报道仍然可以引用。</p>");
+  // And a page that ends with an ordinary sentence keeps it.
+  assert.equal(trimTrailingChrome("<p>这句话就是文章的结尾。</p>"), "<p>这句话就是文章的结尾。</p>");
+  // A long body costs one pass over its tail, so thousands of its own full stops change nothing.
+  const long = "<p>这一句是正文。</p>".repeat(3000);
+  assert.equal(trimTrailingChrome(`${long}<p>某某网原创文章，未经授权禁止转载。详情见转载须知。</p>`), long);
+});
+
 test("noise words match whatever their case", () => {
   // 笔记本 is noise, but the lower-case exemption agent keeps a post about an Agent product.
   const source = { config: { ingestNoiseFilter: { dropMarkers: ["笔记本", "iphone"], keepIfMatches: ["agent"] } } } as never;

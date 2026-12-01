@@ -138,7 +138,7 @@ async function appendLedger(tx: Tx, articleId: string, op: "upsert" | "remove", 
  */
 async function settleSeats(tx: Tx, factId: number | null, self: string | null, now: Date): Promise<"upsert" | "remove" | null> {
   if (factId === null) {
-    if (self) await tx`UPDATE publications SET seat = true WHERE article_id = ${self} AND NOT seat`;
+    if (self) await tx`UPDATE publications SET seat = true, updated_at = now() WHERE article_id = ${self} AND NOT seat`;
     return null;
   }
   const members = await tx<Array<Pick<PublicationRow, "article_id" | "score" | "source_id"> & RepresentativeIdentity & { body_mode: "full" | "summary"; timeline_at: Date; seat: boolean; holds: boolean }>>`
@@ -151,7 +151,7 @@ async function settleSeats(tx: Tx, factId: number | null, self: string | null, n
   for (const m of members) {
     const seat = !m.holds || isIndependentSelectedSource(m.source_id) || m.article_id === rep?.article_id;
     if (seat === m.seat) continue;
-    await tx`UPDATE publications SET seat = ${seat} WHERE article_id = ${m.article_id}`;
+    await tx`UPDATE publications SET seat = ${seat}, updated_at = now() WHERE article_id = ${m.article_id}`;
     const change = await syncLedger(tx, m.article_id, now);
     if (m.article_id === self) own = change;
   }
@@ -410,7 +410,7 @@ export async function publishArticleTx(tx: Tx, articleId: string, options: Publi
  */
 export async function setSeoDecision(tx: Tx, articleId: string, indexed: boolean): Promise<PublishResult | null> {
   await tx`UPDATE publications SET seo_indexed_at = CASE WHEN ${indexed} THEN coalesce(seo_indexed_at, now()) ELSE NULL END,
-              seo_excluded_at = CASE WHEN ${indexed} THEN NULL ELSE now() END WHERE article_id = ${articleId}`;
+              seo_excluded_at = CASE WHEN ${indexed} THEN NULL ELSE now() END, updated_at = now() WHERE article_id = ${articleId}`;
   return publishArticleTx(tx, articleId);
 }
 

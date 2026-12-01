@@ -5,6 +5,8 @@ import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { closeDb, sql } from '@aihot/backend/db';
 import { loadPool } from '@aihot/backend/publication/pool';
+import { publishArticle } from '@aihot/backend/publication/publish';
+import { searchV1Ids, setFullXorMaxPubsForTest } from '@aihot/backend/publication/search-index';
 import { v1Items } from '@aihot/backend/publication/v1';
 import { itemFeed } from '@aihot/backend/publication/feeds';
 import { listReports } from '@aihot/backend/publication/reports';
@@ -140,13 +142,72 @@ test('unchanged pool and timeline revalidate with 304 while a content change ret
   }
 });
 
-test('in-memory search tracks body-only pool_search updates via incremental publication watermarks', async () => {
-  const token = `bodydelta_${tag()}`;
-  // Warm the index before mutating pool_search while touching publications.updated_at (as publishArticleTx does).
-  assert.equal((await loadPool({ ...filters, tag: null, tab: 'relevance', q: token, now })).total, 0);
-  await sql`UPDATE pool_search SET body = body || ' ' || ${token} WHERE article_id = ${id(2)}`;
-  await sql`UPDATE publications SET updated_at = now() WHERE article_id = ${id(2)}`;
-  const afterAdd = await loadPool({ ...filters, tag: null, tab: 'relevance', q: token, now });
-  assert.deepEqual(afterAdd.items.map((i) => i.id), [id(2)]);
-  assert.equal((await v1Items({ mode: 'all', window: '7d', by: 'timeline', category: null, q: token, limit: 10, cursor: null }, now)).items[0]?.id, id(2));
+test('in-memory search tracks body-only pool_search updates, out-of-order timestamps, revocations and withdrawals on the production watermark path', async () => {
+  const wmSource = `test-wm-${T}`;
+  const artId = `${T}-watermark`;
+  await sql`INSERT INTO sources (id, name, kind, tier, participation_mode, site_fulltext, next_fetch_at)
+    VALUES (${wmSource}, 'Watermark fixture', 'rss', 'T1', 'editorial', true, '2100-01-01')`;
+  await sql`INSERT INTO articles (id, source_id, identity_key, url, title, discovered_at, timeline_at, published_at, body_status, body_text, grouping_status, language)
+    VALUES (${artId}, ${wmSource}, ${artId}, ${`https://example.org/${artId}`}, 'Watermark report', ${now}, ${now}, ${now}, 'ok', 'initial body', 'complete', 'en')`;
+  await sql`INSERT INTO analyses (article_id, input_revision, origin, relevance, category, title_zh, summary_zh, score, selected)
+    VALUES (${artId}, 1, 'rule', 'pass', 'ai-models', '水印测试标题', '水印测试摘要', 80, false)`;
+  await publishArticle(artId);
+
+  setFullXorMaxPubsForTest(0);
+  try {
+    const token = `bodydelta_${tag()}`;
+    assert.equal((await loadPool({ ...filters, tag: null, tab: 'relevance', q: token, now })).total, 0);
+
+    // Exercise publishArticleTx updating pool_search.body alone while publications columns stay identical.
+    await sql`UPDATE articles SET body_text = ${`initial body ${token}`} WHERE id = ${artId}`;
+    await publishArticle(artId);
+    const afterAdd = await loadPool({ ...filters, tag: null, tab: 'relevance', q: token, now });
+    assert.deepEqual(afterAdd.items.map((i) => i.id), [artId]);
+    assert.equal((await v1Items({ mode: 'all', window: '7d', by: 'timeline', category: null, q: token, limit: 10, cursor: null }, now)).items[0]?.id, artId);
+
+    // A publication transaction that commits after a later one still has an older updated_at.
+    const olderToken = `oldercommit_${tag()}`;
+    const olderQuery = { ...filters, tag: null, tab: 'relevance' as const, q: olderToken, now };
+    await sql.begin(async tx => {
+      await tx`UPDATE publications SET title = title || ' ' || ${olderToken}, search_text = search_text || ' ' || ${olderToken}, updated_at = now() WHERE article_id = ${artId}`;
+      await tx`UPDATE pool_search SET direct = direct || ' ' || ${olderToken} WHERE article_id = ${artId}`;
+      await sql`UPDATE publications SET updated_at = now() WHERE article_id = ${id(2)}`;
+      assert.equal((await loadPool(olderQuery)).total, 0, 'the later writer has committed while the older writer is still open');
+    });
+    assert.deepEqual((await loadPool(olderQuery)).items.map((i) => i.id), [artId]);
+
+    // Unconditional updated_at index catches eligible=true -> false revocation.
+    await sql`UPDATE publications SET eligible = false, selected = false, updated_at = now() WHERE article_id = ${artId}`;
+    assert.equal((await loadPool({ ...filters, tag: null, tab: 'relevance', q: token, now })).total, 0);
+
+    // An old, original-restricted article stays in the restricted set as it is withdrawn and restored.
+    // Warm after aging it out of the recent window so neither change can be found there.
+    await sql`UPDATE publications SET eligible = true, suppress_original = true, body_mode = 'summary',
+      title = title || ' ' || ${token}, search_text = search_text || ' ' || ${token},
+      updated_at = now() - interval '1 day' WHERE article_id = ${artId}`;
+    await sql`UPDATE pool_search SET direct = direct || ' ' || ${token} WHERE article_id = ${artId}`;
+    const readMatches = async () => {
+      const input = { ...filters, tag: null, q: token, now };
+      const [byRelevance, byTime, api] = await Promise.all([
+        loadPool({ ...input, tab: 'relevance' }),
+        loadPool({ ...input, tab: 'time' }),
+        searchV1Ids(sql, {
+          mode: 'all', by: 'timeline', category: null, terms: [token],
+          windowStartMs: +now - 86_400_000, nowMs: +now, after: null, limit: 10,
+        }),
+      ]);
+      return [byRelevance.total, byTime.total, api];
+    };
+    assert.deepEqual(await readMatches(), [1, 1, [artId]]);
+    try {
+      await sql`UPDATE publications SET visibility = 'withdrawn' WHERE article_id = ${artId}`;
+      assert.deepEqual(await readMatches(), [0, 0, []], 'a withdrawn article contributes no matches to any search');
+      await sql`UPDATE publications SET visibility = 'public' WHERE article_id = ${artId}`;
+      assert.deepEqual(await readMatches(), [1, 1, [artId]], 'restoring a restricted article restores its searchable summary');
+    } finally {
+      await sql`UPDATE publications SET visibility = 'public', suppress_original = false, body_mode = 'full', updated_at = now() WHERE article_id = ${artId}`;
+    }
+  } finally {
+    setFullXorMaxPubsForTest(5_000);
+  }
 });

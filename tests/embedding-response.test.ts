@@ -8,7 +8,7 @@ import { stub, tag } from "./setup.ts";
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { closeDb, sql } from "@aihot/backend/db";
-import { EMBEDDING_DIMS, ensureEmbeddings } from "@aihot/backend/providers/embeddings";
+import { EMBEDDING_DIMS, ensureEmbeddings, pruneExpiredEmbeddings } from "@aihot/backend/providers/embeddings";
 import { ModelOutputError, ReceiptBusyError } from "@aihot/backend/providers/receipts";
 
 let answer: unknown;
@@ -162,4 +162,55 @@ test("when another call stored part of a stored batch meanwhile, only the rest i
   assert.equal(first!.attempts, 1);
   const [rest] = await sql`SELECT status FROM receipts WHERE purpose='embedding' AND subject=${`article:${items[1]!.id}`}`;
   assert.equal(rest!.status, "completed");
+});
+
+test("expired recall vectors are pruned while active candidates and reading-window selections remain", async () => {
+  const id = tag();
+  const sourceId = `src-emb-${id}`;
+  const oldPlain = `${id}-old-plain`;
+  const oldSelected = `${id}-old-sel`;
+  const ancientSelected = `${id}-ancient-sel`;
+  const recentPlain = `${id}-recent`;
+  const candidateBefore = new Date("2026-11-09T00:00:00Z");
+  const selectedBefore = new Date("2026-09-26T00:00:00Z");
+  const thirtyDaysAgo = new Date("2026-10-31T00:00:00Z");
+  const eightyDaysAgo = new Date("2026-09-10T00:00:00Z");
+  const recentAt = new Date("2026-11-25T00:00:00Z");
+
+  await sql`INSERT INTO sources (id, name, kind, config, tier, participation_mode) VALUES (${sourceId}, 'Emb Source', 'rss', '{}'::jsonb, 'T2', 'editorial')`;
+  try {
+    for (const [aid, disc] of [[oldPlain, thirtyDaysAgo], [oldSelected, thirtyDaysAgo], [ancientSelected, eightyDaysAgo], [recentPlain, recentAt]] as const) {
+      await sql`INSERT INTO articles (id, source_id, identity_key, url, title, discovered_at, timeline_at) VALUES (${aid}, ${sourceId}, ${aid}, ${`https://example.com/${aid}`}, ${aid}, ${disc}, ${disc})`;
+    }
+    for (const [aid, disc] of [[oldSelected, thirtyDaysAgo], [ancientSelected, eightyDaysAgo]] as const) {
+      await sql`INSERT INTO publications (article_id, source_id, channel, url, title, discovered_at, timeline_at, sort_at, visible_after, selected, seat, eligible, visibility)
+                VALUES (${aid}, ${sourceId}, 'news', ${`https://example.com/${aid}`}, ${aid}, ${disc}, ${disc}, ${disc}, ${disc}, true, true, true, 'public')`;
+    }
+    answer = { data: [0, 1, 2, 3].map((index) => ({ index, embedding: vector(index + 1) })) };
+    await ensureEmbeddings([
+      { id: oldPlain, text: `${id} t0` },
+      { id: oldSelected, text: `${id} t1` },
+      { id: ancientSelected, text: `${id} t2` },
+      { id: recentPlain, text: `${id} t3` },
+    ]);
+    await sql`UPDATE embeddings SET created_at = ${thirtyDaysAgo} WHERE ref_id IN (${oldPlain}, ${oldSelected})`;
+    await sql`UPDATE embeddings SET created_at = ${eightyDaysAgo} WHERE ref_id = ${ancientSelected}`;
+    await sql`UPDATE embeddings SET created_at = ${recentAt} WHERE ref_id = ${recentPlain}`;
+
+    const removed = await pruneExpiredEmbeddings({ candidateBefore, selectedBefore });
+    assert.equal(removed, 2);
+    const kept = (await sql<{ ref_id: string }[]>`SELECT ref_id FROM embeddings WHERE ref_id IN (${oldPlain}, ${oldSelected}, ${ancientSelected}, ${recentPlain}) ORDER BY ref_id`).map((r) => r.ref_id);
+    assert.deepEqual(kept, [oldSelected, recentPlain].sort());
+
+    // Re-requesting a pruned vector recomputes cleanly through the existing receipt recovery path.
+    answer = { data: [{ index: 0, embedding: vector(9) }] };
+    const recomputed = await ensureEmbeddings([{ id: oldPlain, text: `${id} t0` }]);
+    assert.deepEqual(recomputed.get(oldPlain), vector(9));
+  } finally {
+    await sql`DELETE FROM publications WHERE source_id = ${sourceId}`;
+    await sql`DELETE FROM embeddings WHERE ref_id IN (${oldPlain}, ${oldSelected}, ${ancientSelected}, ${recentPlain})`;
+    await sql`DELETE FROM articles WHERE source_id = ${sourceId}`;
+    await sql`DELETE FROM sources WHERE id = ${sourceId}`;
+    await sql`DELETE FROM receipts WHERE subject LIKE ${`article:${id}%`}`;
+  }
 });

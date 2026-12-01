@@ -1,9 +1,10 @@
 // Text embeddings through receipts, used only for recall. Any OpenAI-compatible /embeddings endpoint
 // (EMBEDDING_BASE_URL, EMBEDDING_API_KEY, EMBEDDING_MODEL); with a DashScope key and nothing else set,
 // Aliyun text-embedding-v4 at 1024 dimensions. Without either, recall compares the texts themselves.
-// The embeddings table is where vectors are kept: once a batch is stored there, its receipt keeps the
-// answer without them, the bulk of a receipt. Recall asks only for texts the table lacks, so a stored
-// batch comes up again only through a concurrent call or texts replaced and back (fillBatch).
+// The embeddings table is where vectors are kept while an article stays within recall or reading-context
+// windows: once a batch is stored there, its receipt keeps the answer without them, the bulk of a receipt.
+// Recall asks only for texts the table lacks, so a stored batch comes up again only through a concurrent
+// call or texts replaced or aged out and needed again (fillBatch).
 import { credential, modelCallsEnabled } from "../config.ts";
 import { sql } from "../db.ts";
 import { sha256 } from "../lib/ids.ts";
@@ -145,4 +146,27 @@ export async function ensureEmbeddings(items: Array<{ id: string; text: string }
     if (vector) out.set(i.id, vector);
   }
   return out;
+}
+
+/**
+ * Removes article vectors that have aged past the candidate recall window (`candidateBefore`) and, for
+ * selected publications, past the reading-context window (`selectedBefore`). If an archived item is ever
+ * manually regrouped later, `fillBatch` recomputes its vector on demand.
+ */
+export async function pruneExpiredEmbeddings(opts: { candidateBefore: Date; selectedBefore: Date }): Promise<number> {
+  const removed = await sql`
+    DELETE FROM embeddings e
+    WHERE e.kind = 'article'
+      AND e.created_at < ${opts.candidateBefore}
+      AND NOT EXISTS (
+        SELECT 1 FROM articles a WHERE a.id = e.ref_id AND a.discovered_at >= ${opts.candidateBefore}
+      )
+      AND (
+        e.created_at < ${opts.selectedBefore}
+        OR NOT EXISTS (
+          SELECT 1 FROM publications p
+          WHERE p.article_id = e.ref_id AND p.selected AND p.discovered_at >= ${opts.selectedBefore}
+        )
+      )`;
+  return removed.count;
 }

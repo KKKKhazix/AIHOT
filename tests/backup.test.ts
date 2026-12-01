@@ -247,10 +247,10 @@ test("persistent packing failure still sends the database and reports incomplete
   assert.deepEqual(await readFile(path.join(config.dataDir, "feedback-screenshots/failure.png")), PNG);
 });
 
-test("local retention keeps three dump/archive pairs without deleting source attachments", async () => {
+test("local retention keeps the latest dump/archive pair without deleting source attachments", async () => {
   await save("feedback-screenshots/retained.png");
   for (const day of [1, 2, 3, 4]) await runBackup(new Date(`2026-11-0${day}T04:00:00Z`));
-  assert.deepEqual((await readdir(path.join(config.dataDir, "backups"))).sort(), [2, 3, 4].flatMap(day => [`${stem}-2026110${day}0400.dump`, `${stem}-files-2026110${day}0400.tar.gz`]).sort());
+  assert.deepEqual((await readdir(path.join(config.dataDir, "backups"))).sort(), [`${stem}-202611040400.dump`, `${stem}-files-202611040400.tar.gz`].sort());
   assert.deepEqual(await readFile(path.join(config.dataDir, "feedback-screenshots/retained.png")), PNG);
 });
 

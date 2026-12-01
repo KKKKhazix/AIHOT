@@ -15,7 +15,8 @@ import { sql } from "../db.ts";
 import { FEEDBACK_SCREENSHOTS_DIR, screenshotsForwarded } from "./feedback.ts";
 
 const run = promisify(execFile);
-const KEEP_LOCAL = 3;
+// Keep only the latest verified local pair once uploaded to the object store.
+const KEEP_LOCAL = 1;
 
 export interface Store {
   secretId: string;

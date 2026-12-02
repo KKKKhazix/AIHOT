@@ -391,6 +391,9 @@ test("a Chinese page's credit line and share headings go, its last sentence stay
   }
   // An empty block between the article and its footer does not stop the trim.
   assert.equal(trimTrailingChrome(`${article}<p>某某网原创文章，未经授权禁止转载。详情见转载须知。</p><p></p><p>分享：</p><p>相关文章</p>`), article);
+  // An article that simply ends on a rule or a blank paragraph keeps it.
+  assert.equal(trimTrailingChrome(`${article}<hr>`), `${article}<hr>`);
+  assert.equal(trimTrailingChrome(`${article}<p></p>`), `${article}<p></p>`);
   // The credit line can be split by links, and still goes with the body's last full stop.
   assert.equal(
     trimTrailingChrome(`${article}<p>某某网原创文章，<a href="https://example.org/terms">未经授权禁止转载</a>。详情见<a href="https://example.org/reprint">转载须知</a>。</p>`),

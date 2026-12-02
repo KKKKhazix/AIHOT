@@ -218,7 +218,11 @@ export function trimTrailingChrome(html: string): string {
     break;
   }
   // The credit line can also close the last sentence, inside its own brackets: the body stays, the credit goes.
-  if (dropTrailingCredit($.root()[0] as unknown as { children?: unknown[] })) removed = true;
+  if (dropTrailingCredit($.root()[0] as unknown as { children?: unknown[] })) {
+    removed = true;
+    // A link that held only credit text is left empty, and an empty link reads "[](…)" in the Markdown export.
+    $("a, span, strong, em, b, i, u, s, del, mark").filter((_, el) => !collapse($(el).text()) && !$(el).find("img, video, picture").length).remove();
+  }
   return removed ? $.html() : html;
 }
 

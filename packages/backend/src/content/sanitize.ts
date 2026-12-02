@@ -183,7 +183,8 @@ export function trimTrailingChrome(html: string): string {
   let removed = false;
   while (blocks.length > 1) {
     const last = $(blocks[blocks.length - 1]!);
-    if (last.find("img, video, picture").length) break;
+    // The block can be the media itself (a bare <img> left by an unwrapped container), not only hold it.
+    if (last.is("img, video, picture") || last.find("img, video, picture").length) break;
     const text = collapse(last.text());
     if (!text) {
       // An empty block between the article and its footer is invisible: it does not stop the trim.

@@ -385,6 +385,10 @@ test("a Chinese page's credit line and share headings go, its last sentence stay
   // Some pages put the share block after the credit line, others before it, and the headings come bare.
   assert.equal(trimTrailingChrome(`${article}<p>某某网原创文章，未经授权禁止转载。详情见转载须知。</p><p>分享：</p><p>相关文章</p>`), article);
   assert.equal(trimTrailingChrome(`${article}<p>分享：</p><p>相关文章</p><p>某某网原创文章，未经授权禁止转载。详情见转载须知。</p>`), article);
+  // A bare image or video closing the body is the article's own, not an empty block.
+  for (const media of ['<img src="https://example.org/a.png">', '<video src="https://example.org/a.mp4" controls></video>']) {
+    assert.equal(trimTrailingChrome(`${article}${media}`), `${article}${media}`);
+  }
   // An empty block between the article and its footer does not stop the trim.
   assert.equal(trimTrailingChrome(`${article}<p>某某网原创文章，未经授权禁止转载。详情见转载须知。</p><p></p><p>分享：</p><p>相关文章</p>`), article);
   // The credit line can be split by links, and still goes with the body's last full stop.

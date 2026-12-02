@@ -434,7 +434,13 @@ test("a Chinese closing sentence about a reprint or a copyright is the article's
     trimTrailingChrome(`${before}<p>正文最后一句。某某网原创文章，<a href="https://example.org/terms">未经授权禁止转载</a>。</p>`),
     `${before}<p>正文最后一句。</p>`,
   );
-  // Cutting the credit keeps the escaped text in front of it escaped.
+  // Only the last block is read and tidied: a credit before a closing image, and the blank spans of other blocks, stay.
+  const pictured = `${before}<p>图前一句。（本文首发于某某App）</p><img src="https://example.org/a.png">`;
+  assert.equal(trimTrailingChrome(pictured), pictured);
+  assert.equal(
+    trimTrailingChrome(`<p>OpenAI<span> </span>API。</p><p>正文最后一句。某某网原创文章，未经授权禁止转载。</p>`),
+    `<p>OpenAI<span> </span>API。</p><p>正文最后一句。</p>`,
+  );
   assert.equal(
     trimTrailingChrome(`${before}<p>&lt;img src=x onerror=alert(1)&gt;正文。（本文首发于某某App，作者｜某某）</p>`),
     `${before}<p>&lt;img src=x onerror=alert(1)&gt;正文。</p>`,

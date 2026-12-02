@@ -189,36 +189,25 @@ function isCjkCredit(text: string): boolean {
 
 export function trimTrailingChrome(html: string): string {
   const $ = cheerio.load(html, null, false);
-  let blocks = $.root().children().toArray();
+  const blocks = $.root().children().toArray();
   let removed = false;
-  while (blocks.length > 1) {
-    const last = $(blocks[blocks.length - 1]!);
+  // Empty blocks (a blank paragraph, a rule) do not stop the trim; they go only with a footer in front of them,
+  // so an article that simply ends on a rule keeps it.
+  let empty: typeof blocks = [];
+  let at = blocks.length - 1;
+  for (; at > 0; at--) {
+    const last = $(blocks[at]!);
     // The block can be the media itself (a bare <img> left by an unwrapped container), not only hold it.
     if (last.is("img, video, picture") || last.find("img, video, picture").length) break;
     const text = collapse(last.text());
-    if (!text) {
-      // An empty block between the article and its footer is invisible: it does not stop the trim.
-      last.remove();
-      blocks = blocks.slice(0, -1);
-      removed = true;
-      continue;
-    }
+    if (!text) { empty.push(blocks[at]!); continue; }
     // Bare share headings read as a colon at the end ("分享："), so they are checked before the full-stop guard.
     const heading = text.length <= 12 && TRAILING_CHROME_CJK.some((re) => re.test(text));
-    if (heading || isCjkCredit(text)) {
-      last.remove();
-      blocks = blocks.slice(0, -1);
-      removed = true;
-      continue;
-    }
-    if (!/[.。!！?？:：]$/.test(text)) {
-      if (!TRAILING_CHROME.some((re) => re.test(text))) break;
-      last.remove();
-      blocks = blocks.slice(0, -1);
-      removed = true;
-      continue;
-    }
-    break;
+    const chrome = heading || isCjkCredit(text) || (!/[.。!！?？:：]$/.test(text) && TRAILING_CHROME.some((re) => re.test(text)));
+    if (!chrome) break;
+    for (const el of [...empty, blocks[at]!]) $(el).remove();
+    empty = [];
+    removed = true;
   }
   // The credit line can also close the last sentence, inside its own brackets: the body stays, the credit goes.
   if (dropTrailingCredit($.root()[0] as unknown as { children?: unknown[] })) {

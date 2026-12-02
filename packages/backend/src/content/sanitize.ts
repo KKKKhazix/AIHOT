@@ -175,9 +175,12 @@ const TRAILING_CREDIT_CJK = [
   /^(?:(?:本文|文章|本站|图片|图像)版权归.{0,24}|版权归(?:原作者|作者|原权利人|原出处|本站|本网).{0,12})所有$/,
   /^(?:免责声明|责任编辑)[：:].{0,40}$/,
 ];
+// A credit also speaks of this article or this site: a rule in the same words about someone else's work is news
+// ("未经作者授权，平台不得转载。" "图片版权归摄影师所有。"). Missing a bare credit only leaves a line in the body.
+const SELF_REFERENCE = /本文|本站|本网|原创(?:文章|稿件)|转载须知|版权声明|^(?:免责声明|责任编辑)[：:]/;
 // The bracket opens with the credit in its fixed wording; a note that only starts like one
-// ("（本文首发时附带的数据集现已开放下载）") is prose.
-const CREDIT_TAIL = /[（(](?:本文首发(?:于|在)|本文由[^）)]{0,30}?授权|本文系[^）)]{0,30}?(?:授权|原创)|责任编辑[：:]|编译[：:])[^）)]{0,40}?[）)][。.]?$/;
+// ("（本文首发时附带的数据集现已开放下载）" "（本文首发于 2023 年，数据已更新）" "（编译：make all）") is prose.
+const CREDIT_TAIL = /[（(](?:本文首发(?:于|在)(?![\s\d])|本文由[^）)]{0,30}?授权|本文系[^）)]{0,30}?(?:授权|原创)|责任编辑[：:])[^）)]{0,40}?[）)][。.]?$/;
 /** The longest credit line worth reading; a longer block is the article's own text, not a credit. */
 const CREDIT_MAX = 60;
 
@@ -185,7 +188,8 @@ const CREDIT_MAX = 60;
 function isCjkCredit(text: string): boolean {
   if (text.length > CREDIT_MAX) return false;
   const sentences = text.split(/[。！!？?；;]/).map((s) => s.trim()).filter(Boolean);
-  return sentences.length > 0 && sentences.every((s) => TRAILING_CREDIT_CJK.some((re) => re.test(s)));
+  return sentences.length > 0 && sentences.every((s) => TRAILING_CREDIT_CJK.some((re) => re.test(s)))
+    && sentences.some((s) => SELF_REFERENCE.test(s));
 }
 
 export function trimTrailingChrome(html: string): string {

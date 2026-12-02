@@ -433,9 +433,15 @@ test("a Chinese closing sentence about a reprint or a copyright is the article's
     "<p>平台上的原创内容，版权归创作者所有。</p>",
     "<p>结论如此。（本文首发时附带的数据集现已开放下载）</p>",
     "<p>详见项目主页的版权声明。</p>",
+    // A rule about someone else's work, in the same words a credit uses.
+    "<p>新规很明确。未经作者授权，平台不得转载。</p>",
+    "<p>未经作者授权，平台不得转载。</p>",
+    "<p>结论很简单。图片版权归摄影师所有。</p>",
+    "<p>运行即可看到结果。（编译：make all）</p>",
+    "<p>结论如此。（本文首发于 2023 年，数据已更新）</p>",
   ]) assert.equal(trimTrailingChrome(before + end), before + end);
   // The site's own label in front of the notice, and a copyright line that names what it covers, are still credits.
-  for (const credit of ["某某网原创稿件，未经许可，不得转载。", "本文版权归某某网所有。", "版权归原作者所有。详见《版权声明》。"]) {
+  for (const credit of ["某某网原创稿件，未经许可，不得转载。", "本文版权归某某网所有。", "版权归原作者所有。详见《版权声明》。", "责任编辑：某某"]) {
     assert.equal(trimTrailingChrome(`${before}<p>${credit}</p>`), before);
   }
   // A credit after the last sentence of the same block goes, and that sentence stays, however short.

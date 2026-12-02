@@ -410,6 +410,10 @@ test("a Chinese page's credit line and share headings go, its last sentence stay
   // A long body costs one pass over its tail, so thousands of its own full stops change nothing.
   const long = "<p>这一句是正文。</p>".repeat(3000);
   assert.equal(trimTrailingChrome(`${long}<p>某某网原创文章，未经授权禁止转载。详情见转载须知。</p>`), long);
+  // And so does a long last block that carries the credit itself.
+  const sentences = "这一句是正文。".repeat(3000);
+  assert.equal(trimTrailingChrome(`<p>前文。</p><p>${sentences}某某网原创文章，未经授权禁止转载。</p>`), `<p>前文。</p><p>${sentences}</p>`);
+  assert.equal(trimTrailingChrome(`<p>前文。</p><p>${sentences}（本文首发于某某App）</p>`), `<p>前文。</p><p>${sentences}</p>`);
 });
 
 test("a Chinese closing sentence about a reprint or a copyright is the article's own", () => {
@@ -448,6 +452,12 @@ test("a Chinese closing sentence about a reprint or a copyright is the article's
     trimTrailingChrome(`<p>OpenAI<span> </span>API。</p><p>正文最后一句。某某网原创文章，未经授权禁止转载。</p>`),
     `<p>OpenAI<span> </span>API。</p><p>正文最后一句。</p>`,
   );
+  // Only what the cut emptied is tidied: a blank span between the last block's own words stays.
+  assert.equal(
+    trimTrailingChrome(`${before}<p>OpenAI<span> </span>API。某某网原创文章，未经授权禁止转载。</p>`),
+    `${before}<p>OpenAI<span> </span>API。</p>`,
+  );
+  // Cutting the credit keeps the escaped text in front of it escaped.
   assert.equal(
     trimTrailingChrome(`${before}<p>&lt;img src=x onerror=alert(1)&gt;正文。（本文首发于某某App，作者｜某某）</p>`),
     `${before}<p>&lt;img src=x onerror=alert(1)&gt;正文。</p>`,

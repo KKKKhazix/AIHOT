@@ -213,19 +213,26 @@ export function trimTrailingChrome(html: string): string {
   // The credit line can also close the last block's last sentence, inside its own brackets: the sentence stays, the
   // credit goes. Only that block is read and tidied; a block holding media ends the body on the media, not on prose.
   const tail = blocks[at];
-  if (tail && !$(tail).is("img, video, picture") && !$(tail).find("img, video, picture").length
-    && dropTrailingCredit(tail as unknown as { children?: unknown[] })) {
-    removed = true;
-    // A link that held only credit text is left empty, and an empty link reads "[](…)" in the Markdown export.
-    $(tail).find("a, span, strong, em, b, i, u, s, del, mark").filter((_, el) => !collapse($(el).text())).remove();
+  const cut = tail && !$(tail).is("img, video, picture") && !$(tail).find("img, video, picture").length
+    ? dropTrailingCredit(tail as unknown as { children?: unknown[] }) : [];
+  if (cut.length) removed = true;
+  // A link that held only credit text is left empty, and an empty link reads "[](…)" in the Markdown export. Only
+  // what the cut emptied goes: a blank <span> </span> of the article's own is a space between its words.
+  for (const node of cut) {
+    let el = $(node as never).parent();
+    while (el.is("a, span, strong, em, b, i, u, s, del, mark") && !collapse(el.text())) {
+      const up = el.parent();
+      el.remove();
+      el = up;
+    }
   }
   return removed ? $.html() : html;
 }
 
-/** Takes a closing credit out of the body, keeping the article's own sentences that share its block. */
-function dropTrailingCredit(root: { children?: unknown[] }): boolean {
+/** Takes a closing credit out of the block, keeping the article's own sentences in it; returns the text it cut. */
+function dropTrailingCredit(root: { children?: unknown[] }): Array<{ data: string }> {
   const nodes = textNodes(root);
-  if (!nodes.length) return false;
+  if (!nodes.length) return [];
   const raw = nodes.map((n) => n.data).join("");
   const end = raw.trimEnd().length;
   // A credit line closing the body, after the article's own full stop — possibly behind a link or two.
@@ -234,27 +241,28 @@ function dropTrailingCredit(root: { children?: unknown[] }): boolean {
     if (raw[i] !== "。") continue;
     const cand = collapse(raw.slice(i + 1, end));
     if (!isCjkCredit(cand)) continue;
-    truncateText(nodes, i + 1);
-    return true;
+    return truncateText(nodes, i + 1);
   }
-  // Or the credit closes the last sentence inside its own brackets, with the body's last character inside them.
-  const trimmed = raw.slice(0, end);
-  const match = CREDIT_TAIL.exec(trimmed);
-  if (!match) return false;
-  truncateText(nodes, end - match[0].length);
-  return true;
+  // Or the credit closes the last sentence inside its own brackets, with the block's last character inside them.
+  // A bracketed credit is far shorter than CREDIT_MAX * 2, so only that much of the tail is read.
+  const match = CREDIT_TAIL.exec(raw.slice(Math.max(0, end - CREDIT_MAX * 2), end));
+  if (!match) return [];
+  return truncateText(nodes, end - match[0].length);
 }
 
-/** Keeps the first `keep` characters of the block's text and drops everything after them. */
-function truncateText(nodes: Array<{ data: string; node?: unknown }>, keep: number): void {
+/** Keeps the first `keep` characters of the block's text, drops everything after them and returns the nodes cut. */
+function truncateText(nodes: Array<{ data: string }>, keep: number): Array<{ data: string }> {
+  const cut: Array<{ data: string }> = [];
   let at = 0;
   for (const entry of nodes) {
     const len = entry.data.length;
     if (at + len <= keep) { at += len; continue; }
     if (at < keep) entry.data = entry.data.slice(0, keep - at).trimEnd();
     else entry.data = "";
+    cut.push(entry);
     at += len;
   }
+  return cut;
 }
 
 function textNodes(node: { children?: unknown[] } | undefined): Array<{ data: string }> {

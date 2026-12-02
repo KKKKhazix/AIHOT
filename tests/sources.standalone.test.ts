@@ -417,7 +417,13 @@ test("a Chinese closing sentence about a reprint or a copyright is the article's
     // The same sentence as a block of its own after another block, not only as the whole body.
     "<p>该站声明未经授权禁止转载，但这篇报道仍然可以引用。</p>",
     "<p>前文很长。法院最终认定，该公司未经授权转载了大量文章。</p>",
+    // A conclusion that reads exactly like a credit after its own opening words.
+    "<p>法院认定，版权归创作者所有。</p>",
+    "<p>法院裁定，未经许可不得转载。</p>",
+    "<p>结论如此。（论文的实验细节见本文首发时附带的数据）</p>",
   ]) assert.equal(trimTrailingChrome(before + end), before + end);
+  // The site's own label in front of the notice is still the credit.
+  assert.equal(trimTrailingChrome(`${before}<p>本文为某某原创，未经授权不得转载。</p>`), before);
   // A credit after the last sentence of the same block goes, and that sentence stays, however short.
   assert.equal(trimTrailingChrome(`${before}<p>正文最后一句。某某网原创文章，未经授权禁止转载。</p>`), `${before}<p>正文最后一句。</p>`);
   // A link that held only the credit goes with it.

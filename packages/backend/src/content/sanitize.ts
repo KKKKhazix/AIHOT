@@ -165,15 +165,18 @@ const TRAILING_CHROME = [
 const TRAILING_CHROME_CJK = [
   /^分享(?:到)?[：:]?$/, /^相关(?:文章|阅读|推荐|报道)$/, /^推荐阅读$/, /^热门(?:文章|阅读|评论)$/, /^猜你喜欢$/, /^更多(?:文章|内容|报道)$/,
 ];
-// Each pattern is a whole credit sentence: news about a reprint or a copyright ruling ("该公司未经授权转载……",
-// "法院认定，生成图片的版权归使用者所有") ends the same way and must stay.
+// Each pattern is a whole credit sentence that opens with its own phrase, or with the site's own "原创" label in
+// front of a reprint notice ("某某网原创文章，未经授权禁止转载"). A report's conclusion opens with its own words
+// ("法院裁定，未经许可不得转载。" "法院认定，版权归创作者所有。") and must stay.
+const ORIGINAL_LABEL = "(?:[^，,]{0,16}?(?:原创|独家)(?:文章|内容|稿件)?[，,])?";
 const TRAILING_CREDIT_CJK = [
-  /^.{0,48}?(?:未经|未获).{0,10}(?:授权|许可)[，,]?.{0,6}?(?:禁止|不得|严禁|谢绝|请勿).{0,8}?(?:转载|翻录)$/,
-  /^.{0,48}?(?:详情见|详见|参见).{0,10}(?:转载须知|版权声明)$/,
-  /^(?:.{0,40}[，,])?(?:本文|文章|本站|图片|图像)?版权归.{0,24}所有$/,
-  /^.{0,48}?(?:免责声明|责任编辑)[：:]/,
+  new RegExp(`^${ORIGINAL_LABEL}(?:本文)?(?:未经|未获).{0,10}(?:授权|许可)[，,]?.{0,6}?(?:禁止|不得|严禁|谢绝|请勿).{0,8}?(?:转载|翻录)$`),
+  /^(?:详情见|详见|参见).{0,10}(?:转载须知|版权声明)$/,
+  new RegExp(`^${ORIGINAL_LABEL}(?:本文|文章|本站|图片|图像)?版权归.{0,24}所有$`),
+  /^(?:免责声明|责任编辑)[：:].{0,40}$/,
 ];
-const CREDIT_TAIL = /[（(][^（）()]{0,60}?(?:本文首发|本文由[^）)]{0,30}?(?:授权|发布)|本文系[^）)]{0,30}?(?:授权|原创)|责任编辑[：:]|编译[：:])[^）)]{0,40}?[）)][。.]?$/;
+// The bracket opens with the credit; a note that only mentions one ("（实验细节见本文首发时附带的数据）") is prose.
+const CREDIT_TAIL = /[（(](?:本文首发|本文由[^）)]{0,30}?(?:授权|发布)|本文系[^）)]{0,30}?(?:授权|原创)|责任编辑[：:]|编译[：:])[^）)]{0,40}?[）)][。.]?$/;
 /** The longest credit line worth reading; a longer block is the article's own text, not a credit. */
 const CREDIT_MAX = 60;
 

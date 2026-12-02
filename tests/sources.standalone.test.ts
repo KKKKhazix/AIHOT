@@ -420,6 +420,11 @@ test("a Chinese closing sentence about a reprint or a copyright is the article's
   ]) assert.equal(trimTrailingChrome(before + end), before + end);
   // A credit after the last sentence of the same block goes, and that sentence stays, however short.
   assert.equal(trimTrailingChrome(`${before}<p>正文最后一句。某某网原创文章，未经授权禁止转载。</p>`), `${before}<p>正文最后一句。</p>`);
+  // A link that held only the credit goes with it.
+  assert.equal(
+    trimTrailingChrome(`${before}<p>正文最后一句。某某网原创文章，<a href="https://example.org/terms">未经授权禁止转载</a>。</p>`),
+    `${before}<p>正文最后一句。</p>`,
+  );
   // Cutting the credit keeps the escaped text in front of it escaped.
   assert.equal(
     trimTrailingChrome(`${before}<p>&lt;img src=x onerror=alert(1)&gt;正文。（本文首发于某某App，作者｜某某）</p>`),

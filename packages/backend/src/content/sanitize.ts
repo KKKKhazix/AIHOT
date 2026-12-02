@@ -209,11 +209,14 @@ export function trimTrailingChrome(html: string): string {
     empty = [];
     removed = true;
   }
-  // The credit line can also close the last sentence, inside its own brackets: the body stays, the credit goes.
-  if (dropTrailingCredit($.root()[0] as unknown as { children?: unknown[] })) {
+  // The credit line can also close the last block's last sentence, inside its own brackets: the sentence stays, the
+  // credit goes. Only that block is read and tidied; a block holding media ends the body on the media, not on prose.
+  const tail = blocks[at];
+  if (tail && !$(tail).is("img, video, picture") && !$(tail).find("img, video, picture").length
+    && dropTrailingCredit(tail as unknown as { children?: unknown[] })) {
     removed = true;
     // A link that held only credit text is left empty, and an empty link reads "[](…)" in the Markdown export.
-    $("a, span, strong, em, b, i, u, s, del, mark").filter((_, el) => !collapse($(el).text()) && !$(el).find("img, video, picture").length).remove();
+    $(tail).find("a, span, strong, em, b, i, u, s, del, mark").filter((_, el) => !collapse($(el).text())).remove();
   }
   return removed ? $.html() : html;
 }

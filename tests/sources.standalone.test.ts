@@ -409,6 +409,24 @@ test("a Chinese page's credit line and share headings go, its last sentence stay
   assert.equal(trimTrailingChrome(`${long}<p>某某网原创文章，未经授权禁止转载。详情见转载须知。</p>`), long);
 });
 
+test("a Chinese closing sentence about a reprint or a copyright is the article's own", () => {
+  const before = "<p>前文。</p>";
+  for (const end of [
+    "<p>法院认定该公司未经授权转载了大量文章。</p>",
+    "<p>法院认定，AI 生成图片的版权归使用者所有。</p>",
+    // The same sentence as a block of its own after another block, not only as the whole body.
+    "<p>该站声明未经授权禁止转载，但这篇报道仍然可以引用。</p>",
+    "<p>前文很长。法院最终认定，该公司未经授权转载了大量文章。</p>",
+  ]) assert.equal(trimTrailingChrome(before + end), before + end);
+  // A credit after the last sentence of the same block goes, and that sentence stays, however short.
+  assert.equal(trimTrailingChrome(`${before}<p>正文最后一句。某某网原创文章，未经授权禁止转载。</p>`), `${before}<p>正文最后一句。</p>`);
+  // Cutting the credit keeps the escaped text in front of it escaped.
+  assert.equal(
+    trimTrailingChrome(`${before}<p>&lt;img src=x onerror=alert(1)&gt;正文。（本文首发于某某App，作者｜某某）</p>`),
+    `${before}<p>&lt;img src=x onerror=alert(1)&gt;正文。</p>`,
+  );
+});
+
 test("noise words match whatever their case", () => {
   // 笔记本 is noise, but the lower-case exemption agent keeps a post about an Agent product.
   const source = { config: { ingestNoiseFilter: { dropMarkers: ["笔记本", "iphone"], keepIfMatches: ["agent"] } } } as never;

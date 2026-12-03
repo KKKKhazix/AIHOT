@@ -313,7 +313,7 @@ test("a selected fact still among the candidates is not repeated as reading cont
   selection = { addsValue: false, reason: "已覆盖" };
   const id = await report(text + "再次介绍");
   await groupArticle(id);
-  const batch = users.findLast(u => u.startsWith(`【新报道】\n标题：${text}再次介绍`))!;
+  const batch = users.findLast(u => u.includes(`【新报道】\n标题：${text}再次介绍`))!;
   assert.match(batch, /【候选 C1】/);
   assert.doesNotMatch(batch, /阅读背景/);
 });

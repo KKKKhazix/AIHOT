@@ -192,7 +192,7 @@ export async function readJsonList(source: SourceRow, opts: { force?: boolean } 
   let validator: ListingValidator | null = null;
   // A page that blocks our addresses can be read through Jina's rendered HTML, which keeps its scripts.
   if (embedded && url.startsWith(JINA_PREFIX)) {
-    text = (await jinaRead(url.slice(JINA_PREFIX.length), { purpose: "source_listing", subject: `source:${source.id}`, format: "html", perRead: true })).markdown;
+    text = (await jinaRead(url.slice(JINA_PREFIX.length), { purpose: "source_listing", subject: `source:${source.id}`, format: "html", removeSelector: "style,svg", perRead: true })).markdown;
   } else if (!url.startsWith(JINA_PREFIX) && method === "GET" && !c.bodyJson) {
     const cond = await fetchConditionalListing(url, source, headers, {
       force: opts.force,

@@ -456,8 +456,8 @@ export async function rejectReceivedResponse(receiptId: number, reason: string):
  * Compacts bulky provider responses on settled receipts older than `before` without ever causing a
  * historical rerun to pay twice:
  * 1. Time-windowed collection payloads (`jina` keyed by `day`, and `socialdata` search/scan feeds keyed
- *    by `window`) are never re-requested under an old day/window; their multi-megabyte page/feed blobs
- *    are replaced with `{"_archived":true}`.
+ *    by `window`) no longer serve a live retry after the retention period. Settle those reads even
+ *    if the consumer never recorded completion, replacing only the response with `{"_archived":true}`.
  * 2. Settled chat-completion receipts strip reasoning traces and provider envelope fields while keeping
  *    `choices[0].message.content`, `finish_reason` and `usage` intact, so un-tagged reruns (and rolled-back
  *    releases) continue to reuse the paid answer directly at zero cost.
@@ -465,9 +465,13 @@ export async function rejectReceivedResponse(receiptId: number, reason: string):
 export async function pruneCompletedReceiptResponses(before: Date): Promise<number> {
   const archivedCollections = await sql`
     UPDATE receipts
-    SET response = ${sql.json(ARCHIVED_COLLECTION_RESPONSE)}
-    WHERE status = 'completed'
-      AND coalesce(completed_at, created_at) < ${before}
+    SET response = ${sql.json(ARCHIVED_COLLECTION_RESPONSE)},
+        status = 'completed', completed_at = coalesce(completed_at, received_at, updated_at)
+    WHERE (
+      (status = 'completed' AND coalesce(completed_at, created_at) < ${before})
+      OR (status = 'received' AND coalesce(received_at, updated_at) < ${before}
+          AND (service <> 'jina' OR purpose IN ('source_listing', 'source_detail', 'body_fallback')))
+    )
       AND (service = 'jina' OR (service = 'socialdata' AND purpose IN ('source_fetch', 'x_rename_check', 'monitor.scan')))
       AND response IS NOT NULL
       AND NOT (response @> '{"_archived":true}'::jsonb)`;

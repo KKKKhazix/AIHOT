@@ -13,7 +13,6 @@ import { MentionText } from "../../components/ui/MentionText";
 import { Presence } from "../../components/ui/Presence";
 import { ScoreLabel, shownScore } from "../../components/ui/Score";
 import { copyText } from "../../lib/clipboard";
-import { fullDateTime } from "../../lib/format";
 import { localizePath, translator, useLocale, useT, type Locale } from "../../lib/i18n";
 import { siteUrl } from "../../lib/seo";
 import { ReaderToolbar } from "./ReaderTools";
@@ -103,8 +102,6 @@ export function ItemPreview({ preview }: { preview: FeedItemSummary }) {
   const isX = preview.channel === "x" && !!preview.x;
   // A post reads under its author; one that publishes a long X Article reads like an article, under its headline.
   const isPost = isX && !preview.x!.article;
-  // Without a reliable date from the original, the card's time is when it was collected, and says so.
-  const shownAt = preview.publishedAt ?? preview.timelineAt;
   return (
     <div className="mx-auto max-w-[var(--page-max-reading)] pb-8">
       {/* 更多 is there while loading too, so the bar does not change when the article arrives. */}
@@ -121,9 +118,6 @@ export function ItemPreview({ preview }: { preview: FeedItemSummary }) {
         <div className={`flex flex-wrap items-center gap-x-1.5 gap-y-1 text-ui-label text-ink-3 ${isPost ? "" : "mb-3"}`}>
           <span className="font-semibold text-ink-2">{isX ? preview.x!.authorName : preview.source.name}</span>
           {isX && <span>· @{preview.x!.handle} · X</span>}
-          <span>·</span>
-          {!preview.publishedAt && <span>{t("收录时间", "Added")}</span>}
-          <time dateTime={shownAt} className="mono">{fullDateTime(shownAt)}</time>
           {preview.selected && <span className="ml-1">{preview.sameEvent ? <SameEventBadge /> : <SelectedBadge />}</span>}
           {shownScore(preview.score) !== null && (
             <span className="ml-1">

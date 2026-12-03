@@ -7,7 +7,7 @@ import { pickRepresentative, representativePriority } from "@aihot/backend/publi
 import { loadTimeline } from "@aihot/backend/publication/timeline";
 import { loadStoryFollowups } from "@aihot/backend/publication/followups";
 import { loadGroupReports } from "@aihot/backend/publication/groups";
-import { loadItemDetail } from "@aihot/backend/publication/detail";
+import { exportMarkdown, loadItemDetail } from "@aihot/backend/publication/detail";
 import { loadStoryDetail, v1HotTopics, v1Story } from "@aihot/backend/publication/stories";
 import { candidates } from "@aihot/backend/reports/edition";
 import { composeStoryDigest, DIGEST_PROMPT_VERSION, DIGEST_SYSTEM, DigestSchema } from "@aihot/backend/events/digest";
@@ -65,6 +65,17 @@ async function report(sourceId: string, group: Awaited<ReturnType<typeof story>>
   await sql`INSERT INTO fact_articles (fact_id,article_id,role,evidence) VALUES (${group.factId},${id},${opts.role ?? 'report'},'Tasks consume usage.')`;
   return id;
 }
+
+test("article detail and Markdown preserve a source date without a clock time", async () => {
+  const id = await report(await source("date-only", "T1"), await story(), { title: "Article with a publication date", hours: 1 });
+  const day = at(1).toISOString().slice(0, 10);
+  await sql`UPDATE articles SET publication_time=${day} WHERE id=${id}`;
+
+  const detail = await loadItemDetail(id);
+  assert.equal(detail.kind, "found");
+  assert.equal(detail.item.publishedDay, day);
+  assert.ok((await exportMarkdown(id))!.body.split("\n").includes(`- 发布时间：${day}`));
+});
 
 test("source tier and event ownership are separate; mentions of an entity do not establish authority", () => {
   const row = { body_mode: "full" as const, score: 70, timeline_at: now, source_tier: "T2", publisher_role: null, owner_entity_id: null, fact_subject: "OpenAI" };

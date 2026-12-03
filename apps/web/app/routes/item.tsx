@@ -83,7 +83,7 @@ export function meta({ loaderData, location }: Route.MetaArgs) {
     noindex: !item.indexable,
     googleNoindex: item.googleNoindex,
     jsonLd: [
-      articleLd({ locale, path: `/items/${item.id}`, headline: item.title, description: item.summary, publishedAt: item.publishedAt ?? item.discoveredAt, image: `/og/items/${item.id}.png`, basedOn: item.links.original, section }),
+      articleLd({ locale, path: `/items/${item.id}`, headline: item.title, description: item.summary, publishedAt: item.publishedDay ?? item.publishedAt ?? item.discoveredAt, image: `/og/items/${item.id}.png`, basedOn: item.links.original, section }),
       breadcrumbLd([
         { name: SITE.name, path: "/" },
         { name: item.selected ? t("精选", "Top Picks") : t("全部动态", `All ${SITE.subject} News`), path: item.selected ? "/" : "/all" },
@@ -237,8 +237,10 @@ function ItemView({ item, followups, arrived = false }: Loaded & { arrived?: boo
   const isPost = isX && !item.x!.article;
   const byline = isX ? null : bylineOf(item.author, item.source.name);
   // Without a reliable date from the original, the time shown is when it was collected, labelled as such.
-  const shownAt = item.publishedAt ?? item.discoveredAt;
-  const relative = useHydrated() ? timeAgo(shownAt, undefined, locale) : null;
+  const shownAt = item.publishedDay ?? item.publishedAt ?? item.discoveredAt;
+  const shownDate = item.publishedDay ?? fullDateTime(shownAt);
+  const hydrated = useHydrated();
+  const relative = hydrated && !item.publishedDay ? timeAgo(shownAt, undefined, locale) : null;
   const timeLabel = item.publishedAt ? t("发布时间", "Published") : t("收录时间", "Added");
   const summaryOnly = item.readingMode === "summary-only";
   const showOutline = item.outline.length >= 3;
@@ -338,7 +340,7 @@ function ItemView({ item, followups, arrived = false }: Loaded & { arrived?: boo
       </div>
       <div className="mt-3 text-ui-caption text-ink-4">{timeLabel}</div>
       <time dateTime={shownAt} className="mono mt-0.5 block text-ui-caption-lg text-ink-2">
-        {fullDateTime(shownAt)}
+        {shownDate}
       </time>
       <div className="mt-0.5 text-ui-caption text-ink-4 empty:hidden">
         {relative}
@@ -436,7 +438,7 @@ function ItemView({ item, followups, arrived = false }: Loaded & { arrived?: boo
             {byline && <span>· {byline}</span>}
             <span>·</span>
             {!item.publishedAt && <span>{t("收录时间", "Added")}</span>}
-            <time dateTime={shownAt} className="mono">{fullDateTime(shownAt)}</time>
+            <time dateTime={shownAt} className="mono">{shownDate}</time>
             <span className="empty:hidden">{relative && `· ${relative}`}</span>
             {item.selected && (
               <span className="ml-1 side:hidden">

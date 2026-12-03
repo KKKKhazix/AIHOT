@@ -17,6 +17,7 @@ import { firstDaily } from "./reports.ts";
 import { mentionsIn } from "./mentions.ts";
 
 interface DetailRow extends ItemRow {
+  published_day: string | null;
   /** A post's long X Article as its page shows it (xArticleHtml); lists leave it out. */
   x_article_html: string | null;
   body_html: string | null;
@@ -53,7 +54,9 @@ function withOutline(html: string): { html: string; outline: OutlineEntry[] } {
 
 async function loadRow(id: string, now = new Date()): Promise<DetailRow | null> {
   const [row] = await sql<DetailRow[]>`
-    SELECT ${ITEM_COLUMNS}, CASE WHEN p.body_mode = 'full' THEN a.x_article->>'html' END AS x_article_html,
+    SELECT ${ITEM_COLUMNS},
+      CASE WHEN p.published_at = a.published_at AND length(a.publication_time) = 10 THEN a.publication_time END AS published_day,
+      CASE WHEN p.body_mode = 'full' THEN a.x_article->>'html' END AS x_article_html,
       a.body_html, a.body_text, a.body_status, a.cover, tr.body_html AS tr_html, tr.complete AS tr_complete,
       ${topicMembership()} AS topics, ${thinPageCondition()} AS thin,
       ${storyIndexableCondition(now)} AS story_indexable, (p.seo_indexed_at IS NOT NULL) AS seo_manual
@@ -94,7 +97,7 @@ export async function loadItemDetail(id: string, language: "zh" | "original" = "
   const row = await loadRow(id, now);
   if (!row || !hasItemPage({ visibility: row.visibility, sourceMode: row.source_mode })) return { kind: "not_found" };
 
-  const summary = toItemSummary(row);
+  const summary = { ...toItemSummary(row), publishedDay: row.published_day };
   if (row.visibility === "summary-only") {
     const item: SiteItemDetail = {
       ...summary,
@@ -230,7 +233,7 @@ export async function exportMarkdown(id: string): Promise<{ filename: string; bo
   if (row.original_title) lines.push(`> 原标题：${row.original_title}`, "");
   lines.push(`- 来源：${publicSourceName(row.source_name)}`);
   // Without a reliable date from the original, the time it was collected says so.
-  lines.push(row.published_at ? `- 发布时间：${row.published_at.toISOString()}` : `- 收录时间：${row.discovered_at.toISOString()}`);
+  lines.push(row.published_at ? `- 发布时间：${row.published_day ?? row.published_at.toISOString()}` : `- 收录时间：${row.discovered_at.toISOString()}`);
   lines.push(`- ${SITE.name}：${itemUrl(row.id)}`);
   lines.push(`- 原文：${row.url}`, "");
   if (row.summary) lines.push("## 摘要", "", row.summary, "");

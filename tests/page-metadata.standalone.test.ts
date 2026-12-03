@@ -31,7 +31,7 @@ import { startWebServer, type WebServer } from "../apps/web/tests/web-server.ts"
 
 const at = "2026-10-04T08:00:00.000Z";
 const item: FeedItemSummary = { id: "metadata-fixture", title: "可核实的测试报道", summary: "报道摘要", reason: null, source: { name: "Fixture" }, publishedAt: at, timelineAt: at, category: "ai-models", tags: [], score: 80, selected: true, channel: "news", x: null };
-const detail: SiteItemDetail = { ...item, x: null, originalTitle: null, links: { original: "https://example.org/report" }, discoveredAt: at, story: null, readingMode: "full", author: null, body: { zh: "<p>可核实的测试正文。</p>", original: null, zhKind: "original", complete: true }, outline: [], relatedStories: [], topics: [], tagTopics: {}, daily: null, indexable: true, googleNoindex: false, markdownAvailable: true, group: null, hasTranslation: false, bodyLanguage: "zh", mentions: [] };
+const detail: SiteItemDetail = { ...item, publishedDay: null, x: null, originalTitle: null, links: { original: "https://example.org/report" }, discoveredAt: at, story: null, readingMode: "full", author: null, body: { zh: "<p>可核实的测试正文。</p>", original: null, zhKind: "original", complete: true }, outline: [], relatedStories: [], topics: [], tagTopics: {}, daily: null, indexable: true, googleNoindex: false, markdownAvailable: true, group: null, hasTranslation: false, bodyLanguage: "zh", mentions: [] };
 /** Article pages by id: the fixture, one kept from Google only, one kept from every engine. */
 const details: Record<string, SiteItemDetail> = {
   [item.id]: detail,
@@ -39,6 +39,7 @@ const details: Record<string, SiteItemDetail> = {
   "metadata-short": { ...detail, id: "metadata-short", googleNoindex: true },
   "metadata-hidden": { ...detail, id: "metadata-hidden", selected: false, indexable: false },
   "metadata-undated": { ...detail, id: "metadata-undated", publishedAt: null, discoveredAt: "2026-10-04T07:30:00.000Z" },
+  "metadata-date-only": { ...detail, id: "metadata-date-only", publishedDay: "2026-10-04", publishedAt: "2026-10-03T23:00:00.000Z" },
   "metadata-xpost": {
     ...detail,
     id: "metadata-xpost",
@@ -246,6 +247,19 @@ test("article metadata names its publisher, has a representative image and a dat
   assert.equal(undated.datePublished, "2026-10-04T07:30:00.000Z");
   const modified = "2026-10-04T10:00:00.000Z";
   assert.equal(articleLd({ locale: "zh", path: "/items/test", headline: "更正", modifiedAt: modified }).dateModified, modified);
+});
+
+test("an article uses the original calendar date in the byline, sidebar and structured metadata", async () => {
+  const path = "/items/metadata-date-only";
+  for (const prefix of ENGLISH ? ["", "/en"] : [""]) {
+    for (const suffix of ["", "/original"]) {
+      const $ = await page(prefix + path + suffix);
+      const dates = $("time").toArray().map((element) => [$(element).attr("datetime"), $(element).text().trim()]);
+      assert.deepEqual(dates, [["2026-10-04", "2026-10-04"], ["2026-10-04", "2026-10-04"]]);
+      const article = structured($).find((entry) => entry["@type"] === "NewsArticle")!;
+      assert.equal(article.datePublished, "2026-10-04");
+    }
+  }
 });
 
 test("an article whose own text is a summary's worth asks only Google not to index it", async () => {

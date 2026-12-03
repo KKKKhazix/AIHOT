@@ -498,8 +498,8 @@ test("settled receipt payload pruning slims chat traces and archives windowed fe
               WHERE id = ${oldChat.receiptId}`;
 
     const jinaRes = await paidRequest(reqJina, async () => ({ response: { text: "x".repeat(20_000), status: 200 }, usage: { bytes: 20_000 } }));
-    await completeReceipt(sql, jinaRes.receiptId);
-    await sql`UPDATE receipts SET created_at = ${oldAt}, completed_at = ${oldAt} WHERE id = ${jinaRes.receiptId}`;
+    // Listing consumers historically left the receipt received after using its response.
+    await sql`UPDATE receipts SET created_at = ${oldAt}, received_at = ${oldAt} WHERE id = ${jinaRes.receiptId}`;
 
     const tweetRes = await paidRequest(reqTweet, async () => ({ response: { id_str: "12345", full_text: "kept" } }));
     await completeReceipt(sql, tweetRes.receiptId);

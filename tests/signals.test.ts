@@ -45,10 +45,11 @@ const provider = await stub((_hit, req) => {
     }) };
   }
   const user = body.messages?.find((m) => m.role === "user")?.content ?? "";
-  const post = user.startsWith("【帖子】");
-  const candidates = user.split("【候选 C").slice(1);
+  const sections = user.split("\n\n");
+  const post = sections.find(section => section.startsWith("【帖子】"));
+  const candidates = sections.filter(section => section.startsWith("【候选 C"));
   if (post) [postJudgements, shown] = [postJudgements + 1, candidates];
-  const no = post && user.split("\n\n")[0]!.includes("NOPE");
+  const no = post?.includes("NOPE");
   const decisions = candidates.map((candidate, i) => ({
     id: `C${i + 1}`, relation: i === 0 && !no && !candidate.includes("OTHER") ? "SAME_OCCURRENCE" : "UNRELATED", confidence: 0.95, note: "",
   }));

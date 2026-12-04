@@ -110,6 +110,8 @@ const pages: Record<string, () => string> = {
   "/flight": () => `<html><body><script>self.__next_f.push([1,${JSON.stringify(`5:["$","div",null,{"children":[],"posts":${JSON.stringify([
     { slug: "first", title: "First [draft] post", categories: ["sglang", "news"] }, { slug: "second", title: "Second post", meta: { tags: [["a"]] } },
   ])},"after":["x"]}]\n`)}])</script></body></html>`,
+  "/json-script": () => `<script type="application/json" id="navigation">[{"title":"Navigation"}]</script>
+    <script id="research-posts" type="application/json">[{"title":"A research post","href":"/research/post","date":"2026-11-24"}]</script>`,
   // A list API that gives calendar days as yyyymmdd.
   "/days.json": () => JSON.stringify({ data: { list: [{ seq: 695, ttl: "MCFlow", day: "20260922" }, { seq: 1, ttl: "Bad day", day: "20260230" }] } }),
   // Google Developers Blog: no date in the feed or in meta tags, only in JSON-LD.
@@ -491,6 +493,15 @@ test("a time without a zone is read in the source's offset, in JSON lists and in
 test("posts embedded in a flight payload keep their own arrays and brackets inside strings", async () => {
   const posts = await fetchJsonList({ id: "test-json", config: { url: `${site}/flight`, mode: "html_json_key", jsonKey: "posts", titlePaths: ["title"], urlTemplate: "https://example.org/blog/{slug}" } } as never);
   assert.deepEqual(posts.map((c) => [c.title, c.url]), [["First [draft] post", "https://example.org/blog/first"], ["Second post", "https://example.org/blog/second"]]);
+});
+
+test("reads posts from the named JSON array script without picking another array on the page", async () => {
+  const posts = await fetchJsonList({ id: "test-json", config: {
+    url: `${site}/json-script`, mode: "html_json_key", jsonKey: "research-posts",
+    titlePaths: ["title"], urlTemplate: "https://example.org{raw:href}", publishedAtPath: "date",
+  } } as never);
+  assert.deepEqual(posts.map(({ title, url, publicationTime }) => [title, url, publicationTime]),
+    [["A research post", "https://example.org/research/post", "2026-11-24"]]);
 });
 
 test("dates in yyyymmdd and in JSON-LD are read", async () => {

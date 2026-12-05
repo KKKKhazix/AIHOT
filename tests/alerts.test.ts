@@ -120,6 +120,7 @@ test("many sources failing within the hour is announced while the rest still col
     assert.equal(outage?.level, "today");
     assert.equal(outage?.owner, "only");
     assert.match(outage!.title, /^SocialData 出故障/);
+    assert.equal(outage!.since?.getTime(), resumed, "provider outage duration counts only the provider's own failures, not an older unrelated timeout");
     const followUps = async (at: number) => (await collectFindings(at)).filter(f => f.level === "later").map(f => f.key);
     const duringOutage = await followUps(resumed + 60_000);
     assert.ok(!duringOutage.includes(`sources.failing.${covered}`), "the provider outage already covers this source");

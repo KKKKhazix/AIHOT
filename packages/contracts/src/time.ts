@@ -80,8 +80,21 @@ export function weekdayEn(date: string): string {
   return WEEKDAYS_EN[new Date(`${date}T00:00:00Z`).getUTCDay()]!;
 }
 
+const ISO_WEEK_LABEL_CACHE = new Map<string, string>();
+const ISO_WEEK_RANGE_CACHE = new Map<string, { start: string; end: string } | null>();
+const VALID_DATE_CACHE = new Map<string, boolean>();
+const TIME_CACHE_LIMIT = 4096;
+
+function cacheSet<V>(cache: Map<string, V>, key: string, value: V): V {
+  if (cache.size >= TIME_CACHE_LIMIT) cache.clear();
+  cache.set(key, value);
+  return value;
+}
+
 /** ISO week label (e.g. 2026-W38) of a calendar date. */
 export function isoWeekLabel(date: string): string {
+  const hit = ISO_WEEK_LABEL_CACHE.get(date);
+  if (hit !== undefined) return hit;
   const d = new Date(`${date}T00:00:00Z`);
   const day = (d.getUTCDay() + 6) % 7; // Monday = 0
   d.setUTCDate(d.getUTCDate() - day + 3); // Thursday of this week
@@ -90,24 +103,28 @@ export function isoWeekLabel(date: string): string {
   const firstDay = (firstThursday.getUTCDay() + 6) % 7;
   firstThursday.setUTCDate(firstThursday.getUTCDate() - firstDay + 3);
   const week = 1 + Math.round((d.getTime() - firstThursday.getTime()) / (7 * 86400000));
-  return `${year}-W${String(week).padStart(2, "0")}`;
+  return cacheSet(ISO_WEEK_LABEL_CACHE, date, `${year}-W${String(week).padStart(2, "0")}`);
 }
 
 /** Monday..Sunday calendar dates of an ISO week label. */
 export function isoWeekRange(label: string): { start: string; end: string } | null {
+  const hit = ISO_WEEK_RANGE_CACHE.get(label);
+  if (hit !== undefined) return hit ? { ...hit } : null;
   const m = /^(\d{4})-W(\d{2})$/.exec(label);
-  if (!m) return null;
+  if (!m) return cacheSet(ISO_WEEK_RANGE_CACHE, label, null);
   const year = Number(m[1]);
   const week = Number(m[2]);
-  if (week < 1 || week > 53) return null;
+  if (week < 1 || week > 53) return cacheSet(ISO_WEEK_RANGE_CACHE, label, null);
   const jan4 = new Date(Date.UTC(year, 0, 4));
   const mondayWeek1 = new Date(jan4);
   mondayWeek1.setUTCDate(jan4.getUTCDate() - ((jan4.getUTCDay() + 6) % 7));
   const start = new Date(mondayWeek1);
   start.setUTCDate(mondayWeek1.getUTCDate() + (week - 1) * 7);
   const startDate = start.toISOString().slice(0, 10);
-  if (isoWeekLabel(startDate) !== label) return null;
-  return { start: startDate, end: addDays(startDate, 6) };
+  if (isoWeekLabel(startDate) !== label) return cacheSet(ISO_WEEK_RANGE_CACHE, label, null);
+  const range = { start: startDate, end: addDays(startDate, 6) };
+  cacheSet(ISO_WEEK_RANGE_CACHE, label, range);
+  return { ...range };
 }
 
 /** First and last day (YYYY-MM-DD) of a calendar month label such as 2026-09; null for anything else. */
@@ -120,7 +137,9 @@ export function monthRange(label: string): { start: string; end: string } | null
 }
 
 export function isValidDate(date: string): boolean {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return false;
+  const hit = VALID_DATE_CACHE.get(date);
+  if (hit !== undefined) return hit;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return cacheSet(VALID_DATE_CACHE, date, false);
   const t = Date.parse(`${date}T00:00:00Z`);
-  return Number.isFinite(t) && new Date(t).toISOString().slice(0, 10) === date;
+  return cacheSet(VALID_DATE_CACHE, date, Number.isFinite(t) && new Date(t).toISOString().slice(0, 10) === date);
 }

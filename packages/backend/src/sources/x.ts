@@ -358,7 +358,7 @@ export async function readXSearch(base: string, opts: { lastId: string | null; b
  */
 export async function fetchXSearch(source: SourceRow, since?: string): Promise<XFetch> {
   const handle = selfThreadHandle(source);
-  const base = handle ? `from:${handle} (-filter:replies OR filter:self_threads)` : String(source.config.query ?? "");
+  const base = handle ? shardQuery([handle], true) : String(source.config.query ?? "");
   if (!base) throw new FetchError("query missing");
   const { tweets, ...read } = await readXSearch(base, {
     lastId: since ?? source.cursor?.lastTweetId ?? null,
@@ -392,10 +392,15 @@ export function selfThreadHandle(s: Pick<SourceRow, "config">): string | null {
   return SHARDABLE.test(String(s.config.query ?? "")) ? xHandle(s.config) : null;
 }
 
-export function shardQuery(handles: string[], selfThreads: string[] = []): string {
-  const posts = `(${handles.map((h) => `from:${h}`).join(" OR ")}) -filter:replies`;
-  const own = handles.filter((h) => selfThreads.includes(h));
-  return own.length ? `(${posts} OR (${own.map((h) => `from:${h}`).join(" OR ")}) filter:self_threads)` : posts;
+/**
+ * One search for accounts that share the same reply policy. Keeping both reply filters in one
+ * parenthesized group avoids nested OR clauses with different filter operators (from 2026-12-05
+ * X's search stopped returning original posts for `((from:...) -filter:replies OR (from:...) filter:self_threads)`
+ * and answered HTTP 200 with only self-thread replies), and writes each handle once.
+ */
+export function shardQuery(handles: string[], includeSelfThreads = false): string {
+  const authors = handles.length === 1 ? `from:${handles[0]}` : `(${handles.map((h) => `from:${h}`).join(" OR ")})`;
+  return includeSelfThreads ? `${authors} (-filter:replies OR filter:self_threads)` : `${authors} -filter:replies`;
 }
 
 export interface XShard {
@@ -405,18 +410,25 @@ export interface XShard {
 }
 
 /**
- * Accounts that can share a search, per participation mode, in a stable order (by source id) and
- * packed into queries under the length limit. The same sources give the same shards, so a shard's
- * accounts stay together between runs; a source added or removed shifts only the shards after it.
+ * Accounts that can share a search, per participation mode and reply policy (plain posts vs.
+ * verified publishers with self-threads), in a stable order (by source id) and packed into queries
+ * under the length limit. Separating the two policies avoids nested OR filter clauses and keeps
+ * each handle once; the same sources give the same shards, so a source added or removed shifts
+ * only the shards after it in the same group.
  */
 export function planXShards(sources: Array<Pick<SourceRow, "id" | "kind" | "config" | "cursor" | "participation_mode">>): XShard[] {
-  const byMode = new Map<string, Array<{ id: string; handle: string; selfThread: boolean }>>();
+  const byGroup = new Map<string, { mode: string; selfThread: boolean; list: Array<{ id: string; handle: string }> }>();
   for (const s of sources) {
     const handle = shardHandle(s);
-    if (handle) byMode.set(s.participation_mode, [...(byMode.get(s.participation_mode) ?? []), { id: s.id, handle, selfThread: !!selfThreadHandle(s) }]);
+    if (!handle) continue;
+    const selfThread = !!selfThreadHandle(s);
+    const groupKey = `${s.participation_mode}:${selfThread ? "1" : "0"}`;
+    const group = byGroup.get(groupKey) ?? { mode: s.participation_mode, selfThread, list: [] };
+    group.list.push({ id: s.id, handle });
+    byGroup.set(groupKey, group);
   }
   const shards: XShard[] = [];
-  for (const [mode, list] of [...byMode].sort(([a], [b]) => a.localeCompare(b))) {
+  for (const [, { mode, selfThread, list }] of [...byGroup].sort(([a], [b]) => a.localeCompare(b))) {
     list.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
     let current: typeof list = [];
     const close = () => {
@@ -424,7 +436,7 @@ export function planXShards(sources: Array<Pick<SourceRow, "id" | "kind" | "conf
       current = [];
     };
     for (const s of list) {
-      if (current.length >= SHARD_MAX_ACCOUNTS || shardQuery([...current, s].map((c) => c.handle), [...current, s].filter((c) => c.selfThread).map((c) => c.handle)).length > SHARD_QUERY_MAX) close();
+      if (current.length >= SHARD_MAX_ACCOUNTS || shardQuery([...current, s].map((c) => c.handle), selfThread).length > SHARD_QUERY_MAX) close();
       current.push(s);
     }
     close();

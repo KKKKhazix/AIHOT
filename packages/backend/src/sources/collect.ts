@@ -504,13 +504,15 @@ export async function collectXShard(key: string, sourceIds: string[]): Promise<{
     const since = members.map(coveredTo).reduce((a, b) => (b < a ? b : a));
     // readXSearch keeps one copy per query and gives up stretches left over for days.
     const backlog: XBacklog[] = members.flatMap((m) => (Array.isArray(m.cursor?.xBacklog) ? m.cursor.xBacklog as XBacklog[] : []));
-    const read = await readXSearch(shardQuery(members.map((m) => shardHandle(m)!), members.map(selfThreadHandle).filter((h): h is string => h !== null)), { lastId: String(since), backlog, subject: `x-shard:${key}` });
+    const includeSelfThreads = members.some((m) => !!selfThreadHandle(m));
+    const read = await readXSearch(shardQuery(members.map((m) => shardHandle(m)!), includeSelfThreads), { lastId: String(since), backlog, subject: `x-shard:${key}` });
     const detail = { shard: key, accounts: members.length, pages: read.pages, truncated: read.truncated, backlog: read.backlog.length, backlogPages: read.backlogPages, dropped: read.dropped };
     const counts = new Map<string, { found: number; created: number; newest: string; learnedXUserId: string | null }>();
-    const matchesAccount = (m: SourceRow, t: { user: { id_str?: string; screen_name: string } }) =>
-      m.config.xUserId && t.user.id_str
+    const matchesAccount = (m: SourceRow, t: { in_reply_to_status_id_str?: string | null; user: { id_str?: string; screen_name: string } }) =>
+      (!!selfThreadHandle(m) || !t.in_reply_to_status_id_str)
+      && (m.config.xUserId && t.user.id_str
         ? t.user.id_str === String(m.config.xUserId)
-        : t.user.screen_name.toLowerCase() === shardHandle(m)?.toLowerCase();
+        : t.user.screen_name.toLowerCase() === shardHandle(m)?.toLowerCase());
     for (const m of members) {
       const mine = read.tweets.filter((t) => matchesAccount(m, t));
       const stored = await store(m.id, m.kind, admitListing(mine.map(tweetToCandidate), m), null);

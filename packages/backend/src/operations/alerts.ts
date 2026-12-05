@@ -188,7 +188,10 @@ async function sourcesFailing(now: number, open: AlertState): Promise<FindingWit
     detail,
     since,
   }];
-  const services = [...new Set(errors.map((e) => e.error.match(new RegExp(PROVIDER_ANSWER))?.[1]).filter((s): s is string => !!s))];
+  const providerError = new RegExp(PROVIDER_ANSWER);
+  const providerErrors = errors.filter((e) => providerError.test(e.error));
+  const services = [...new Set(providerErrors.map((e) => e.error.match(providerError)?.[1]).filter((s): s is string => !!s))];
+  const providerSince = new Date(Math.min(...providerErrors.map((e) => e.first.getTime())));
   const names = services.map(providerName).join("、");
   const stops = services.map((s) => provider(s)?.stops).filter(Boolean).join("，");
   return [{
@@ -196,11 +199,11 @@ async function sourcesFailing(now: number, open: AlertState): Promise<FindingWit
     level: "today",
     owner: "only",
     title: `${names} 出故障，${stops || "经它抓取的信源进不来"}`,
-    impact: `最近抓取过的 ${r.fetched} 个信源里，${r.failing} 个最近一次抓取失败，其中 ${answered.length} 个是 ${names} 那边出错，读者暂时看不到它们的新内容`,
+    impact: `最近抓取过的 ${r.fetched} 个信源里，${r.failing} 个最近一次抓取失败，其中 ${answered.length} 个是 ${names} 那边出错，受影响信源的新内容暂时进不来`,
     heals: `会，${names} 恢复后按排程重新抓取，这段时间的新内容会晚到`,
     action: "不用处理，是对方的故障；恢复后会再发一条通知",
     detail,
-    since,
+    since: providerSince,
     settles: PROVIDER_OUTAGE_SETTLES_MS,
     // The provider alert already covers these failures. Other errors and other problems on the same
     // source still need their own follow-up (2026-11-23: 55 copies of a single SocialData outage).

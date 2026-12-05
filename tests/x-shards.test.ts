@@ -21,14 +21,15 @@ const IDS = HANDLES.map((h) => `test-xs-${h}`);
 const BASE = BigInt(Date.now()) * 1000n;
 const WATERMARK = BASE + 100n;
 // Newer than the watermark: three posts by the first account, one by the second, none by the third.
-const POSTS = [
+const POSTS: Array<{ id: bigint; handle: string; replyTo?: string }> = [
   { id: BASE + 104n, handle: HANDLES[0]! },
   { id: BASE + 103n, handle: HANDLES[1]! },
   { id: BASE + 102n, handle: HANDLES[0]! },
   { id: BASE + 101n, handle: HANDLES[0]! },
 ];
-const tweet = (p: { id: bigint; handle: string }) => ({
-  id_str: String(p.id), tweet_created_at: new Date().toISOString(), full_text: `Post ${p.id} ${T}`, lang: "en", user: { name: p.handle, screen_name: p.handle },
+const tweet = (p: { id: bigint; handle: string; replyTo?: string }) => ({
+  id_str: String(p.id), tweet_created_at: new Date().toISOString(), full_text: `Post ${p.id} ${T}`, lang: "en",
+  in_reply_to_status_id_str: p.replyTo ?? null, user: { name: p.handle, screen_name: p.handle },
 });
 
 /** Searches still to answer with a server error, and with a refusal (400). */
@@ -90,10 +91,15 @@ test("shards keep to the query length and account limits, per participation mode
   const shards = planXShards([...long, own, fresh]);
   assert.deepEqual(shards.flatMap((s) => s.sourceIds).sort(), long.map((s) => s.id).sort(), "a query of its own and a first fetch stay out");
   for (const s of shards) {
-    const handles = s.sourceIds.map((id) => /handle_\d+/.exec(long.find((l) => l.id === id)!.config.query)![0]);
-    assert.ok(shardQuery(handles, s.sourceIds.map((id) => selfThreadHandle(long.find((l) => l.id === id)!)).filter((h): h is string => h !== null)).length <= 470, "room is left for the since_id watermark under 512 characters");
+    const members = s.sourceIds.map((id) => long.find((l) => l.id === id)!);
+    const handles = members.map((m) => /handle_\d+/.exec(m.config.query)![0]);
+    const selfThread = !!selfThreadHandle(members[0]!);
+    assert.ok(members.every((m) => !!selfThreadHandle(m) === selfThread), "plain and self-thread accounts are kept in separate shards");
+    const q = shardQuery(handles, selfThread);
+    assert.ok(q.length <= 470, "room is left for the since_id watermark under 512 characters");
+    assert.equal([...q.matchAll(/from:/g)].length, handles.length, "each handle appears once (no nested OR branches)");
     assert.ok(s.sourceIds.length <= 24);
-    assert.ok(s.sourceIds.every((id) => long.find((l) => l.id === id)!.participation_mode === s.mode), "modes are not mixed");
+    assert.ok(members.every((m) => m.participation_mode === s.mode), "modes are not mixed");
   }
   assert.deepEqual(planXShards([...long].reverse()).map((s) => s.key), shards.map((s) => s.key), "the same sources give the same shards");
 });
@@ -248,18 +254,51 @@ test("due accounts are scheduled by shard, not one by one", async () => {
 });
 
 
-test("verified publishers include self-thread announcements in both single and shared searches", async () => {
+test("verified publishers include self-thread announcements without nested OR filter branches", async () => {
+  assert.equal(shardQuery(["a"]), "from:a -filter:replies");
+  assert.equal(shardQuery(["a", "b"]), "(from:a OR from:b) -filter:replies");
+  assert.equal(shardQuery(["a"], true), "from:a (-filter:replies OR filter:self_threads)");
+  assert.equal(shardQuery(["a", "b"], true), "(from:a OR from:b) (-filter:replies OR filter:self_threads)");
+
   await sql`UPDATE sources SET config = config || '{"publisherRole":"organization"}'::jsonb,
     cursor = (cursor - 'lastOkAt') || ${sql.json({ lastTweetId: String(WATERMARK - 8n) })} WHERE id = ${IDS[0]!}`;
-  const before = queries.length;
-  await collectXShard(`editorial:self-threads-${T}`, IDS);
-  const q = queries[before]!;
-  assert.ok(q.includes(`OR (from:${HANDLES[0]}) filter:self_threads)`), "only the verified publisher gets thread continuations");
-  assert.ok(q.includes(`(from:${HANDLES[0]} OR from:${HANDLES[1]} OR from:${HANDLES[2]}) -filter:replies`));
-  const [source] = await sql`SELECT * FROM sources WHERE id = ${IDS[0]!}`;
-  const singleBefore = queries.length;
-  await fetchXSearch(source as Parameters<typeof fetchXSearch>[0]);
-  assert.ok(queries[singleBefore]!.startsWith(`from:${HANDLES[0]} (-filter:replies OR filter:self_threads)`));
+  await sql`UPDATE sources SET cursor = (cursor - 'lastOkAt') || ${sql.json({ lastTweetId: String(WATERMARK - 8n) })} WHERE id IN ${sql(IDS.slice(1))}`;
+  const allSources = await sql<Array<{ id: string; kind: "x_search"; config: Record<string, unknown>; cursor: Record<string, unknown>; participation_mode: "editorial" }>>`
+    SELECT id, kind, config, cursor, participation_mode FROM sources WHERE id IN ${sql(IDS)} ORDER BY id`;
+  const planned = planXShards(allSources);
+  assert.deepEqual(planned.map((s) => s.sourceIds), [[IDS[1], IDS[2]], [IDS[0]]], "verified publisher is sharded apart from plain accounts");
+
+  // Even a mixed in-flight shard job uses the flat parenthesized filter clause and keeps replies off plain accounts.
+  const replies = [
+    { id: BASE + 106n, handle: HANDLES[0]!, replyTo: String(BASE + 104n) },
+    { id: BASE + 105n, handle: HANDLES[1]!, replyTo: String(BASE + 103n) },
+  ];
+  POSTS.unshift(...replies);
+  try {
+    await sql`DELETE FROM articles WHERE source_id IN ${sql(IDS)}`;
+    const before = queries.length;
+    await collectXShard(`editorial:self-threads-${T}`, IDS);
+    const q = queries[before]!;
+    assert.ok(q.startsWith(`(from:${HANDLES[0]} OR from:${HANDLES[1]} OR from:${HANDLES[2]}) (-filter:replies OR filter:self_threads) since_id:`),
+      "flat filter group avoids nested OR branches");
+    assert.equal([...q.matchAll(/from:/g)].length, 3, "each handle appears once");
+    const storedReplies = await sql<{ source_id: string; identity_key: string }[]>`
+      SELECT source_id, identity_key FROM articles WHERE source_id IN ${sql(IDS)} AND x_post->>'replyTo' IS NOT NULL`;
+    assert.deepEqual([...storedReplies], [{ source_id: IDS[0]!, identity_key: `x:${BASE + 106n}` }], "only the verified publisher keeps its thread continuation");
+  } finally {
+    POSTS.splice(0, replies.length);
+    await sql`UPDATE sources SET config = config - 'publisherRole' WHERE id = ${IDS[0]!}`;
+  }
+
+  await sql`UPDATE sources SET config = config || '{"publisherRole":"organization"}'::jsonb WHERE id = ${IDS[0]!}`;
+  try {
+    const singleBefore = queries.length;
+    const [verified] = await sql`SELECT * FROM sources WHERE id = ${IDS[0]!}`;
+    await fetchXSearch(verified as Parameters<typeof fetchXSearch>[0]);
+    assert.ok(queries[singleBefore]!.startsWith(`from:${HANDLES[0]} (-filter:replies OR filter:self_threads)`));
+  } finally {
+    await sql`UPDATE sources SET config = config - 'publisherRole' WHERE id = ${IDS[0]!}`;
+  }
   assert.equal(selfThreadHandle({ config: { query: "from:official -filter:replies", publisherRole: "person" } }), "official");
   assert.equal(selfThreadHandle({ config: { query: "from:official -filter:replies (AI OR news)", publisherRole: "organization" } }), null, "custom query semantics stay explicit");
   assert.equal(selfThreadHandle({ config: { query: "from:media -filter:replies" } }), null);

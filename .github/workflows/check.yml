@@ -17,7 +17,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  check:
+  backend:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     services:
@@ -42,7 +42,7 @@ jobs:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 24
-          package-manager-cache: false
+          package-manager-cache: true
 
       - name: Install
         run: npm ci --no-audit --no-fund
@@ -68,10 +68,6 @@ jobs:
         run: npm run typecheck
       - name: Build web
         run: npm run build -w @aihot/web
-      - name: Browser test engines
-        run: npx playwright install --with-deps chromium webkit
-      - name: Web tests
-        run: npm run test:web
 
       # Each test file runs on its own copy of aihot_ci (tests/databases.ts), which the run migrates and
       # leaves empty; the smoke check then reads that empty database.
@@ -91,6 +87,43 @@ jobs:
       - name: Server logs
         if: failure()
         run: tail -n 60 "$RUNNER_TEMP/api.log" "$RUNNER_TEMP/web.log" 2>/dev/null || true
+
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      SITE_URL: http://127.0.0.1:3000
+      API_BASE_URL: http://127.0.0.1:3001
+      SESSION_SECRET: ci-session-secret-0123456789abcdef
+      IMG_PROXY_SIGN_SECRET: ci-img-secret-0123456789abcdef
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+          package-manager-cache: true
+
+      - name: Install
+        run: npm ci --no-audit --no-fund
+      - name: Build web
+        run: npm run build -w @aihot/web
+      - name: Browser test engines
+        run: npx playwright install --with-deps chromium webkit
+      - name: Web tests
+        run: npm run test:web
+
+  # Required status check name on main: passes only when both parallel suites succeed.
+  check:
+    needs: [backend, web]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Require backend and web checks
+        env:
+          BACKEND: ${{ needs.backend.result }}
+          WEB: ${{ needs.web.result }}
+        run: test "$BACKEND" = success && test "$WEB" = success
 
   docker:
     runs-on: ubuntu-latest

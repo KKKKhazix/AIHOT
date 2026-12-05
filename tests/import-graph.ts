@@ -59,5 +59,6 @@ export function importCycles(graph: Map<string, Set<string>>) {
   return found;
 }
 
-// Inspect the same graph used by CI without storing a second copy of the dependency map.
+// Inspect the same graph used by CI without storing a second copy of the dependency map: `node tests/import-graph.ts`.
+// Queue names, hook callbacks, SQL references, Vite assets and dynamic imports are not in it; follow those by hand.
 if (import.meta.main) console.log(JSON.stringify(Object.fromEntries([...staticImportGraph()].map(([file, deps]) => [file, [...deps]])), null, 2));

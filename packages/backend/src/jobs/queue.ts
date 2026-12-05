@@ -13,6 +13,7 @@ import { runOwner } from "./runs.ts";
 
 let boss: PgBoss | null = null;
 let starting: Promise<PgBoss> | null = null;
+let supervising = false;
 
 export interface JobData {
   "content.analyze": { articleId: string; attemptTag?: string };
@@ -54,20 +55,44 @@ export function articlePriority({ historical, signal = false }: { historical: bo
 
 export type QueueOptions = NonNullable<Parameters<PgBoss["createQueue"]>[1]>;
 
-/** Queue definitions in one place; created on first use by any process. */
-const QUEUE_OPTIONS: Record<QueueName, QueueOptions> = {
+/**
+ * Queues whose failed jobs hold receipt IDs that retryBlockedJobs() looks up after an admin releases
+ * a held model receipt. They MUST keep pg-boss's 7-day default deleteAfterSeconds so manual billing
+ * checks days later still find and resume the failed job.
+ */
+export const RECEIPT_RECOVERY_QUEUES: readonly QueueName[] = [
+  QUEUES.analyze,
+  QUEUES.extractBody,
+  QUEUES.group,
+  QUEUES.groupSignal,
+  QUEUES.digest,
+];
+
+/** Minimum retention across all queues so the admin "failed in last 24h" panel stays complete. */
+export const MIN_QUEUE_DELETE_AFTER_SECONDS = 86_400;
+
+/**
+ * Queue definitions in one place; created on first use by any process and reconciled on worker startup.
+ * High-volume non-receipt queues (fetch, X shard fetch, media prep, cron, purge, internal dispatch)
+ * tighten completed/failed retention from 7 days to 24 hours so pgboss.job_common shrinks by ~75%
+ * while keeping the 24h failed-job dashboard intact. Receipt-recovery queues keep the 7-day default.
+ */
+export const QUEUE_OPTIONS: Record<QueueName, QueueOptions> = {
   [QUEUES.analyze]: { policy: "short", retryLimit: 4, retryDelay: 30, retryBackoff: true, expireInSeconds: 600 },
   [QUEUES.extractBody]: { policy: "short", retryLimit: 2, retryDelay: 120, expireInSeconds: 300 },
   [QUEUES.group]: { policy: "short", retryLimit: 4, retryDelay: 20, retryBackoff: true, expireInSeconds: 600 },
   [QUEUES.groupSignal]: { policy: "short", retryLimit: 4, retryDelay: 20, retryBackoff: true, expireInSeconds: 600 },
   [QUEUES.digest]: { policy: "short", retryLimit: 3, retryDelay: 60, retryBackoff: true, expireInSeconds: 900 },
-  [QUEUES.fetchSource]: { policy: "short", retryLimit: 0, expireInSeconds: 600 },
-  [QUEUES.fetchXShard]: { policy: "short", retryLimit: 0, expireInSeconds: 900 },
+  [QUEUES.fetchSource]: { policy: "short", retryLimit: 0, expireInSeconds: 600, deleteAfterSeconds: MIN_QUEUE_DELETE_AFTER_SECONDS },
+  [QUEUES.fetchXShard]: { policy: "short", retryLimit: 0, expireInSeconds: 900, deleteAfterSeconds: MIN_QUEUE_DELETE_AFTER_SECONDS },
   [QUEUES.mpCheck]: { policy: "short", retryLimit: 3, retryDelay: 60, retryBackoff: true, expireInSeconds: 600 },
   [QUEUES.notifySelected]: { policy: "short", retryLimit: 0, expireInSeconds: 300 },
   [QUEUES.republishSource]: { policy: "short", retryLimit: 2, retryDelay: 60, expireInSeconds: 3600 },
-  [QUEUES.prepareMedia]: { policy: "short", retryLimit: 1, retryDelay: 120, expireInSeconds: 600 },
+  [QUEUES.prepareMedia]: { policy: "short", retryLimit: 1, retryDelay: 120, expireInSeconds: 600, deleteAfterSeconds: MIN_QUEUE_DELETE_AFTER_SECONDS },
 };
+
+const INTERNAL_SEND_IT_QUEUE = "__pgboss__send-it";
+const INTERNAL_DELETE_AFTER_SECONDS = MIN_QUEUE_DELETE_AFTER_SECONDS;
 
 const ensured = new Set<string>();
 
@@ -80,6 +105,13 @@ export async function getBoss({ supervise = false } = {}): Promise<PgBoss> {
     try {
       await b.start();
       boss = b;
+      supervising = supervise;
+      if (supervise) {
+        const sendIt = await b.getQueue(INTERNAL_SEND_IT_QUEUE);
+        if (sendIt && sendIt.deleteAfterSeconds !== INTERNAL_DELETE_AFTER_SECONDS) {
+          await b.updateQueue(INTERNAL_SEND_IT_QUEUE, { deleteAfterSeconds: INTERNAL_DELETE_AFTER_SECONDS });
+        }
+      }
       return b;
     } catch (error) {
       await b.stop({ graceful: false }).catch((cleanup) => console.error("[pg-boss] startup cleanup", logError(cleanup)));
@@ -128,13 +160,31 @@ export async function stopBoss(): Promise<void> {
   }
   boss = null;
   starting = null;
+  supervising = false;
+  ensured.clear();
+}
+
+function queueOptionsChanged(existing: Awaited<ReturnType<PgBoss["getQueue"]>>, options: QueueOptions): boolean {
+  if (!existing) return false;
+  if (options.expireInSeconds !== undefined && existing.expireInSeconds !== options.expireInSeconds) return true;
+  if (options.retentionSeconds !== undefined && existing.retentionSeconds !== options.retentionSeconds) return true;
+  if (options.deleteAfterSeconds !== undefined && existing.deleteAfterSeconds !== options.deleteAfterSeconds) return true;
+  if (options.retryLimit !== undefined && existing.retryLimit !== options.retryLimit) return true;
+  if (options.retryDelay !== undefined && existing.retryDelay !== options.retryDelay) return true;
+  if (options.retryBackoff !== undefined && existing.retryBackoff !== options.retryBackoff) return true;
+  return false;
 }
 
 export async function ensureQueue(name: string, options: QueueOptions = QUEUE_OPTIONS[name as QueueName] ?? {}): Promise<void> {
   if (ensured.has(name)) return;
   const b = await getBoss();
   const existing = await b.getQueue(name);
-  if (!existing) await b.createQueue(name, options);
+  if (!existing) {
+    await b.createQueue(name, options);
+  } else if (supervising && queueOptionsChanged(existing, options)) {
+    const { policy: _policy, partition: _partition, ...updatable } = options;
+    await b.updateQueue(name, updatable);
+  }
   ensured.add(name);
 }
 

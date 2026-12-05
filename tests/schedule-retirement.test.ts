@@ -5,7 +5,7 @@ import "./setup.ts";
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { closeDb, sql } from "@aihot/backend/db";
-import { getBoss, stopBoss } from "@aihot/backend/jobs/queue";
+import { getBoss, MIN_QUEUE_DELETE_AFTER_SECONDS, QUEUE_OPTIONS, RECEIPT_RECOVERY_QUEUES, stopBoss } from "@aihot/backend/jobs/queue";
 import { installModules } from "@aihot/backend/modules";
 import { runsOverview } from "@aihot/backend/admin/runs";
 import { registerSchedules } from "../apps/worker/src/schedules.ts";
@@ -13,7 +13,7 @@ import { registerSchedules } from "../apps/worker/src/schedules.ts";
 after(async () => { await stopBoss(); await closeDb(); });
 
 test("retired schedules leave the current overview and execution queues while live jobs and history remain", async () => {
-  const boss = await getBoss();
+  const boss = await getBoss({ supervise: true });
   const retired = ["cron.retired.scheduled", "cron.retired.unscheduled", "cron.paused", "cron.renamed.old"];
   for (const name of [...retired, "cron.kept", "cron.renamed.new", "business.kept"]) {
     await boss.createQueue(name);
@@ -34,6 +34,25 @@ test("retired schedules leave the current overview and execution queues while li
   ] }]);
 
   await registerSchedules(boss);
+  // Existing cron queues tighten to 24 h (matching the admin 24 h failed-jobs panel) without deleting receipt-recovery queues early.
+  assert.equal((await boss.getQueue("cron.kept"))?.deleteAfterSeconds, MIN_QUEUE_DELETE_AFTER_SECONDS);
+  const sendIt = await boss.getQueue("__pgboss__send-it");
+  if (sendIt) assert.equal(sendIt.deleteAfterSeconds, MIN_QUEUE_DELETE_AFTER_SECONDS);
+  for (const [name, opts] of Object.entries(QUEUE_OPTIONS)) {
+    if (opts.deleteAfterSeconds !== undefined) {
+      assert.ok(
+        opts.deleteAfterSeconds >= MIN_QUEUE_DELETE_AFTER_SECONDS,
+        `${name} deleteAfterSeconds (${opts.deleteAfterSeconds}) must be >= ${MIN_QUEUE_DELETE_AFTER_SECONDS} to preserve the 24h failed-jobs view`,
+      );
+    }
+  }
+  for (const name of RECEIPT_RECOVERY_QUEUES) {
+    const secs = QUEUE_OPTIONS[name].deleteAfterSeconds;
+    assert.ok(
+      secs === undefined || secs >= 7 * 86_400,
+      `${name} carries paid-receipt recovery jobs and must keep at least 7 days of failed-job retention (got ${secs})`,
+    );
+  }
   // Multiple schedule keys must still yield one latest result per task.
   await boss.schedule("cron.kept", "0 0 1 1 *", {}, { key: "extra" });
   const schedules = await boss.getSchedules();

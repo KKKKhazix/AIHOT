@@ -24,6 +24,16 @@ export const sql = postgres(config.databaseUrl, {
   },
 });
 
+/** Tighten per-session PostgreSQL timeouts before the process opens its first connection. */
+export function setDbSessionTimeouts(params: {
+  statementTimeoutMs?: number;
+  idleInTransactionTimeoutMs?: number;
+}): void {
+  const conn = sql.options.connection as Record<string, string | number | undefined>;
+  if (params.statementTimeoutMs !== undefined) conn.statement_timeout = params.statementTimeoutMs;
+  if (params.idleInTransactionTimeoutMs !== undefined) conn.idle_in_transaction_session_timeout = params.idleInTransactionTimeoutMs;
+}
+
 export type Sql = typeof sql;
 export type Tx = postgres.TransactionSql;
 export type Db = Sql | Tx;

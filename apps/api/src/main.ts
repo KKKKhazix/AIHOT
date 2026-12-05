@@ -1,5 +1,5 @@
 import { assertProductionSecrets, config } from "@aihot/backend/config";
-import { closeDb } from "@aihot/backend/db";
+import { closeDb, setDbSessionTimeouts } from "@aihot/backend/db";
 import { installModules } from "@aihot/backend/modules";
 import { SERVER_MODULES } from "@aihot/site/modules/server";
 import { ADMIN, DEPLOYMENT } from "@aihot/site";
@@ -7,6 +7,8 @@ import { startHeartbeat } from "@aihot/backend/operations/heartbeat";
 import { startWorkerWatchdog } from "@aihot/backend/operations/watch";
 import { buildApp } from "./app.ts";
 
+// Bound request queries and abandoned transactions so a slow query cannot wedge the API pool.
+setDbSessionTimeouts({ statementTimeoutMs: 30_000, idleInTransactionTimeoutMs: 60_000 });
 installModules(SERVER_MODULES);
 assertProductionSecrets([
   ["auth", "SESSION_SECRET"],

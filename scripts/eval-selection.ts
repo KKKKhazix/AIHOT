@@ -12,6 +12,7 @@ import { parseArgs } from "node:util";
 import { DEPLOYMENT } from "@aihot/site";
 import { REPO_ROOT } from "@aihot/backend/config";
 import { closeDb } from "@aihot/backend/db";
+import { stopBoss } from "@aihot/backend/jobs/queue";
 import {
   SELECTION_PROMPT_VERSION,
   awaitsMaterial,
@@ -181,5 +182,6 @@ try {
     console.log(`SelectBench run: ${run.id}`);
   }
 } finally {
+  await stopBoss();
   await closeDb();
 }

@@ -69,7 +69,8 @@ export async function registerSchedules(boss: PgBoss) {
   const schedules = [...ENGINE_SCHEDULES, ...serverModules().flatMap((m) => m.schedules ?? [])].filter((s) => s.when?.() ?? true);
   for (const s of schedules) {
     const queue = `cron.${s.name}`;
-    await ensureQueue(queue, { policy: "singleton", retryLimit: 1, expireInSeconds: 3600 });
+    // Every scheduled run is already archived in job_runs (30–90 d); keep 24 h to match the admin 24 h failed-jobs view.
+    await ensureQueue(queue, { policy: "singleton", retryLimit: 1, expireInSeconds: 3600, deleteAfterSeconds: 86_400 });
     await boss.schedule(queue, s.cron, {}, { tz: BEIJING_TIMEZONE, missed: s.missed ?? "skip" });
     // Schedules fire at minute boundaries; a 15 s pickup keeps them on time with a third of the polling.
     await boss.work(queue, { pollingIntervalSeconds: 15 }, async () => recordRun(s.name, s.run));

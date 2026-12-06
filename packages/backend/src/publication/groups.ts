@@ -1,5 +1,7 @@
 // Duplicate reports of one news fact ("另外 N 家也报道了"). Members must pass the same visibility, pool
 // eligibility and parent-page filters as the card they open under.
+import { isCacheNotifyConnected, matchesCacheScope, registerLocalCacheInvalidator } from "../lib/cache-notify.ts";
+import { cachedByKey } from "../lib/cache.ts";
 import type { CategoryKey, ChannelKey } from "@aihot/contracts/taxonomy";
 import type { GroupReportsResponse } from "@aihot/contracts/site";
 import { sql } from "../db.ts";
@@ -18,7 +20,21 @@ export interface GroupReportsQuery {
 const MAX_REPORTS = 100;
 
 /** The fact's public reports under the filters, newest first; null when it has none. */
-export async function loadGroupReports(q: GroupReportsQuery, now = new Date()): Promise<GroupReportsResponse | null> {
+export async function loadGroupReports(q: GroupReportsQuery, now?: Date): Promise<GroupReportsResponse | null> {
+  return now ? read(q, now) : current(q);
+}
+
+const current = cachedByKey((id: GroupReportsQuery) => JSON.stringify([id.factPublicId, id.channel, id.category, id.tag]), (id) => read(id, new Date()), {
+  freshMs: 60_000, maxStaleMs: 120_000, maxKeys: 500, listenHealthy: isCacheNotifyConnected, requireListen: true,
+});
+
+registerLocalCacheInvalidator((scope) => {
+  if (matchesCacheScope(scope, ["lists"])) {
+    current.clear();
+  }
+});
+
+async function read(q: GroupReportsQuery, now: Date): Promise<GroupReportsResponse | null> {
   const members = await sql<{ id: string; title: string; timeline_at: Date; url: string; source_id: string; source_name: string }[]>`
     SELECT p.article_id AS id, p.title, p.timeline_at, p.url, s.id AS source_id, s.name AS source_name
     FROM facts f JOIN fact_articles fa ON fa.fact_id = f.id JOIN publications p ON p.article_id = fa.article_id

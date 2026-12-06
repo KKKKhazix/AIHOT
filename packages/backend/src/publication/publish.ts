@@ -189,21 +189,27 @@ export async function publishArticle(articleId: string, options: PublishOptions 
 
 /** publishArticle inside the caller's transaction: the write behind it and every exit commit together. */
 export async function republishTx(tx: Tx, articleId: string, options: PublishOptions = {}): Promise<PublishResult | null> {
-  await tx`SELECT 1 FROM articles WHERE id = ${articleId} FOR UPDATE`;
-  const [previous] = await tx<{ story_id: number | null }[]>`SELECT story_id FROM publications WHERE article_id = ${articleId}`;
-  const result = await publishArticleTx(tx, articleId, options);
+  const published = await writePublication(tx, articleId, options);
+  if (!published) return null;
+  const { result, existed, previousStoryId } = published;
   // Body and translation writes announce their own changes; an unchanged projection needs no purge.
-  if (previous && result?.changed) {
+  if (existed && result.changed) {
     await emit("articleChanged", {
-      id: articleId, reason: "republication", kind: result.changeKind, reduced: result.reduced, previousStoryIds: previous.story_id === null ? [] : [previous.story_id],
+      id: articleId, reason: "republication", kind: result.changeKind, reduced: result.reduced, previousStoryIds: previousStoryId === null ? [] : [previousStoryId],
     }, tx);
-  } else if (!previous && result?.changed) {
+  } else if (!existed && result.changed) {
     await notifyPublicCache("lists", tx);
   }
   return result;
 }
 
 export async function publishArticleTx(tx: Tx, articleId: string, options: PublishOptions = {}): Promise<PublishResult | null> {
+  return (await writePublication(tx, articleId, options))?.result ?? null;
+}
+
+async function writePublication(tx: Tx, articleId: string, options: PublishOptions): Promise<{
+  result: PublishResult; existed: boolean; previousStoryId: number | null;
+} | null> {
   const [article] = await tx<ArticleRow[]>`
     SELECT id, revision, source_id, url, title, language, published_at, discovered_at, timeline_at, backfill, body_status,
            body_text, x_post, x_article, grouped_at, grouping_status, selection_adds_value
@@ -406,7 +412,7 @@ export async function publishArticleTx(tx: Tx, articleId: string, options: Publi
       (previous!.selected && !selected) ||
       (previous!.body_mode === "full" && bodyMode !== "full") ||
       (!previous!.suppress_original && suppressOriginal));
-  return { articleId, changed, changeKind, selected, visibility, ledger, reduced };
+  return { result: { articleId, changed, changeKind, selected, visibility, ledger, reduced }, existed: !!previous, previousStoryId: previous?.story_id ?? null };
 }
 
 /**

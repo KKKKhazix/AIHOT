@@ -1,4 +1,5 @@
 // Public pool (/all) with numeric pages, and search in its two orderings.
+import { isCacheNotifyConnected, matchesCacheScope, registerLocalCacheInvalidator } from "../lib/cache-notify.ts";
 import type { PoolResponse, TimelineFilters } from "@aihot/contracts/site";
 import { beijingDate, beijingMidnight } from "@aihot/contracts/time";
 import { one, sql, type Db } from "../db.ts";
@@ -91,7 +92,28 @@ async function listedCount(f: TimelineFilters, now: Date): Promise<number> {
 }
 
 /** Without a search the total only sets the page count: it is reused for 30 seconds per filter. */
-const poolTotal = cachedByKey((f: TimelineFilters) => JSON.stringify([f.channel, f.category, f.tag]), (f) => listedCount(f, new Date()), { freshMs: 30_000, maxStaleMs: 30_000, maxKeys: 200 });
+const poolTotal = cachedByKey((f: TimelineFilters) => JSON.stringify([f.channel, f.category, f.tag]), (f) => listedCount(f, new Date()), { freshMs: 30_000, maxStaleMs: 60_000, maxKeys: 200, listenHealthy: isCacheNotifyConnected });
+
+type PoolMetaQuery = { filters: TimelineFilters; now: Date };
+
+async function readPoolMeta({ filters: f, now }: PoolMetaQuery) {
+  const filters = sql`${channelCondition(f.channel)} ${categoryCondition(f.category)} ${tagCondition(f.tag)}`;
+  const today = beijingDate(now);
+  return one(await sql<{ today_count: number; updated_at: Date | null }[]>`
+    SELECT (SELECT count(*) FROM publications p
+      WHERE ${browsedCondition(now)} AND p.timeline_at >= ${beijingMidnight(today)} ${filters}) AS today_count,
+      (SELECT max(p.updated_at) FROM publications p WHERE p.eligible) AS updated_at`);
+}
+
+const poolMeta = cachedByKey(({ filters: f, now }: PoolMetaQuery) => JSON.stringify([beijingDate(now), f.channel, f.category, f.tag]),
+  readPoolMeta, { freshMs: 30_000, maxStaleMs: 60_000, maxKeys: 200, listenHealthy: isCacheNotifyConnected, requireListen: true });
+
+registerLocalCacheInvalidator((scope) => {
+  if (matchesCacheScope(scope, ["lists"])) {
+    poolTotal.clear();
+    poolMeta.clear();
+  }
+});
 
 export interface PoolQuery extends TimelineFilters {
   q?: string | null;
@@ -123,14 +145,16 @@ async function queryPool(query: PoolQuery, now: Date): Promise<PoolResponse> {
   const run = async (db: Db) => {
     if (!q || terms.length === 0) {
       // Page ids from the timeline index first, then the joins for those rows only.
-      const rows = await db<ItemRow[]>`
-        WITH page AS (
-          SELECT p.article_id FROM publications p WHERE ${browsedCondition(now)} ${filters}
-          ORDER BY p.timeline_at DESC, p.article_id DESC LIMIT ${POOL_PAGE_SIZE} OFFSET ${offset})
-        SELECT ${ITEM_COLUMNS} ${ITEM_FROM} WHERE p.article_id IN (SELECT article_id FROM page)
-        ORDER BY p.timeline_at DESC, p.article_id DESC`;
-      // A fixed clock (tests, replays) never shares cached totals.
-      return { rows, total: query.now ? await listedCount(query, now) : await poolTotal(query) };
+      const [rows, total] = await Promise.all([
+        db<ItemRow[]>`
+          WITH page AS (
+            SELECT p.article_id FROM publications p WHERE ${browsedCondition(now)} ${filters}
+            ORDER BY p.timeline_at DESC, p.article_id DESC LIMIT ${POOL_PAGE_SIZE} OFFSET ${offset})
+          SELECT ${ITEM_COLUMNS} ${ITEM_FROM} WHERE p.article_id IN (SELECT article_id FROM page)
+          ORDER BY p.timeline_at DESC, p.article_id DESC`,
+        query.now ? listedCount(query, now) : poolTotal(query),
+      ]);
+      return { rows, total };
     }
 
     const { ids, total } = await searchPoolIds(db, {
@@ -154,13 +178,10 @@ async function queryPool(query: PoolQuery, now: Date): Promise<PoolResponse> {
     return { rows, total };
   };
 
-  const { rows, total } = q ? await withSearchCapacity(run) : await run(sql);
-  const today = beijingDate(now);
-  const meta = one(await sql<{ today_count: number; updated_at: Date | null }[]>`
-    SELECT (SELECT count(*) FROM publications p
-      WHERE ${browsedCondition(now)} AND p.timeline_at >= ${beijingMidnight(today)} ${filters}) AS today_count,
-      (SELECT max(p.updated_at) FROM publications p WHERE p.eligible) AS updated_at`);
-
+  const args = { filters: query, now };
+  const metadata = () => query.now ? readPoolMeta(args) : poolMeta(args);
+  const pageAndMeta = (db: Db) => Promise.all([run(db), metadata()] as const);
+  const [{ rows, total }, meta] = q ? await withSearchCapacity(pageAndMeta) : await pageAndMeta(sql);
   const holders = await seatHolders(rows, now);
   const items = rows.map((r) => (holders.has(r.id) ? { ...toFeedItemSummary(r), reason: null, sameEvent: holders.get(r.id)! } : toFeedItemSummary(r)));
   return {

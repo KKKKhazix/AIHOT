@@ -8,6 +8,10 @@ import { CATEGORY_KEYS, toPublicApiCategory, type PublicApiCategoryKey } from "@
 import type { TimelineFilters } from "@aihot/contracts/site";
 import { sql, type Db } from "../db.ts";
 
+import { deflateRawSync, inflateRawSync } from "node:zlib";
+import { sha256 } from "../lib/ids.ts";
+import { cacheNotifyEpoch, isCacheNotifyConnected, matchesCacheScope, registerLocalCacheInvalidator } from "../lib/cache-notify.ts";
+
 const EMPTY_BUF = Buffer.alloc(0);
 let fullXorMaxPubs = 5_000;
 
@@ -119,6 +123,10 @@ class BitSlicedIndex {
     }
   }
 
+  get byteLength(): number {
+    return this.matrix.byteLength;
+  }
+
   activeWords(): number {
     return Math.ceil(this.nextSlot / 32);
   }
@@ -205,25 +213,22 @@ interface PubMeta {
   sortAtMs: number;
   publishedOrDiscoveredMs: number;
   visibleAfterMs: number;
-  titleZh: string;
-  summaryZh: string | null;
-  titleLowerBuf: Buffer;
-  searchTextStr: string;
+  titleLower: string;
+  titleZhHash: string;
+  summaryZhHash: string | null;
   searchTextBuf: Buffer;
   rowSig: bigint;
 }
 
 interface PoolEntry {
-  directStr: string;
   directBuf: Buffer;
-  bodyBuf: Buffer;
+  bodyCompressed: Uint8Array;
   rowSig: bigint;
 }
 
 interface EnglishEntry {
   slot: number;
   zhHash: string;
-  zh: string;
   enBuf: Buffer;
   originalOf: string | null;
   rowSig: bigint;
@@ -235,7 +240,7 @@ interface Corpus {
   docIndex: BitSlicedIndex;
   pubsBySlot: Array<PubMeta | undefined>;
   pubs: Map<string, PubMeta>;
-  pubsByZh: Map<string, Set<number>>;
+  pubsByZhHash: Map<string, number | number[]>;
   pubsByEntityTag: Map<string, Set<number>>;
   pubXor: bigint;
   pubMaxAt: Date;
@@ -252,15 +257,42 @@ interface Corpus {
   enIndex: BitSlicedIndex;
   enBySlot: Array<EnglishEntry | undefined>;
   enByHash: Map<string, EnglishEntry>;
-  enByZh: Map<string, EnglishEntry>;
   enXor: bigint;
   enMaxAt: Date;
   enMaxIso: string;
+  englishCheckedAtMs: number;
   recentEnSigs: Map<string, bigint>;
   recentEnXor: bigint;
 }
 
 let corpus: Corpus | null = null;
+const SAFETY_SYNC_MS = 60_000;
+let dirtySeq = 0;
+let corpusDirty = true;
+let lastSyncedAtMs = 0;
+let syncedWhileListening = false;
+let syncedListenEpoch = -1;
+
+registerLocalCacheInvalidator((scope) => {
+  if (matchesCacheScope(scope, ["lists", "reports"])) {
+    dirtySeq++;
+    corpusDirty = true;
+  }
+});
+
+export function resetSearchIndexForTest(): void {
+  corpus = null;
+  corpusDirty = true;
+  dirtySeq++;
+  lastSyncedAtMs = 0;
+  syncedWhileListening = false;
+  syncedListenEpoch = -1;
+}
+
+export function isSearchIndexDirtyForTest(): boolean {
+  return corpusDirty;
+}
+
 let syncing: Promise<Corpus> | null = null;
 
 interface PubRow {
@@ -294,7 +326,6 @@ interface PoolRow {
 
 interface EngRow {
   zh_hash: string;
-  zh: string;
   en: string | null;
   original_of: string | null;
   updated_at: Date;
@@ -317,21 +348,41 @@ function removeMapSlot(map: Map<string, Set<number>>, key: string, slot: number)
   if (set.size === 0) map.delete(key);
 }
 
-function indexPubSlot(c: Corpus, pub: PubMeta) {
-  c.docIndex.clearSlot(pub.slot);
-  c.docIndex.addBuffer(pub.slot, pub.searchTextBuf);
-  c.docIndex.addBuffer(pub.slot, pub.titleLowerBuf);
-  const pool = c.pool.get(pub.id);
-  if (pool) {
-    if (pool.directBuf !== pub.searchTextBuf) c.docIndex.addBuffer(pub.slot, pool.directBuf);
-    if (pool.bodyBuf.length > 0) c.docIndex.addBuffer(pub.slot, pool.bodyBuf);
+function addHashSlot(map: Corpus["pubsByZhHash"], hash: string, slot: number) {
+  const slots = map.get(hash);
+  if (slots === undefined) map.set(hash, slot);
+  else if (typeof slots === "number") map.set(hash, [slots, slot]);
+  else slots.push(slot);
+}
+
+function removeHashSlot(map: Corpus["pubsByZhHash"], hash: string, slot: number) {
+  const slots = map.get(hash);
+  if (typeof slots === "number") {
+    if (slots === slot) map.delete(hash);
+  } else if (Array.isArray(slots)) {
+    const idx = slots.indexOf(slot);
+    if (idx >= 0) slots.splice(idx, 1);
+    if (slots.length === 0) map.delete(hash);
+    else if (slots.length === 1) map.set(hash, slots[0]!);
   }
+}
+
+function indexPoolFields(c: Corpus, pub: PubMeta, pool: PoolEntry, bodyBuf?: Buffer) {
+  if (pool.directBuf !== pub.searchTextBuf) c.docIndex.addBuffer(pub.slot, pool.directBuf);
+  if (pool.bodyCompressed.length) c.docIndex.addBuffer(pub.slot, bodyBuf ?? inflateRawSync(pool.bodyCompressed));
+}
+
+function indexPubSlot(c: Corpus, pub: PubMeta, bodyBuf?: Buffer) {
+  c.docIndex.addBuffer(pub.slot, pub.searchTextBuf);
+  c.docIndex.addBuffer(pub.slot, Buffer.from(pub.titleLower));
+  const pool = c.pool.get(pub.id);
+  if (pool) indexPoolFields(c, pub, pool, bodyBuf);
 }
 
 function registerPubLinks(c: Corpus, pub: PubMeta) {
   c.pubsBySlot[pub.slot] = pub;
-  if (pub.titleZh) addMapSlot(c.pubsByZh, pub.titleZh, pub.slot);
-  if (pub.summaryZh) addMapSlot(c.pubsByZh, pub.summaryZh, pub.slot);
+  addHashSlot(c.pubsByZhHash, pub.titleZhHash, pub.slot);
+  if (pub.summaryZhHash && pub.summaryZhHash !== pub.titleZhHash) addHashSlot(c.pubsByZhHash, pub.summaryZhHash, pub.slot);
   for (const tag of pub.tags) {
     if (tag.startsWith("entity:")) addMapSlot(c.pubsByEntityTag, tag, pub.slot);
   }
@@ -339,17 +390,24 @@ function registerPubLinks(c: Corpus, pub: PubMeta) {
 
 function unregisterPubLinks(c: Corpus, pub: PubMeta) {
   c.pubsBySlot[pub.slot] = undefined;
-  if (pub.titleZh) removeMapSlot(c.pubsByZh, pub.titleZh, pub.slot);
-  if (pub.summaryZh) removeMapSlot(c.pubsByZh, pub.summaryZh, pub.slot);
+  removeHashSlot(c.pubsByZhHash, pub.titleZhHash, pub.slot);
+  if (pub.summaryZhHash && pub.summaryZhHash !== pub.titleZhHash) removeHashSlot(c.pubsByZhHash, pub.summaryZhHash, pub.slot);
   for (const tag of pub.tags) {
     if (tag.startsWith("entity:")) removeMapSlot(c.pubsByEntityTag, tag, pub.slot);
   }
 }
 
-function toPubMeta(slot: number, r: PubRow, existingPool?: PoolEntry): PubMeta {
-  const titleLower = r.title.toLowerCase();
-  const searchLower = r.search_text.toLowerCase();
-  const reuseDirect = existingPool && existingPool.directStr === searchLower;
+function retain(bytes: Buffer, pages?: BufferPages): Buffer {
+  if (!bytes.length) return EMPTY_BUF;
+  if (pages) return pages.append(bytes);
+  // Delta replacements own their bytes, so transient zlib/UTF-8 slabs can be freed.
+  const copy = Buffer.allocUnsafeSlow(bytes.length);
+  bytes.copy(copy);
+  return copy;
+}
+
+function toPubMeta(slot: number, r: PubRow, existingPool?: PoolEntry, pages?: BufferPages): PubMeta {
+  const searchBuf = Buffer.from(r.search_text.toLowerCase());
   return {
     slot,
     id: r.article_id,
@@ -366,33 +424,46 @@ function toPubMeta(slot: number, r: PubRow, existingPool?: PoolEntry): PubMeta {
     sortAtMs: r.sort_at.getTime(),
     publishedOrDiscoveredMs: r.pub_or_disc.getTime(),
     visibleAfterMs: r.visible_after ? r.visible_after.getTime() : -Infinity,
-    titleZh: r.title,
-    summaryZh: r.summary,
-    titleLowerBuf: Buffer.from(titleLower, "utf8"),
-    searchTextStr: searchLower,
-    searchTextBuf: reuseDirect ? existingPool.directBuf : Buffer.from(searchLower, "utf8"),
+    titleLower: r.title.toLowerCase(),
+    titleZhHash: sha256(r.title),
+    summaryZhHash: r.summary ? sha256(r.summary) : null,
+    searchTextBuf: existingPool?.directBuf.equals(searchBuf) ? existingPool.directBuf : retain(searchBuf, pages),
     rowSig: BigInt(r.row_sig),
   };
 }
 
-function toPoolEntry(r: PoolRow, pub?: PubMeta): PoolEntry {
-  const directLower = r.direct.toLowerCase();
-  const reusePub = pub && pub.searchTextStr === directLower;
-  const bodyLower = r.body ? r.body.toLowerCase() : "";
+// Keep long-lived bootstrap bytes together, away from temporary UTF-8 buffers and zlib output.
+class BufferPages {
+  private page = EMPTY_BUF;
+  private used = 0;
+
+  append(bytes: Buffer): Buffer {
+    if (this.used + bytes.length > this.page.length) {
+      this.page = Buffer.allocUnsafeSlow(Math.max(64 * 1024, bytes.length));
+      this.used = 0;
+    }
+    const start = this.used;
+    this.page.set(bytes, start);
+    this.used += bytes.length;
+    return this.page.subarray(start, this.used);
+  }
+}
+
+function toPoolEntry(r: PoolRow, bodyBuf: Buffer, pub?: PubMeta, pages?: BufferPages): PoolEntry {
+  const directBuf = Buffer.from(r.direct.toLowerCase());
+  const compressed = bodyBuf.length ? deflateRawSync(bodyBuf, { level: 1, chunkSize: 4096 }) : EMPTY_BUF;
   return {
-    directStr: directLower,
-    directBuf: reusePub ? pub.searchTextBuf : Buffer.from(directLower, "utf8"),
-    bodyBuf: bodyLower ? Buffer.from(bodyLower, "utf8") : EMPTY_BUF,
+    directBuf: pub?.searchTextBuf.equals(directBuf) ? pub.searchTextBuf : retain(directBuf, pages),
+    bodyCompressed: retain(compressed, pages),
     rowSig: BigInt(r.row_sig),
   };
 }
 
-function toEnglishEntry(slot: number, r: EngRow & { en: string }): EnglishEntry {
+function toEnglishEntry(slot: number, r: EngRow & { en: string }, pages?: BufferPages): EnglishEntry {
   return {
     slot,
     zhHash: r.zh_hash,
-    zh: r.zh,
-    enBuf: Buffer.from(r.en.toLowerCase(), "utf8"),
+    enBuf: retain(Buffer.from(r.en.toLowerCase()), pages),
     originalOf: r.original_of,
     rowSig: BigInt(r.row_sig),
   };
@@ -412,50 +483,76 @@ async function refreshAllowedOriginals(db: Db, c: Corpus) {
   for (const r of rows) c.allowedOriginals.add(r.article_id);
 }
 
+function addPub(c: Corpus, r: PubRow, pages: BufferPages) {
+  const meta = toPubMeta(c.docIndex.allocSlot(), r, undefined, pages);
+  c.pubs.set(meta.id, meta);
+  registerPubLinks(c, meta);
+  indexPubSlot(c, meta);
+  c.pubXor ^= meta.rowSig;
+  if (r.updated_at > c.pubMaxAt) {
+    c.pubMaxAt = r.updated_at;
+    c.pubMaxIso = c.pubMaxAt.toISOString();
+  }
+}
+
+// Indexing and deflate both consume the bytes synchronously. One scratch buffer serves the stream.
+function bodyEncoder() {
+  let scratch = EMPTY_BUF;
+  return (body: string) => {
+    const text = body.toLowerCase();
+    const size = Buffer.byteLength(text);
+    if (size > scratch.length) scratch = Buffer.allocUnsafeSlow(Math.max(size, 16 * 1024));
+    scratch.write(text, 0, size);
+    return scratch.subarray(0, size);
+  };
+}
+
+function addPool(c: Corpus, r: PoolRow, pages: BufferPages, encode: ReturnType<typeof bodyEncoder>) {
+  const pub = c.pubs.get(r.article_id);
+  const bodyBuf = encode(r.body);
+  const pool = toPoolEntry(r, bodyBuf, pub, pages);
+  if (pub) indexPoolFields(c, pub, pool, bodyBuf);
+  c.pool.set(r.article_id, pool);
+  c.poolXor ^= pool.rowSig;
+}
+
 async function loadAllPubsAndPool(db: Db, c: Corpus) {
-  const [pubRows, poolRows] = await Promise.all([
-    db<PubRow[]>`
+  const [count] = await db<{ n: number }[]>`SELECT count(*)::int AS n FROM publications WHERE eligible OR selected`;
+  const [latest] = await db<{ m: Date }[]>`SELECT updated_at AS m FROM publications ORDER BY updated_at DESC LIMIT 1`;
+  c.docIndex.reset(count!.n);
+  c.pubsBySlot.length = 0;
+  c.pubs.clear();
+  c.pubsByZhHash.clear();
+  c.pubsByEntityTag.clear();
+  c.pool.clear();
+  c.pubXor = c.poolXor = 0n;
+  c.pubMaxAt = latest?.m ?? new Date(0);
+  c.pubMaxIso = latest?.m.toISOString() ?? "";
+
+  const pages = new BufferPages();
+  let after = "";
+  for (;;) {
+    const rows = await db<PubRow[]>`
       SELECT article_id, source_id, visibility, eligible, selected, seat, channel, category, tags, score,
              timeline_at, sort_at, coalesce(published_at, discovered_at) AS pub_or_disc, visible_after,
              title, summary, search_text, updated_at,
              hashtextextended(article_id || ':' || xmin::text || ':' || ctid::text, 0)::text AS row_sig
-      FROM publications WHERE eligible OR selected`,
-    db<PoolRow[]>`
+      FROM publications WHERE (eligible OR selected) AND article_id > ${after} ORDER BY article_id LIMIT 2000`;
+    for (const row of rows) addPub(c, row, pages);
+    if (rows.length < 2000) break;
+    after = rows[rows.length - 1]!.article_id;
+  }
+  after = "";
+  const encode = bodyEncoder();
+  for (;;) {
+    const result = await db<PoolRow[]>`
       SELECT article_id, direct, body, hashtextextended(article_id || ':' || xmin::text || ':' || ctid::text, 0)::text AS row_sig
-      FROM pool_search`,
-  ]);
-
-  c.docIndex.reset(pubRows.length);
-  c.pubsBySlot.length = 0;
-  c.pubs.clear();
-  c.pubsByZh.clear();
-  c.pubsByEntityTag.clear();
-  c.pool.clear();
-
-  let poolXor = 0n;
-  for (const r of poolRows) {
-    const entry = toPoolEntry(r);
-    c.pool.set(r.article_id, entry);
-    poolXor ^= entry.rowSig;
+      FROM pool_search WHERE article_id > ${after} ORDER BY article_id LIMIT 2000`.forEach(row => {
+        addPool(c, row, pages, encode);
+        after = row.article_id;
+      });
+    if (result.count < 2000) break;
   }
-  c.poolXor = poolXor;
-
-  let pubXor = 0n;
-  let maxAt = new Date(0);
-  const [latestPubAny] = await db<{ m: Date | null }[]>`SELECT updated_at AS m FROM publications ORDER BY updated_at DESC LIMIT 1`;
-  if (latestPubAny?.m) maxAt = latestPubAny.m;
-  for (const r of pubRows) {
-    const slot = c.docIndex.allocSlot();
-    const meta = toPubMeta(slot, r, c.pool.get(r.article_id));
-    c.pubs.set(meta.id, meta);
-    registerPubLinks(c, meta);
-    indexPubSlot(c, meta);
-    pubXor ^= meta.rowSig;
-    if (r.updated_at > maxAt) maxAt = r.updated_at;
-  }
-  c.pubXor = pubXor;
-  c.pubMaxAt = maxAt;
-  c.pubMaxIso = maxAt.getTime() > 0 ? maxAt.toISOString() : "";
   await refreshRecentPubWindow(db, c);
 }
 
@@ -524,33 +621,39 @@ async function loadAllT1(db: Db, c: Corpus) {
   c.t1Xor = xor;
 }
 
+function addEnglish(c: Corpus, r: EngRow & { en: string }, pages: BufferPages) {
+  const slot = c.enIndex.allocSlot();
+  const entry = toEnglishEntry(slot, r, pages);
+  c.enBySlot[slot] = entry;
+  c.enByHash.set(r.zh_hash, entry);
+  c.enIndex.addBuffer(slot, entry.enBuf);
+  c.enXor ^= entry.rowSig;
+  if (r.updated_at > c.enMaxAt) c.enMaxAt = r.updated_at;
+}
+
 async function loadAllEnglish(db: Db, c: Corpus) {
   if (!ENGLISH) return;
-  const rows = await db<Array<EngRow & { en: string }>>`
-    SELECT zh_hash, zh, en, original_of, updated_at,
-           hashtextextended(zh_hash || ':' || xmin::text || ':' || ctid::text, 0)::text AS row_sig
-    FROM english_copy WHERE en IS NOT NULL`;
-  c.enIndex.reset(rows.length);
+  const [count] = await db<{ n: number }[]>`SELECT count(*)::int AS n FROM english_copy WHERE en IS NOT NULL`;
+  c.enIndex.reset(count!.n);
   c.enBySlot.length = 0;
   c.enByHash.clear();
-  c.enByZh.clear();
-  let xor = 0n;
-  let maxAt = new Date(0);
-  for (const r of rows) {
-    const slot = c.enIndex.allocSlot();
-    const entry = toEnglishEntry(slot, r);
-    c.enBySlot[slot] = entry;
-    c.enByHash.set(r.zh_hash, entry);
-    c.enByZh.set(r.zh, entry);
-    c.enIndex.addBuffer(slot, entry.enBuf);
-    xor ^= entry.rowSig;
-    if (r.updated_at > maxAt) maxAt = r.updated_at;
+  c.enXor = 0n;
+  c.enMaxAt = new Date(0);
+  const pages = new BufferPages();
+  let after = "";
+  for (;;) {
+    const rows = await db<Array<EngRow & { en: string }>>`
+      SELECT zh_hash, en, original_of, updated_at,
+             hashtextextended(zh_hash || ':' || xmin::text || ':' || ctid::text, 0)::text AS row_sig
+      FROM english_copy WHERE en IS NOT NULL AND zh_hash > ${after} ORDER BY zh_hash LIMIT 5000`;
+    for (const row of rows) addEnglish(c, row, pages);
+    if (rows.length < 5000) break;
+    after = rows[rows.length - 1]!.zh_hash;
   }
-  c.enXor = xor;
-  c.enMaxAt = maxAt;
-  c.enMaxIso = maxAt.getTime() > 0 ? maxAt.toISOString() : "";
+  c.enMaxIso = c.enByHash.size ? c.enMaxAt.toISOString() : "";
   await refreshRecentEnWindow(db, c);
   await refreshAllowedOriginals(db, c);
+  c.englishCheckedAtMs = Date.now();
 }
 
 async function applyPubAndPoolIds(tx: Db, c: Corpus, ids: string[]) {
@@ -580,8 +683,9 @@ async function applyPubAndPoolIds(tx: Db, c: Corpus, ids: string[]) {
     const keepPub = Boolean(nextPubRow && (nextPubRow.eligible || nextPubRow.selected));
 
     const nextPoolRow = poolMap.get(id);
+    const bodyBuf = nextPoolRow?.body ? Buffer.from(nextPoolRow.body.toLowerCase()) : EMPTY_BUF;
     if (nextPoolRow) {
-      const nextPool = toPoolEntry(nextPoolRow);
+      const nextPool = toPoolEntry(nextPoolRow, bodyBuf);
       c.pool.set(id, nextPool);
       c.poolXor ^= nextPool.rowSig;
     }
@@ -596,11 +700,12 @@ async function applyPubAndPoolIds(tx: Db, c: Corpus, ids: string[]) {
       if (prevPub) {
         c.pubXor ^= prevPub.rowSig;
         unregisterPubLinks(c, prevPub);
+        c.docIndex.clearSlot(slot);
       }
       const nextPub = toPubMeta(slot, nextPubRow, c.pool.get(id));
       c.pubs.set(id, nextPub);
       registerPubLinks(c, nextPub);
-      indexPubSlot(c, nextPub);
+      indexPubSlot(c, nextPub, bodyBuf);
       c.pubXor ^= nextPub.rowSig;
       if (nextPubRow.updated_at > c.pubMaxAt) {
         c.pubMaxAt = nextPubRow.updated_at;
@@ -610,6 +715,39 @@ async function applyPubAndPoolIds(tx: Db, c: Corpus, ids: string[]) {
   }
 }
 
+function emptyCorpus(windowSince: Date): Corpus {
+  return {
+    snap: "",
+    windowSince,
+    docIndex: new BitSlicedIndex(1024, 4096),
+    pubsBySlot: [],
+    pubs: new Map(),
+    pubsByZhHash: new Map(),
+    pubsByEntityTag: new Map(),
+    pubXor: 0n,
+    pubMaxAt: new Date(0),
+    pubMaxIso: "",
+    recentPubSigs: new Map(),
+    recentPubXor: 0n,
+    pool: new Map(),
+    poolXor: 0n,
+    blocked: new Map(),
+    blockedXor: 0n,
+    allowedOriginals: new Set(),
+    t1Sources: new Map(),
+    t1Xor: 0n,
+    enIndex: new BitSlicedIndex(512, 1024),
+    enBySlot: [],
+    enByHash: new Map(),
+    enXor: 0n,
+    enMaxAt: new Date(0),
+    enMaxIso: "",
+    englishCheckedAtMs: 0,
+    recentEnSigs: new Map(),
+    recentEnXor: 0n,
+  };
+}
+
 async function syncInSnapshot(tx: Db): Promise<Corpus> {
   const [snapRow] = await tx<{ snap: string; db_now: Date }[]>`
     SELECT pg_current_snapshot()::text AS snap, now() AS db_now, (SELECT 1 FROM pool_search LIMIT 1) AS probe`;
@@ -617,36 +755,7 @@ async function syncInSnapshot(tx: Db): Promise<Corpus> {
   if (corpus && corpus.snap === snap) return corpus;
 
   if (!corpus) {
-    const fresh: Corpus = {
-      snap: "",
-      windowSince: new Date(snapRow!.db_now.getTime() - 15 * 60_000),
-      docIndex: new BitSlicedIndex(1024, 4096),
-      pubsBySlot: [],
-      pubs: new Map(),
-      pubsByZh: new Map(),
-      pubsByEntityTag: new Map(),
-      pubXor: 0n,
-      pubMaxAt: new Date(0),
-      pubMaxIso: "",
-      recentPubSigs: new Map(),
-      recentPubXor: 0n,
-      pool: new Map(),
-      poolXor: 0n,
-      blocked: new Map(),
-      blockedXor: 0n,
-      allowedOriginals: new Set(),
-      t1Sources: new Map(),
-      t1Xor: 0n,
-      enIndex: new BitSlicedIndex(512, 1024),
-      enBySlot: [],
-      enByHash: new Map(),
-      enByZh: new Map(),
-      enXor: 0n,
-      enMaxAt: new Date(0),
-      enMaxIso: "",
-      recentEnSigs: new Map(),
-      recentEnXor: 0n,
-    };
+    const fresh = emptyCorpus(new Date(snapRow!.db_now.getTime() - 15 * 60_000));
     await loadAllPubsAndPool(tx, fresh);
     await loadAllBlocked(tx, fresh);
     await loadAllT1(tx, fresh);
@@ -749,9 +858,9 @@ async function syncInSnapshot(tx: Db): Promise<Corpus> {
         if (renChanged || enMaxIso !== c.enMaxIso) {
           const since = renChanged ? c.windowSince : new Date(Math.max(0, c.enMaxAt.getTime() - 5_000));
           const deltaEn = await tx<Array<EngRow & { en: string }>>`
-            SELECT zh_hash, zh, en, original_of, updated_at,
+            SELECT zh_hash, en, original_of, updated_at,
                    hashtextextended(zh_hash || ':' || xmin::text || ':' || ctid::text, 0)::text AS row_sig
-            FROM english_copy WHERE en IS NOT NULL AND updated_at >= ${since}`;
+            FROM english_copy WHERE en IS NOT NULL AND updated_at >= ${since} LIMIT 5000`;
           if (deltaEn.length >= 5_000) {
             await loadAllEnglish(tx, c);
             needAllowedRefresh = false;
@@ -775,12 +884,10 @@ async function syncInSnapshot(tx: Db): Promise<Corpus> {
               if (prev) {
                 c.enXor ^= prev.rowSig;
                 c.enIndex.clearSlot(slot);
-                if (c.enByZh.get(prev.zh) === prev) c.enByZh.delete(prev.zh);
               }
               const next = toEnglishEntry(slot, r);
               c.enBySlot[slot] = next;
               c.enByHash.set(r.zh_hash, next);
-              c.enByZh.set(r.zh, next);
               c.enIndex.addBuffer(slot, next.enBuf);
               c.enXor ^= next.rowSig;
               if (r.original_of) needAllowedRefresh = true;
@@ -797,7 +904,6 @@ async function syncInSnapshot(tx: Db): Promise<Corpus> {
                   c.enIndex.freeSlot(prev.slot);
                   c.enBySlot[prev.slot] = undefined;
                   c.enByHash.delete(removedHash);
-                  if (c.enByZh.get(prev.zh) === prev) c.enByZh.delete(prev.zh);
                 }
               }
               c.recentEnSigs = nextEnSigs;
@@ -808,6 +914,17 @@ async function syncInSnapshot(tx: Db): Promise<Corpus> {
         if (wm?.en_max) {
           c.enMaxAt = wm.en_max;
           c.enMaxIso = enMaxIso;
+        }
+        // A deleted (or nulled) old translation can leave both the recent window and max timestamp unchanged.
+        if (isCacheNotifyConnected() && Date.now() - c.englishCheckedAtMs >= SAFETY_SYNC_MS) {
+          const [audit] = await tx<{ n: number; sig: string }[]>`
+            SELECT count(*)::int AS n, coalesce(bit_xor(hashtextextended(zh_hash || ':' || xmin::text || ':' || ctid::text, 0)), 0)::text AS sig
+            FROM english_copy WHERE en IS NOT NULL`;
+          if (audit!.n !== c.enByHash.size || BigInt(audit!.sig) !== c.enXor) {
+            await loadAllEnglish(tx, c);
+            needAllowedRefresh = false;
+          }
+          c.englishCheckedAtMs = Date.now();
         }
         if (needAllowedRefresh) await refreshAllowedOriginals(tx, c);
       }
@@ -883,29 +1000,39 @@ async function syncInSnapshot(tx: Db): Promise<Corpus> {
 }
 
 async function syncCorpus(db: Db): Promise<Corpus> {
-  for (;;) {
-    if (syncing) {
-      await syncing.catch(() => {});
-    }
-    const [fast] = await db<{ snap: string }[]>`
-      SELECT pg_current_snapshot()::text AS snap, (SELECT 1 FROM pool_search LIMIT 1) AS probe`;
-    if (corpus && corpus.snap === fast!.snap) return corpus;
-    if (syncing) continue;
+  while (syncing) await syncing.catch(() => {});
+  const connected = isCacheNotifyConnected();
+  const epoch = cacheNotifyEpoch();
+  if (db === sql && corpus && connected && corpus.pubs.size > fullXorMaxPubs
+      && syncedWhileListening && syncedListenEpoch === epoch && !corpusDirty && Date.now() - lastSyncedAtMs < SAFETY_SYNC_MS) return corpus;
 
-    const p = (db === sql
-      ? sql.begin("isolation level repeatable read read only", (tx) => syncInSnapshot(tx))
-      : syncInSnapshot(db)
-    ).finally(() => {
-      if (syncing === p) syncing = null;
-    });
-    syncing = p;
-    return p;
-  }
+  const seqBefore = dirtySeq;
+  syncing = (async () => {
+    // Small corpora and disconnected readers check for commits on every search.
+    if (corpus && (!connected || corpus.pubs.size <= fullXorMaxPubs)) {
+      const [fast] = await db.unsafe<{ snap: string }[]>(
+        "SELECT pg_current_snapshot()::text AS snap, (SELECT 1 FROM pool_search LIMIT 1) AS probe",
+      );
+      if (corpus.snap === fast!.snap) return corpus;
+    }
+    return db === sql ? sql.begin("isolation level repeatable read read only", tx => syncInSnapshot(tx)) : syncInSnapshot(db);
+  })().then((result) => {
+    lastSyncedAtMs = Date.now();
+    syncedWhileListening = db === sql && connected;
+    syncedListenEpoch = epoch;
+    if (dirtySeq === seqBefore) corpusDirty = false;
+    return result;
+  }, (error: unknown) => {
+    corpus = null;
+    corpusDirty = true;
+    throw error;
+  }).finally(() => { syncing = null; });
+  return syncing;
 }
 
-function usableEnglish(c: Corpus, zh: string | null): EnglishEntry | null {
-  if (!ENGLISH || !zh) return null;
-  const entry = c.enByZh.get(zh);
+function usableEnglish(c: Corpus, hash: string | null): EnglishEntry | null {
+  if (!ENGLISH || !hash) return null;
+  const entry = c.enByHash.get(hash);
   if (!entry) return null;
   if (entry.originalOf !== null && !c.allowedOriginals.has(entry.originalOf)) return null;
   return entry;
@@ -952,8 +1079,9 @@ function candidatePubs(c: Corpus, compiled: readonly TermCheck[], entityTag: str
           if (!entry) continue;
           if (entry.originalOf !== null && !c.allowedOriginals.has(entry.originalOf)) continue;
           if (!hasSubstring(entry.enBuf, term)) continue;
-          const pubSlots = c.pubsByZh.get(entry.zh);
-          if (pubSlots) {
+          const pubSlots = c.pubsByZhHash.get(entry.zhHash);
+          if (typeof pubSlots === "number") termMask[pubSlots >>> 5]! |= 1 << (pubSlots & 31);
+          else if (pubSlots) {
             for (const ps of pubSlots) termMask[ps >>> 5]! |= 1 << (ps & 31);
           }
         }
@@ -1018,7 +1146,10 @@ export async function searchPoolIds(
     cap: number;
   },
 ): Promise<{ ids: string[]; total: number }> {
-  const c = await syncCorpus(db);
+  return searchPoolCorpus(await syncCorpus(db), opts);
+}
+
+function searchPoolCorpus(c: Corpus, opts: Parameters<typeof searchPoolIds>[1]) {
   const compiled = compileTerms(c, opts.terms);
   const nowMs = opts.now.getTime();
   const candidates = candidatePubs(c, compiled, opts.entityTag);
@@ -1039,8 +1170,8 @@ export async function searchPoolIds(
       let pageHit = hasSubject;
       let countHit = hasSubject;
       if (!hasSubject) {
-        const enTitle = usableEnglish(c, pub.titleZh);
-        const enSummary = usableEnglish(c, pub.summaryZh);
+        const enTitle = usableEnglish(c, pub.titleZhHash);
+        const enSummary = usableEnglish(c, pub.summaryZhHash);
         pageHit = true;
         for (let k = 0; k < compiled.length; k++) {
           const term = compiled[k]!;
@@ -1088,18 +1219,19 @@ export async function searchPoolIds(
     const hasSubject = opts.entityTag !== null && pub.tags.includes(opts.entityTag);
     if (!poolRow && !hasSubject) continue;
 
-    const enTitle = usableEnglish(c, pub.titleZh);
-    const enSummary = usableEnglish(c, pub.summaryZh);
+    const enTitle = usableEnglish(c, pub.titleZhHash);
+    const enSummary = usableEnglish(c, pub.summaryZhHash);
 
     let allMatched = Boolean(poolRow);
     let partScore = 0;
     if (poolRow) {
+      let body: Buffer | undefined;
       for (let k = 0; k < compiled.length; k++) {
         const term = compiled[k]!;
         const inDirect = hasSubstring(poolRow.directBuf, term)
           || (enTitle !== null && hasSubstring(enTitle.enBuf, term))
           || (enSummary !== null && hasSubstring(enSummary.enBuf, term));
-        const inBody = poolRow.bodyBuf.length > 0 && hasSubstring(poolRow.bodyBuf, term);
+        const inBody = poolRow.bodyCompressed.length > 0 && hasSubstring(body ??= inflateRawSync(poolRow.bodyCompressed), term);
         if (!inDirect && !inBody) {
           allMatched = false;
           break;
@@ -1111,10 +1243,11 @@ export async function searchPoolIds(
     if (!allMatched && !hasSubject) continue;
     if (!allMatched) partScore = 0;
 
+    const titleLowerBuf = Buffer.from(pub.titleLower);
     let titleScore = 0;
     for (let k = 0; k < compiled.length; k++) {
       const term = compiled[k]!;
-      const inTitle = hasSubstring(pub.titleLowerBuf, term)
+      const inTitle = hasSubstring(titleLowerBuf, term)
         || (enTitle !== null && hasSubstring(enTitle.enBuf, term));
       if (inTitle) titleScore += 6;
     }
@@ -1156,7 +1289,10 @@ export async function searchV1Ids(
     limit: number;
   },
 ): Promise<string[]> {
-  const c = await syncCorpus(db);
+  return searchV1Corpus(await syncCorpus(db), opts);
+}
+
+function searchV1Corpus(c: Corpus, opts: Parameters<typeof searchV1Ids>[1]) {
   const compiled = compileTerms(c, opts.terms);
   const allowedCategories = opts.category ? PUBLIC_CATEGORY_MAP.get(opts.category) ?? null : null;
   const rawCandidates = candidatePubs(c, compiled, null);
@@ -1183,15 +1319,16 @@ export async function searchV1Ids(
     }
 
     const poolRow = c.pool.get(pub.id);
-    const enTitle = usableEnglish(c, pub.titleZh);
-    const enSummary = usableEnglish(c, pub.summaryZh);
+    const enTitle = usableEnglish(c, pub.titleZhHash);
+    const enSummary = usableEnglish(c, pub.summaryZhHash);
+    let body: Buffer | undefined;
     let matched = true;
     for (let k = 0; k < compiled.length; k++) {
       const term = compiled[k]!;
       const ok = hasSubstring(pub.searchTextBuf, term)
-        || (poolRow !== undefined && poolRow.bodyBuf.length > 0 && hasWordBoundedSubstring(poolRow.bodyBuf, term))
         || (enTitle !== null && hasSubstring(enTitle.enBuf, term))
-        || (enSummary !== null && hasSubstring(enSummary.enBuf, term));
+        || (enSummary !== null && hasSubstring(enSummary.enBuf, term))
+        || (poolRow && poolRow.bodyCompressed.length > 0 && hasWordBoundedSubstring(body ??= inflateRawSync(poolRow.bodyCompressed), term));
       if (!ok) {
         matched = false;
         break;
@@ -1204,4 +1341,44 @@ export async function searchV1Ids(
     b.sortMs !== a.sortMs ? b.sortMs - a.sortMs : (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
 
   return candidates.slice(0, opts.limit).map((x) => x.id);
+}
+
+// The uncompressed benchmark uses the identical byte-gram matrix.
+export { BitSlicedIndex as BitSlicedIndexForTest, removeHashSlot as removeHashSlotForTest };
+
+/** Build the same resident index from streamed fixtures, without a PostgreSQL connection. */
+export async function createCorpusFromRowsForTest(count: number, pubs: Iterable<PubRow> | AsyncIterable<PubRow>, pool: Iterable<PoolRow> | AsyncIterable<PoolRow>,
+  english: Iterable<EngRow & { en: string }> = [], allowedOriginals: Iterable<string> = []) {
+  const c = emptyCorpus(new Date(0));
+  c.docIndex.reset(count);
+  const pages = new BufferPages();
+  for await (const row of pubs) if (row.eligible || row.selected) addPub(c, row, pages);
+  const encode = bodyEncoder();
+  for await (const row of pool) addPool(c, row, pages, encode);
+  for (const row of english) addEnglish(c, row, pages);
+  c.allowedOriginals = new Set(allowedOriginals);
+  return {
+    pool: (opts: Parameters<typeof searchPoolIds>[1]) => searchPoolCorpus(c, opts),
+    v1: (opts: Parameters<typeof searchV1Ids>[1]) => searchV1Corpus(c, opts),
+    storedBytes() {
+      let bytes = c.docIndex.byteLength + c.enIndex.byteLength;
+      const pages = new Set<ArrayBufferLike>();
+      for (const pub of c.pubs.values()) {
+        bytes += pub.titleLower.length * (/[^\u0000-\u00ff]/.test(pub.titleLower) ? 2 : 1);
+        bytes += pub.titleZhHash.length + (pub.summaryZhHash?.length ?? 0);
+        pages.add(pub.searchTextBuf.buffer);
+      }
+      for (const entry of c.pool.values()) {
+        pages.add(entry.directBuf.buffer);
+        pages.add(entry.bodyCompressed.buffer);
+      }
+      for (const entry of c.enByHash.values()) {
+        bytes += entry.zhHash.length;
+        pages.add(entry.enBuf.buffer);
+      }
+      for (const page of pages) bytes += page.byteLength;
+      for (const slots of c.pubsByZhHash.values()) bytes += 8 * (typeof slots === "number" ? 1 : slots.length);
+      return bytes;
+    },
+  };
 }

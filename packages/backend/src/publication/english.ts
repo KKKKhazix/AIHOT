@@ -22,6 +22,7 @@ import { sectionLabelIn, topicDefinition, topicName } from "@aihot/contracts/tax
 import { TOPIC_GROUP_EN } from "@aihot/industry/english";
 import { SITE, withSubject } from "@aihot/site";
 import { sql } from "../db.ts";
+import { cacheNotifyEpoch, isCacheNotifyConnected, matchesCacheScope, registerLocalCacheInvalidator } from "../lib/cache-notify.ts";
 import { sha256 } from "../lib/ids.ts";
 import { mentionsIn } from "./mentions.ts";
 import type { V1ItemPayload } from "./items.ts";
@@ -157,13 +158,42 @@ export const originalShown = (alias: string) => sql`(${sql(alias)}.visibility <>
  */
 export const usableCopy = sql`(c.original_of IS NULL OR EXISTS (SELECT 1 FROM publications w WHERE w.article_id = c.original_of AND ${originalShown("w")} OFFSET 0))`;
 
+let translations = new Map<string, { at: number; en: string | null }>();
+registerLocalCacheInvalidator(scope => {
+  if (matchesCacheScope(scope, ["lists", "reports"])) translations = new Map();
+});
+
 /** The English of these texts, where the worker has it. */
 export async function englishOf(texts: Iterable<string>): Promise<Map<string, string>> {
-  const keys = [...new Set(texts)].map(copyKey);
-  if (!keys.length) return new Map();
-  const rows = await sql<{ zh: string; en: string }[]>`
-    SELECT c.zh, c.en FROM english_copy c WHERE c.zh_hash = ANY(${keys}::text[]) AND c.en IS NOT NULL AND ${usableCopy}`;
-  return new Map(rows.map((r) => [r.zh, r.en]));
+  const result = new Map<string, string>();
+  const missing = new Map<string, string>();
+  const store = isCacheNotifyConnected() ? translations : null;
+  const epoch = cacheNotifyEpoch();
+  const now = Date.now();
+  for (const zh of new Set(texts)) {
+    const hash = copyKey(zh);
+    const entry = store?.get(hash);
+    if (store && entry && now - entry.at < 60_000) {
+      store.delete(hash);
+      store.set(hash, entry);
+      if (entry.en !== null) result.set(zh, entry.en);
+    } else missing.set(hash, zh);
+  }
+  if (!missing.size) return result;
+  const rows = await sql<{ zh_hash: string; en: string }[]>`
+    SELECT c.zh_hash, c.en FROM english_copy c WHERE c.zh_hash = ANY(${[...missing.keys()]}::text[]) AND c.en IS NOT NULL AND ${usableCopy}`;
+  const found = new Map(rows.map(r => [r.zh_hash, r.en]));
+  const canStore = store === translations && epoch === cacheNotifyEpoch() && isCacheNotifyConnected();
+  for (const [hash, zh] of missing) {
+    const en = found.get(hash) ?? null;
+    if (en !== null) result.set(zh, en);
+    if (store && canStore) {
+      store.delete(hash);
+      store.set(hash, { at: now, en });
+      if (store.size > 20_000) store.delete(store.keys().next().value!);
+    }
+  }
+  return result;
 }
 
 /** The answer in English. Only for sites with an English edition: the routes exist only there. */

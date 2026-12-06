@@ -1,5 +1,6 @@
 // Selected news timeline: ordinary reports fold by fact; standalone and independent-source articles
 // keep their own cards. Each ordinary fact stays at its first appearance.
+import { isCacheNotifyConnected, matchesCacheScope, registerLocalCacheInvalidator } from "../lib/cache-notify.ts";
 import type { GroupInfo, TimelineCard, TimelineFilters, TimelineResponse } from "@aihot/contracts/site";
 import { beijingDate, beijingMidnight } from "@aihot/contracts/time";
 import { sql } from "../db.ts";
@@ -46,10 +47,16 @@ async function groupPool(q: TimelineQuery, now: Date, factIds: number[]) {
 
 /**
  * The selected set grouped into cards (fact or standalone item) with their anchor times, newest
- * first. Every timeline page and its day counts read this list; it is kept for five seconds per
- * filter scope (a newly selected report appears at most that much later).
+ * first. Timeline pages and day counts share these anchors until publication changes.
  */
-const groupedAnchors = cachedByKey(binding, (q: TimelineQuery) => queryGroupedAnchors(q, new Date()), { freshMs: 5000, maxStaleMs: 5000, maxKeys: 50 });
+const groupedAnchors = cachedByKey(binding, (q: TimelineQuery) => queryGroupedAnchors(q, new Date()), { freshMs: 5_000, connectedFreshMs: 30_000, maxStaleMs: 60_000, maxKeys: 50, listenHealthy: isCacheNotifyConnected });
+
+registerLocalCacheInvalidator((scope) => {
+  if (matchesCacheScope(scope, ["lists"])) {
+    groupedAnchors.clear();
+  }
+});
+
 
 async function queryGroupedAnchors(q: TimelineQuery, now: Date) {
   const rows = (
@@ -107,21 +114,17 @@ export async function loadTimeline(q: TimelineQuery): Promise<Omit<TimelineRespo
   const factIds = page.filter((g) => g.gk.startsWith("f")).map((g) => Number(g.gk.slice(1)));
 
   // Read only ranking fields for the whole group; bodies, media and translations are hydrated for this page's representatives.
-  type Member = RepresentativeRow & Pick<ItemRow, "id"> & { fact_id: number };
+  type Member = RepresentativeRow & Pick<ItemRow, "id"> & { fact_id: number; fact_public_id: string | null };
   const [members, pool] = await Promise.all([
     factIds.length
       ? sql<Member[]>`
-        SELECT p.fact_id, p.article_id AS id, p.body_mode, p.score, p.timeline_at, ${REPRESENTATIVE_COLUMNS}
+        SELECT p.fact_id, f.public_id AS fact_public_id, p.article_id AS id, p.body_mode, p.score, p.timeline_at, ${REPRESENTATIVE_COLUMNS}
         FROM publications p JOIN sources s ON s.id = p.source_id LEFT JOIN facts f ON f.id = p.fact_id
         WHERE p.fact_id IN ${sql(factIds)}
           AND ${selectedCondition(now)} AND ${ownFactEvidenceCondition()} AND ${foldableSelectionCondition()} ${filterSql(q)}`
       : Promise.resolve([] as Member[]),
     groupPool(q, now, factIds),
   ]);
-  const factInfo = new Map(
-    factIds.length ? (await sql<{ id: number; public_id: string }[]>`SELECT id, public_id FROM facts WHERE id IN ${sql(factIds)}`).map((f) => [f.id, f]) : [],
-  );
-
   const planned: Array<{ key: string; anchorAt: string; id: string; group: GroupInfo | null }> = [];
   for (const g of page) {
     if (g.gk.startsWith("a")) {
@@ -134,7 +137,7 @@ export async function loadTimeline(q: TimelineQuery): Promise<Omit<TimelineRespo
     const rep = pickRepresentative(candidates);
     const reports = pool.filter((r) => r.fact_id === factId);
     const repSource = reports.find((r) => r.article_id === rep.id)?.source_id;
-    const factPublicId = factInfo.get(factId)?.public_id ?? null;
+    const factPublicId = rep.fact_public_id;
     const group: GroupInfo | null = factPublicId ? {
       factId: factPublicId,
       additionalSourceCount: new Set(reports.filter((r) => r.source_id !== repSource).map((r) => r.source_id)).size,

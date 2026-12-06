@@ -12,7 +12,7 @@ import { exportTranslation, isChineseBody, ITEM_COLUMNS, ITEM_FROM, seatHolders,
 import { evidenceCondition, listedCondition } from "./scope.ts";
 import { itemUrl, siteUrl } from "./links.ts";
 import { hasItemPage, publicSourceName } from "./rules.ts";
-import { tagTopics, topicLinks, topicMembership } from "./topics.ts";
+import { matchTopicSlugs, tagTopics, topicLinks } from "./topics.ts";
 import { firstDaily } from "./reports.ts";
 import { mentionsIn } from "./mentions.ts";
 
@@ -52,17 +52,36 @@ function withOutline(html: string): { html: string; outline: OutlineEntry[] } {
   return { html: out, outline };
 }
 
-async function loadRow(id: string, now = new Date()): Promise<DetailRow | null> {
-  const [row] = await sql<DetailRow[]>`
+async function loadRow(id: string, now: Date, includeContext: boolean) {
+  type Row = Omit<DetailRow, "topics"> & { related: StoryRef[] | null; item_group: SiteItemDetail["group"] };
+  const [row] = await sql<Row[]>`
     SELECT ${ITEM_COLUMNS},
       CASE WHEN p.published_at = a.published_at AND length(a.publication_time) = 10 THEN a.publication_time END AS published_day,
       CASE WHEN p.body_mode = 'full' THEN a.x_article->>'html' END AS x_article_html,
       a.body_html, a.body_text, a.body_status, a.cover, tr.body_html AS tr_html, tr.complete AS tr_complete,
-      ${topicMembership()} AS topics, ${thinPageCondition()} AS thin,
+      ${includeContext ? sql`CASE WHEN p.visibility NOT IN ('summary-only', 'withdrawn') THEN (
+        SELECT jsonb_agg(ref ORDER BY ref."publicId") FROM (
+          SELECT DISTINCT st.public_id::text AS "publicId", st.title
+          FROM fact_articles fa JOIN facts f ON f.id = fa.fact_id JOIN stories st ON st.id = f.story_id
+          WHERE fa.article_id = p.article_id AND fa.role <> 'mention' AND st.merged_into IS NULL
+          ORDER BY "publicId" LIMIT 6
+        ) ref
+      ) END AS related, CASE WHEN p.visibility NOT IN ('summary-only', 'withdrawn') THEN (
+        SELECT jsonb_build_object('factId', f.public_id, 'reportCount', members.reports, 'additionalSourceCount', members.sources - 1)
+        FROM facts f CROSS JOIN LATERAL (
+          SELECT count(*) AS reports, count(DISTINCT p.source_id) AS sources
+          FROM fact_articles fa JOIN publications p ON p.article_id = fa.article_id
+          WHERE fa.fact_id = f.id AND ${evidenceCondition()} AND ${listedCondition(now)}
+        ) members WHERE f.id = p.fact_id AND members.reports > 0
+      ) END AS item_group` : sql`NULL AS related, NULL AS item_group`},
+      ${thinPageCondition()} AS thin,
       ${storyIndexableCondition(now)} AS story_indexable, (p.seo_indexed_at IS NOT NULL) AS seo_manual
     ${ITEM_FROM}
     WHERE p.article_id = ${id}`;
-  return row ?? null;
+  if (!row) return null;
+  const { related, item_group, ...fields } = row;
+  const topics = includeContext ? matchTopicSlugs({ title: row.title, originalTitle: row.original_title, tags: row.tags }) : [];
+  return { row: { ...fields, topics }, group: item_group, related: related ?? [] };
 }
 
 /**
@@ -94,8 +113,10 @@ function readingBody(
  * withdrawn and hot_signal items are a 404.
  */
 export async function loadItemDetail(id: string, language: "zh" | "original" = "zh", now = new Date()): Promise<DetailResult> {
-  const row = await loadRow(id, now);
-  if (!row || !hasItemPage({ visibility: row.visibility, sourceMode: row.source_mode })) return { kind: "not_found" };
+  const detail = await loadRow(id, now, true);
+  if (!detail) return { kind: "not_found" };
+  const { row, group, related } = detail;
+  if (!hasItemPage({ visibility: row.visibility, sourceMode: row.source_mode })) return { kind: "not_found" };
 
   const summary = { ...toItemSummary(row), publishedDay: row.published_day };
   if (row.visibility === "summary-only") {
@@ -126,12 +147,6 @@ export async function loadItemDetail(id: string, language: "zh" | "original" = "
     };
     return { kind: "found", item, row };
   }
-
-  const related = await sql<StoryRef[]>`
-    SELECT DISTINCT st.public_id::text AS "publicId", st.title
-    FROM fact_articles fa JOIN facts f ON f.id = fa.fact_id JOIN stories st ON st.id = f.story_id
-    WHERE fa.article_id = ${id} AND fa.role <> 'mention' AND st.merged_into IS NULL
-    ORDER BY "publicId" LIMIT 6`;
 
   let x: SiteItemDetail["x"] = null;
   let reading: Pick<SiteItemDetail, "body" | "outline" | "hasTranslation" | "bodyLanguage"> = { body: null, outline: [], hasTranslation: false, bodyLanguage: "original" };
@@ -172,24 +187,8 @@ export async function loadItemDetail(id: string, language: "zh" | "original" = "
       (html) => withOutline(proxyBodyImages(withCover(html, row.cover, row.body_html))));
   }
 
-  let group: SiteItemDetail["group"] = null;
-  if (row.fact_id) {
-    const [g] = await sql<{ public_id: string; reports: number; sources: number }[]>`
-      SELECT f.public_id, count(p.article_id) AS reports, count(DISTINCT p.source_id) AS sources
-      FROM facts f JOIN fact_articles fa ON fa.fact_id = f.id JOIN publications p ON p.article_id = fa.article_id
-      WHERE f.id = ${row.fact_id} AND ${evidenceCondition()} AND ${listedCondition(now)}
-      GROUP BY f.public_id`;
-    if (g) {
-      group = {
-        factId: g.public_id,
-        reportCount: Number(g.reports),
-        additionalSourceCount: Math.max(0, Number(g.sources) - 1),
-      };
-    }
-  }
-
-  // The reason goes with the seat; a report yielding it points to the one holding it.
-  const sameEvent = (await seatHolders([row], now)).get(row.id) ?? null;
+  const [holders, daily, mentions] = await Promise.all([seatHolders([row], now), firstDaily(id), mentionsIn([summary.summary])]);
+  const sameEvent = holders.get(row.id) ?? null;
   const item: SiteItemDetail = {
     ...summary,
     story: summary.story ? { ...summary.story, indexable: row.story_indexable } : null,
@@ -202,14 +201,14 @@ export async function loadItemDetail(id: string, language: "zh" | "original" = "
     relatedStories: related,
     topics: topicLinks(row.topics),
     tagTopics: tagTopics(summary.tags),
-    daily: await firstDaily(id),
+    daily,
     indexable: row.indexable,
     googleNoindex: row.indexable && (row.thin || (!row.seo_manual && row.story_indexable)),
     markdownAvailable: markdownAvailable(row),
     group,
     hasTranslation: reading.hasTranslation,
     bodyLanguage: reading.bodyLanguage,
-    mentions: await mentionsIn([summary.summary]),
+    mentions,
   };
   return { kind: "found", item, row };
 }
@@ -226,7 +225,7 @@ export function markdownAvailable(row: {
 }
 
 export async function exportMarkdown(id: string): Promise<{ filename: string; body: string } | null> {
-  const row = await loadRow(id);
+  const row = (await loadRow(id, new Date(), false))?.row;
   if (!row || !markdownAvailable(row)) return null;
   const lines: string[] = [];
   lines.push(`# ${row.title}`, "");

@@ -53,11 +53,13 @@ export class SsrCache {
   private idleTimer?: NodeJS.Timeout;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private backoffMs = 500;
-  private readonly apiBaseUrl: string;
+  private readonly apiBaseUrls: readonly string[];
+  private upstreamIndex = 0;
+  private consecutiveDrops = 0;
 
-  constructor(apiBaseUrl: string, options: Options = {}) {
+  constructor(apiBaseUrl: string | readonly string[], options: Options = {}) {
     this.options = options;
-    this.apiBaseUrl = apiBaseUrl;
+    this.apiBaseUrls = typeof apiBaseUrl === "string" ? [apiBaseUrl] : apiBaseUrl;
   }
 
   isConnected(): boolean {
@@ -85,10 +87,16 @@ export class SsrCache {
     this.store.invalidate("all");
   }
 
-  private scheduleReconnect(delayMs?: number): void {
+  private scheduleReconnect(singleUpstreamDelay?: number): void {
     if (this.stopped || this.reconnectTimer) return;
-    const wait = delayMs ?? this.backoffMs;
-    this.backoffMs = Math.min(this.backoffMs * 2, 10_000);
+    const count = this.apiBaseUrls.length;
+    this.upstreamIndex = (this.upstreamIndex + 1) % count;
+    this.consecutiveDrops++;
+    let wait = 100;
+    if (this.consecutiveDrops % count === 0) {
+      wait = count === 1 ? singleUpstreamDelay ?? this.backoffMs : this.backoffMs;
+      this.backoffMs = Math.min(this.backoffMs * 2, 10_000);
+    }
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       this.connect();
@@ -100,7 +108,7 @@ export class SsrCache {
     if (this.stopped) return;
     let url: URL;
     try {
-      url = new URL("/api/internal/cache-events", this.apiBaseUrl);
+      url = new URL("/api/internal/cache-events", this.apiBaseUrls[this.upstreamIndex]);
     } catch {
       return;
     }
@@ -116,16 +124,17 @@ export class SsrCache {
         if (this.activeReq !== req || this.stopped) { res.destroy(); return; }
         if (res.statusCode !== 200) {
           clearTimeout(this.idleTimer);
-          res.resume();
+          this.activeReq = null;
+          res.destroy();
           if (this.connected) {
             this.connected = false;
             this.store.invalidate("all");
           }
-          // Non-200 (e.g. an older API or test stub without /api/internal/cache-events): poll gently.
+          // A lone older API may lack this endpoint. With siblings, try the next one first.
           this.scheduleReconnect(30_000);
           return;
         }
-        this.backoffMs = 500;
+        if (this.apiBaseUrls.length === 1) this.backoffMs = 500;
         let buffer = "";
         res.setEncoding("utf8");
         res.on("data", (chunk: string) => {
@@ -143,6 +152,8 @@ export class SsrCache {
               else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
             }
             if (eventName === "ready") {
+              this.backoffMs = 500;
+              this.consecutiveDrops = 0;
               this.connected = true;
             } else if (eventName === "paused") {
               this.connected = false;

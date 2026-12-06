@@ -8,6 +8,7 @@ import { assertNoViolations, sourceFiles, stripComments, topLevelCalls } from ".
 import { presentationAssertions, rawLoaderPaths } from "./lesson-checks.ts";
 import { clockViolationsByFile } from "./test-clock.ts";
 import { after, test } from "node:test";
+import { parse } from "@babel/parser";
 import { importCycles, staticImportGraph, workspaceImportPath } from "./import-graph.ts";
 import { fontSizeViolations } from "./font-size.ts";
 import { cssMotionTokens, motionViolations } from "./motion.ts";
@@ -432,6 +433,8 @@ test("a gray page is only for previewers: its loader goes through grayGet and an
   for (const file of gray) {
     const text = readFileSync(path.join(ROOT, file), "utf8");
     assert.ok(/\bgrayGet\b/.test(text) && /\bGRAY_HEADERS\b/.test(text), `${file} is gray: its loader must use grayGet and GRAY_HEADERS`);
+    const clean = stripComments(text);
+    assert.ok(/\bpageMeta\s*\(/.test(clean) && /\bnoindex\s*:\s*true\b/.test(clean), `${file} is gray: its meta() must use pageMeta({ ..., noindex: true }) from lib/seo.ts`);
   }
 });
 
@@ -507,7 +510,7 @@ test("web browser storage goes through lib/browser-storage.ts and filters cross-
   assert.deepEqual(unfiltered, [], "guard window storage listeners with isLocalStorageEvent() from lib/browser-storage.ts");
 });
 
-test("public web loaders use loadOr404, meta titles use titled/pageMeta, and touch targets keep 44px on coarse pointers", () => {
+test("public web loaders use loadOr404, meta titles use titled/pageMeta, and touch targets keep 44px on coarse pointers", async () => {
   const apiGetAllowed = new Set([
     "apps/web/app/entry.server.tsx", // fire-and-forget SSR status report
     "apps/web/app/lib/api.server.ts", // definition itself
@@ -530,5 +533,219 @@ test("public web loaders use loadOr404, meta titles use titled/pageMeta, and tou
   const controls = readFileSync(path.join(ROOT, "apps/web/app/components/ui/Controls.tsx"), "utf8");
   const filterSearch = readFileSync(path.join(ROOT, "apps/web/app/components/ui/FilterSearch.tsx"), "utf8");
   assert.ok(controls.includes("touch:h-11"), "Controls.tsx must keep 44px touch targets on coarse pointers");
+  assert.ok(/buttonClass[\s\S]*rounded-full/.test(controls), "buttonClass in Controls.tsx must keep pill rounded-full styling");
+  const sizeEntries = [...controls.matchAll(/^\s+(sm|md|lg)\s*:\s*"([^"]+)"/gm)];
+  assert.ok(sizeEntries.length >= 3, "Controls.tsx must define sm, md and lg button sizes");
+  for (const [, size, classes] of sizeEntries) {
+    assert.ok(/\bh-11\b/.test(classes), `Controls.tsx SIZES.${size} must default to 44px height (h-11) on mobile`);
+    if (/\blg:h-(?:[0-9]|10)\b/.test(classes)) {
+      assert.ok(/\btouch:h-11\b/.test(classes), `Controls.tsx SIZES.${size} must restore 44px height via touch:h-11 on coarse pointers`);
+    }
+  }
   assert.ok(filterSearch.includes("touch:h-11"), "FilterSearch.tsx must keep 44px touch targets on coarse pointers");
+
+  const { MODULES } = await import("@aihot/site/modules");
+  const adminModuleFiles = new Set(
+    MODULES.flatMap((m) => (m.pages ?? []).flatMap((p) => ("layout" in p ? p.pages : [p])).filter((p) => p.admin).map((p) => `modules/${m.name}/${p.file}`)),
+  );
+  const nonAdminRoutes = [...sources("apps/web/app/routes", /\.tsx$/), ...moduleWeb(/\.tsx$/)]
+    .filter(({ file }) => !file.startsWith("apps/web/app/routes/admin/") && file !== "apps/web/app/routes/admin-login.tsx" && !adminModuleFiles.has(file));
+  const manualMeta = nonAdminRoutes
+    .filter(({ text }) => {
+      const clean = stripComments(text);
+      if (!/\bexport\s+(?:function|const)\s+meta\b/.test(clean)) return false;
+      if (/\bpageMeta\s*\(/.test(clean)) return false;
+      // Standalone noindex utility pages (e.g. rate-limit busy page or one-off migration bridge) may use titled() + robots noindex.
+      return !(/\btitled\s*\(/.test(clean) && /["']noindex\b/.test(clean));
+    })
+    .map(({ file }) => file);
+  assert.deepEqual(manualMeta, [], "public and gray route meta() exports must build metadata through pageMeta() from lib/seo.ts");
+});
+
+test("public read code never transitively imports paid providers", () => {
+  const graph = staticImportGraph();
+  const paidProviders = new Set([
+    `${BACKEND}/providers/llm.ts`,
+    `${BACKEND}/providers/embeddings.ts`,
+    `${BACKEND}/providers/jina.ts`,
+    `${BACKEND}/providers/socialdata.ts`,
+    `${BACKEND}/providers/dajiala.ts`,
+  ]);
+  const reachable = (start: string): Set<string> => {
+    const seen = new Set<string>([start]);
+    const stack = [start];
+    while (stack.length) {
+      const cur = stack.pop()!;
+      for (const next of graph.get(cur) ?? []) {
+        if (!seen.has(next)) { seen.add(next); stack.push(next); }
+      }
+    }
+    return seen;
+  };
+  const publicEntries = [
+    ...sourceFiles(`${BACKEND}/publication/**/*.ts`),
+    ...["v1.ts", "agent.ts", "feeds.ts", "mcp.ts", "static.ts", "media.ts"].map((f) => `apps/api/src/routes/${f}`),
+    ...sourceFiles("apps/web/app/**/*.{ts,tsx}"),
+  ].filter((f) => graph.has(f));
+  const found: string[] = [];
+  for (const entry of publicEntries) {
+    const reach = reachable(entry);
+    for (const provider of paidProviders) {
+      if (reach.has(provider)) found.push(`${entry} → ${provider}`);
+    }
+  }
+  assert.deepEqual(found, [], "public read surfaces must only read persisted results, never invoke paid providers");
+});
+
+test("paid providers route through receipts and restrict unknown-outcome re-billing to recover.ts and llm.ts", () => {
+  const providerFiles = sources(`${BACKEND}/providers`).filter(({ file }) =>
+    !file.endsWith("/receipts.ts") && !file.endsWith("/circuit.ts") && !file.endsWith("/prices.ts"));
+  const fetchCallNames = new Set(["fetch", "httpFetch", "guardedFetch"]);
+  const bypassing: string[] = [];
+  for (const { file, text } of providerFiles) {
+    const ast = parse(text, { sourceType: "module", plugins: ["typescript"] });
+    type AstNode = { type: string; loc?: { start: { line: number } }; [key: string]: unknown };
+    const passedToPaid = new Set<string>();
+    const collectPassed = (node: AstNode) => {
+      if (node.type === "CallExpression" && (node.callee as AstNode).type === "Identifier" && (node.callee as AstNode).name === "paidRequest") {
+        const arg = (node.arguments as AstNode[])[1];
+        if (arg?.type === "Identifier") passedToPaid.add(String(arg.name));
+      }
+      for (const key of Object.keys(node)) {
+        if (key === "loc" || key === "start" || key === "end" || key === "extra" || key.endsWith("Comments")) continue;
+        const v = node[key];
+        if (Array.isArray(v)) { for (const x of v) if (x && typeof x === "object" && typeof (x as AstNode).type === "string") collectPassed(x as AstNode); }
+        else if (v && typeof v === "object" && typeof (v as AstNode).type === "string") collectPassed(v as AstNode);
+      }
+    };
+    collectPassed(ast.program as unknown as AstNode);
+
+    const checkCalls = (node: AstNode, insidePaid: boolean) => {
+      let nextPaid = insidePaid;
+      if (node.type === "CallExpression" && (node.callee as AstNode).type === "Identifier") {
+        const name = String((node.callee as AstNode).name);
+        if (name === "paidRequest") nextPaid = true;
+        else if (fetchCallNames.has(name) && !insidePaid) bypassing.push(`${file}:${node.loc?.start.line ?? 0} calls ${name}() outside paidRequest()`);
+      }
+      if (node.type === "VariableDeclarator" && (node.id as AstNode).type === "Identifier" && passedToPaid.has(String((node.id as AstNode).name))) nextPaid = true;
+      if (node.type === "FunctionDeclaration" && (node.id as AstNode | null)?.type === "Identifier" && passedToPaid.has(String((node.id as AstNode).name))) nextPaid = true;
+      for (const key of Object.keys(node)) {
+        if (key === "loc" || key === "start" || key === "end" || key === "extra" || key.endsWith("Comments")) continue;
+        const v = node[key];
+        if (Array.isArray(v)) { for (const x of v) if (x && typeof x === "object" && typeof (x as AstNode).type === "string") checkCalls(x as AstNode, nextPaid); }
+        else if (v && typeof v === "object" && typeof (v as AstNode).type === "string") checkCalls(v as AstNode, nextPaid);
+      }
+    };
+    checkCalls(ast.program as unknown as AstNode, false);
+  }
+  assert.deepEqual(bypassing, [], "every paid external provider fetch must execute inside paidRequest() in providers/receipts.ts");
+
+  const serverFiles = [...sources(BACKEND), ...sources("apps/api/src"), ...sources("apps/worker/src"), ...modules()];
+  const illegalRelease = serverFiles.filter(({ file, text }) =>
+    file !== `${BACKEND}/providers/receipts.ts`
+    && file !== `${BACKEND}/operations/recover.ts`
+    && /\breleaseUnknownReceipt\b/.test(stripComments(text))).map(({ file }) => file);
+  assert.deepEqual(illegalRelease, [], "only operations/recover.ts may release unknown-outcome receipts");
+
+  const illegalFallback = serverFiles.filter(({ file, text }) => {
+    if (file === `${BACKEND}/providers/receipts.ts` || file === `${BACKEND}/providers/llm.ts`) return false;
+    const clean = stripComments(text);
+    return (/\bpaidRequest\b/.test(clean) && /\bfallbackFor\b/.test(clean)) || /\bfallbackReceiptId\b/.test(clean);
+  }).map(({ file }) => file);
+  assert.deepEqual(illegalFallback, [], "only providers/llm.ts may chain a backup receipt after an unknown outcome");
+});
+
+test("paid provider calls never run inside sql.begin transactions", () => {
+  const paidCallNames = new Set([
+    "chatJson", "chatText", "embed", "embedTexts", "embedBatch",
+    "fetchViaJina", "paidRequest", "fetchXPosts", "fetchXUser", "fetchXThread", "socialDataRequest",
+  ]);
+  const found: string[] = [];
+  for (const { file, text } of [...sources(BACKEND), ...modules()]) {
+    if (file.endsWith("providers/receipts.ts") || !text.includes("sql.begin")) continue;
+    const ast = parse(text, { sourceType: "module", plugins: ["typescript", ...(file.endsWith(".tsx") ? ["jsx" as const] : [])] });
+    const importedPaid = new Set<string>();
+    for (const node of ast.program.body) {
+      if (node.type === "ImportDeclaration" && /providers\/(?:llm|embeddings|jina|socialdata|dajiala|receipts)(?:\.ts)?$/.test(node.source.value)) {
+        for (const spec of node.specifiers) {
+          if (spec.type === "ImportSpecifier" && spec.imported.type === "Identifier" && paidCallNames.has(spec.imported.name)) {
+            importedPaid.add(spec.local.name);
+          }
+        }
+      }
+    }
+    if (!importedPaid.size) continue;
+    type AstNode = { type: string; loc?: { start: { line: number } }; [key: string]: unknown };
+    const walk = (node: AstNode, inTx: boolean) => {
+      if (node.type === "CallExpression") {
+        const callee = node.callee as AstNode;
+        if (callee.type === "MemberExpression"
+          && (callee.object as AstNode).type === "Identifier" && (callee.object as AstNode).name === "sql"
+          && (callee.property as AstNode).type === "Identifier" && (callee.property as AstNode).name === "begin") {
+          for (const arg of (node.arguments as AstNode[])) walk(arg, true);
+          return;
+        }
+        if (inTx && callee.type === "Identifier" && importedPaid.has(callee.name as string)) {
+          found.push(`${file}:${node.loc?.start.line ?? 0} calls ${String(callee.name)}() inside sql.begin`);
+        }
+      }
+      for (const key of Object.keys(node)) {
+        if (key === "loc" || key === "start" || key === "end" || key === "extra" || key.endsWith("Comments")) continue;
+        const value = node[key];
+        if (Array.isArray(value)) { for (const item of value) if (item && typeof item === "object" && typeof (item as AstNode).type === "string") walk(item as AstNode, inTx); }
+        else if (value && typeof value === "object" && typeof (value as AstNode).type === "string") walk(value as AstNode, inTx);
+      }
+    };
+    walk(ast.program as unknown as AstNode, false);
+  }
+  assert.deepEqual(found, [], "do not hold a database transaction open across paid network calls");
+});
+
+test("only the worker enables pg-boss supervision", () => {
+  const found = [...sources(BACKEND), ...sources("apps"), ...modules(), ...sources("scripts")]
+    .filter(({ file, text }) => file !== "apps/worker/src/main.ts" && file !== `${BACKEND}/jobs/queue.ts`
+      && /\bsupervise\s*:\s*true\b/.test(stripComments(text)))
+    .map(({ file }) => file);
+  assert.deepEqual(found, [], "only apps/worker/src/main.ts may pass supervise: true to getBoss()");
+});
+
+test("public routes never expose /api/v2, trust request Host headers, or emit Set-Cookie", () => {
+  const apiV2 = [...sources("apps/api/src"), ...sources("apps/web/app"), ...modules()]
+    .filter(({ text }) => /["'`]\/api\/v2(?:\/|["'`])/.test(stripComments(text)))
+    .map(({ file }) => file);
+  assert.deepEqual(apiV2, [], "keep public APIs additive under /api/v1 and first-party endpoints under /api/site; never add /api/v2");
+
+  const modulePublicReadRoutes = modules()
+    .filter(({ file, text }) => {
+      if (!/^modules\/[^/]+\/api\/.+\.ts$/.test(file)) return false;
+      const clean = stripComments(text);
+      return /\/api\/(?:v1|site)\//.test(clean) && !/\/api\/(?:account|admin)\//.test(clean);
+    })
+    .map(({ file }) => file);
+  const readRoutes = [
+    ...["v1.ts", "agent.ts", "feeds.ts", "static.ts", "media.ts"].map((f) => `apps/api/src/routes/${f}`),
+    ...modulePublicReadRoutes,
+  ];
+  const violationsFound: string[] = [];
+  for (const file of readRoutes) {
+    const clean = stripComments(readFileSync(path.join(ROOT, file), "utf8"));
+    if (/\bheaders(?:\.host|\[\s*["']host["']\s*\])|\breq(?:uest)?\.hostname\b/i.test(clean)) {
+      violationsFound.push(`${file} reads request Host header; build public links from SITE / siteUrl() and use relative Location`);
+    }
+    if (/["']set-cookie["']/i.test(clean)) {
+      violationsFound.push(`${file} sets Set-Cookie on a public cacheable endpoint`);
+    }
+    if (/admin\/auth/.test(clean)) {
+      violationsFound.push(`${file} imports admin/auth on a public read route`);
+    }
+  }
+  assert.deepEqual(violationsFound, [], violationsFound.join("\n"));
+});
+
+test("shared UI primitives in components/ui do not depend on features, routes, or modules", () => {
+  const found = violations(sources("apps/web/app/components/ui"), (file, spec) => {
+    const target = workspaceImportPath(file, spec);
+    return !!target && (target.startsWith("apps/web/app/features/") || target.startsWith("apps/web/app/routes/") || target.startsWith("modules/"));
+  });
+  assert.deepEqual(found, [], "keep components/ui pure; move feature-specific views to features/ or the owning module's web/ folder");
 });

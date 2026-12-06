@@ -7,6 +7,7 @@ import Fastify from "fastify";
 import { z } from "zod";
 import { gunzipSync, brotliDecompressSync } from "node:zlib";
 import { originCacheKey, pageCacheKey, shouldEvictPath } from "@aihot/contracts/http-cache";
+import { ResponseStore, type CachedResponse } from "@aihot/contracts/response-cache";
 import { resolveRedirect } from "@aihot/contracts/http-policy";
 import { installModules } from "@aihot/backend/modules";
 import { dispatchLocalCacheInvalidation } from "@aihot/backend/lib/cache-notify";
@@ -132,6 +133,22 @@ test("identity and 304 allocate no compressed bytes, each requested encoding is 
     for (const copy of copies) assert.equal(gunzipSync(copy.rawPayload).toString(), body);
     assert.equal(cache.stats().bytes, bytes + copies[0]!.rawPayload.length);
   }
+});
+
+test("a cached compressed body owns its bytes, so the byte cap is what the entries really hold", async () => {
+  const store = new ResponseStore<CachedResponse>(1 << 20, 10);
+  const raw = Buffer.from("x".repeat(4000));
+  const entry: CachedResponse = { pathname: "/a", refreshUrl: "/a", deadlineSec: 2e9, origSharedSec: 60, hits: 0, raw, br: null, gzip: null, sizeBytes: raw.length };
+  store.put("/a", entry);
+  // zlib hands back a small result as a view into a large output slab.
+  const slab = Buffer.alloc(64 * 1024, 7);
+  const body = await store.encode(entry, "gzip", async () => slab.subarray(100, 160));
+  assert.equal(body!.length, 60);
+  assert.equal(body!.buffer.byteLength, 60, "stored gzip must not keep the 64 KiB slab alive");
+  assert.deepEqual(body, slab.subarray(100, 160));
+  // What the entry keeps and what the next hit serves is that same owned copy.
+  assert.equal(entry.gzip, body);
+  assert.equal(await store.encode(entry, "gzip", async () => { throw new Error("not compressed again"); }), body);
 });
 
 test("share images coalesce equal tags, cap concurrent renders at three and reuse hot PNG bytes", async (t) => {

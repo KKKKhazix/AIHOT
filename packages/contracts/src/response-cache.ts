@@ -23,6 +23,15 @@ export interface PendingResponse<T> {
   resolve(entry: T | null): void;
 }
 
+/** The bytes in a buffer of their own size, so a cached entry costs what sizeBytes counts. */
+export function ownBytes(bytes: Buffer): Buffer {
+  if (bytes.byteOffset === 0 && bytes.buffer.byteLength === bytes.length) return bytes;
+  // Not Buffer.from: it copies into the shared pool, which zlib also carves its 16 KiB output chunks from.
+  const copy = Buffer.allocUnsafeSlow(bytes.length);
+  bytes.copy(copy);
+  return copy;
+}
+
 export class ResponseStore<T extends CachedResponse> {
   private readonly entries = new Map<string, T>();
   readonly inflight = new Map<string, PendingResponse<T>>();
@@ -111,9 +120,11 @@ export class ResponseStore<T extends CachedResponse> {
   encode(entry: T, enc: PrecompressedEncoding, compress: (raw: Buffer, enc: PrecompressedEncoding) => Promise<Buffer>): Promise<Buffer | null> {
     if (entry[enc]) return Promise.resolve(entry[enc]);
     const pending = enc === "br" ? "brPending" : "gzipPending";
-    return entry[pending] ??= compress(entry.raw, enc).then((body) => {
+    return entry[pending] ??= compress(entry.raw, enc).then((output) => {
       // Remember an unprofitable encoding too, so the next hit doesn't try the same work.
-      if (body.length >= entry.raw.length) return null;
+      if (output.length >= entry.raw.length) return null;
+      // A small zlib result is a view of a 64 KiB output slab; keeping the view would keep the slab.
+      const body = ownBytes(output);
       if (entry.sizeBytes + body.length <= this.maxBytes) {
         entry[enc] = body;
         entry.sizeBytes += body.length;

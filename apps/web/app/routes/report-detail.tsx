@@ -27,7 +27,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     loadOr404<ReportNavigationResponse>(apiIn(`/reports/${kind}/navigation/${key}`, locale), { signal: request.signal }),
   ]);
   const title = reportTitle(report, locale);
-  return cachedPage(titleCacheSeconds(3600, locale, title), { report, title, index, today: beijingDate(Date.now()) });
+  const generatedMs = Date.parse(report.generatedAt ?? "");
+  const sharedSeconds = Number.isFinite(generatedMs) && Date.now() - generatedMs >= 24 * 3600_000 ? 14_400 : 3600;
+  return cachedPage(titleCacheSeconds(sharedSeconds, locale, title), { report, title, index, today: beijingDate(Date.now()) });
 }
 
 export function meta({ loaderData, location }: Route.MetaArgs) {

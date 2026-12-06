@@ -21,7 +21,7 @@ export const { clientLoader, shouldRevalidate } = pageReuse<typeof loader>();
 type Release = ChangelogRelease;
 
 export async function loader({ request }: { request: Request }) {
-  return cachedPage(300, await loadOr404<ChangelogResponse>(apiIn("/changelog", localeOf(pagePathname(request))), { signal: request.signal }));
+  return cachedPage(1800, await loadOr404<ChangelogResponse>(apiIn("/changelog", localeOf(pagePathname(request))), { signal: request.signal }));
 }
 
 export const meta: MetaFunction = ({ location }) => {

@@ -35,7 +35,8 @@ export async function loader({ params, request }: Route.LoaderArgs) {
   // Page 1 lives at the topic's own address (308), in the reader's language.
   if (params.page === "1") throw redirect(localizePath(`/topics/${encodeURIComponent(params.slug)}`, localeOf(pagePathname(request))), 308);
   const pageData = await loadOr404<TopicPage>(apiIn(`/topics/${encodeURIComponent(params.slug)}?page=${page}`, localeOf(pagePathname(request))), { signal: request.signal });
-  return cachedPage(60, { data: pageData });
+  // Page 1 is explicitly purged by ops.purge on withdrawals; page 2+ stays at 60 s.
+  return cachedPage(page === 1 ? 300 : 60, { data: pageData });
 }
 
 const PARTS = await loadParts((m) => m.topicPage);

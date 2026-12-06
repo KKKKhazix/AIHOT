@@ -9,6 +9,8 @@ function loadFollowups(item: SiteItemDetail, locale: Locale, signal: AbortSignal
   return apiGet<StoryFollowupsResponse>(apiIn(`/stories/${item.story.publicId}/followups`, locale), { signal }).catch(() => null);
 }
 
+const HISTORICAL_ARTICLE_AGE_MS = 24 * 3600_000;
+
 /** Both article views read the same detail and follow-ups. English already serves the source text. */
 export async function loadItemPage(request: Request, id: string, edition: "default" | "original") {
   const locale = localeOf(pagePathname(request));
@@ -16,5 +18,9 @@ export async function loadItemPage(request: Request, id: string, edition: "defau
   const path = apiIn(`/items/${encodeURIComponent(id)}${suffix}`, locale);
   const item = await loadOr404<SiteItemDetail>(path, { signal: request.signal });
   const followups = await loadFollowups(item, locale, request.signal);
-  return cachedPage(titleCacheSeconds(600, locale, item.indexable ? item.title : null), { item, followups });
+  // Historical articles (>24 h old) rarely change and are purged explicitly by ops.purge on edits/withdrawals;
+  // browser reuse remains capped at BROWSER_MAX_SECONDS (5 min).
+  const publishedMs = Date.parse(item.timelineAt ?? item.publishedAt ?? "");
+  const sharedSeconds = Number.isFinite(publishedMs) && Date.now() - publishedMs >= HISTORICAL_ARTICLE_AGE_MS ? 14_400 : 600;
+  return cachedPage(titleCacheSeconds(sharedSeconds, locale, item.indexable ? item.title : null), { item, followups });
 }

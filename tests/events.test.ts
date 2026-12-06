@@ -749,10 +749,14 @@ test("concurrent editorial reports of the same new occurrence serialize without 
   hold = gate();
   hold.open();
   const sharedTopic = `${randomText()} 联合发布全新一代多模态推理架构`;
-  // Seed an unrelated candidate that recalls via shared phrasing so even the first report exercises judgeBatch.
-  await storyWithRoot(`${sharedTopic} 早期技术预告`, "conc-prior", new Date(Date.now() - 3600_000));
-  const firstId = await report("conc-first", `${sharedTopic} 正式开源公告`, `${sharedTopic} 完整参数与开源协议细节`);
-  const secondId = await report("conc-second", `${sharedTopic} 媒体跟进报道`, `${sharedTopic} 完整参数与开源协议细节补充报道`);
+  // Which calls happen follows the embeddings stub's similarity: recall needs 0.6, and a merge below
+  // 0.85 is confirmed by a pair review. The random characters move each score by a few hundredths, so
+  // every pair is worded about 0.1 from both lines (checked below): the first report recalls only the
+  // unrelated conc-prior, so it pays for judgeBatch too; the second recalls only the first report's
+  // fact, always below 0.85.
+  const prior = await storyWithRoot(`${sharedTopic} 官方正式开源公告之前的早期技术预告与路线图说明及合作伙伴名单`, "conc-prior", new Date(Date.now() - 3600_000));
+  const firstId = await report("conc-first", `${sharedTopic} 官方正式开源公告`, `${sharedTopic} 完整参数与开源协议细节`);
+  const secondId = await report("conc-second", `${sharedTopic} 媒体跟进报道`, `${sharedTopic} 完整参数与开源协议细节补充报道及多家厂商首批测试与社区开发者的使用反馈`);
 
   const beforeHits = provider.hits();
   let callIndex = 0;
@@ -769,6 +773,14 @@ test("concurrent editorial reports of the same new occurrence serialize without 
     assert.equal(r1.storyId, r2.storyId);
     assert.equal(r1.factId, r2.factId);
     assert.equal(callIndex, 3, "1 batch call for firstId + 1 batch + 1 pair review for secondId (no duplicate batch call)");
+    // The recorded candidates show the wording still keeps its distance from both lines.
+    for (const [id, fact] of [[firstId, prior.factId], [secondId, r1.factId]] as const) {
+      const [decision] = await sql<{ candidates: { id: number; score: number }[] }[]>`
+        SELECT candidates FROM grouping_decisions WHERE article_id = ${id} ORDER BY id DESC LIMIT 1`;
+      assert.deepEqual(decision!.candidates.map((c) => Number(c.id)), [Number(fact)], "each report recalls exactly one fact");
+      const { score } = decision!.candidates[0]!;
+      assert.ok(score >= 0.64 && score <= 0.81, `score ${score} sits too close to recall (0.6) or the pair review (0.85); reword the fixture`);
+    }
   } finally {
     relation = origRelation;
   }

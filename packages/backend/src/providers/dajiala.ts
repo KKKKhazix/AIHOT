@@ -1,6 +1,7 @@
 // Dajiala (极致了) WeChat official-account data. Paid per request (post_history ¥0.14, article_detail
 // ¥0.03); every call goes through receipts and the budget, and the provider's own cost_money is kept
 // as the actual cost. Docs: https://s.apifox.cn/410674f9-f451-4b4f-957a-5f54f243bc83
+import { rejectConnectFailure } from "./llm.ts";
 import { credential } from "../config.ts";
 import { guardedFetch } from "../lib/http-fetch.ts";
 import { assertAccepted, paidRequest, ProviderRejectedError, type CallOutcome } from "./receipts.ts";
@@ -68,6 +69,7 @@ export async function mpHistory(ghid: string, opts: { subject: string; window: s
         body: JSON.stringify({ ghid, key, verifycode: "" }),
         timeoutMs: 30_000,
         route: "direct",
+        beforeSendError: rejectConnectFailure,
       });
       const text = res.text();
       assertAccepted("dajiala", res.status, text);
@@ -92,6 +94,7 @@ export async function mpArticle(articleUrl: string, opts: { subject: string; ide
         timeoutMs: 30_000,
         maxBytes: 8 * 1024 * 1024,
         route: "direct",
+        beforeSendError: rejectConnectFailure,
       });
       const text = res.text();
       assertAccepted("dajiala", res.status, text);

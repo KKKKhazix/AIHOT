@@ -5,7 +5,6 @@ import { guardedFetch, type GuardedFetchOptions, type GuardedResponse } from "..
 import { sha256, stableJson } from "../lib/ids.ts";
 import type { Candidate, SourceRow } from "./types.ts";
 
-const RETRY_DELAY_MS = 1000;
 const TRANSIENT_CODES = new Set(["ECONNRESET", "EPIPE", "ETIMEDOUT", "EAI_AGAIN", "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT"]);
 
 function transientTransport(error: unknown): boolean {
@@ -29,16 +28,18 @@ function transientResponse(input: string, res: GuardedResponse): boolean {
 export async function fetchListing(input: string, opts: GuardedFetchOptions = {}): Promise<GuardedResponse> {
   const repeatable = (opts.method ?? "GET").toUpperCase() === "GET" && opts.body === undefined;
   const deadline = Date.now() + (opts.timeoutMs ?? 20_000);
+  const delay = 750 + Math.floor(Math.random() * 750);
   for (let attempt = 0; ; attempt++) {
-    const canRetry = () => repeatable && attempt === 0 && deadline - Date.now() > RETRY_DELAY_MS;
+    const canRetry = () => repeatable && attempt === 0 && deadline - Date.now() > delay;
     try {
       // Listing addresses come from the source configuration, so a listed private feed host may serve them.
-      const res = await guardedFetch(input, { ...opts, privateFeedHost: true, timeoutMs: Math.max(1, deadline - Date.now()) });
+      const remaining = Math.max(1, deadline - Date.now());
+      const res = await guardedFetch(input, { ...opts, privateFeedHost: true, timeoutMs: remaining });
       if (!canRetry() || !transientResponse(input, res)) return res;
     } catch (error) {
       if (!canRetry() || !transientTransport(error)) throw error;
     }
-    await setTimeout(RETRY_DELAY_MS);
+    await setTimeout(delay);
   }
 }
 

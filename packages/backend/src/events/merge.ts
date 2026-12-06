@@ -9,8 +9,10 @@ import { republishTx } from "../publication/publish.ts";
 
 /** The moves of a story merge, in the caller's transaction. Null when missing/already merged, or when grouping would change an editor-confirmed identity. */
 async function mergeStoryTx(tx: Tx, fromId: number, intoId: number, actor: string): Promise<true | null> {
-  const [from] = await tx<{ public_id: string; merged_into: number | null; origin: string }[]>`SELECT public_id, merged_into, origin FROM stories WHERE id = ${fromId} FOR UPDATE`;
-  const [into] = await tx<{ merged_into: number | null; origin: string }[]>`SELECT merged_into, origin FROM stories WHERE id = ${intoId} FOR UPDATE`;
+  const rows = await tx<{ id: number; public_id: string; merged_into: number | null; origin: string }[]>`
+    SELECT id, public_id, merged_into, origin FROM stories WHERE id IN (${fromId}, ${intoId}) ORDER BY id FOR UPDATE`;
+  const from = rows.find(r => r.id === fromId);
+  const into = rows.find(r => r.id === intoId);
   if (!from || !into || from.merged_into || into.merged_into) return null;
   if (actor === "grouping" && (from.origin === "manual" || into.origin === "manual")) return null;
   await tx`UPDATE facts SET story_id = ${intoId}, updated_at = now() WHERE story_id = ${fromId}`;

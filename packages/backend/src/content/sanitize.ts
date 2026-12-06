@@ -100,6 +100,7 @@ export function sanitizeBody(html: string, baseUrl?: string): string {
   return normalizeBlocks(cleaned);
 }
 
+let lastNormalized: WeakRef<{ html: string; $: cheerio.CheerioAPI }> | undefined;
 const BLOCK_TAGS = new Set(["p", "h2", "h3", "h4", "h5", "ul", "ol", "li", "blockquote", "pre", "table", "figure", "hr", "dl", "picture", "video"]);
 
 /**
@@ -122,6 +123,16 @@ export function normalizeBlocks(html: string): string {
   $("a p").each((_, el) => {
     if (!$(el).text().trim()) $(el).replaceWith($(el).contents());
   });
+  const roots = $.root().contents().toArray();
+  if (roots.every(n => n.type === "comment" || (n.type === "text" && !n.data.trim())
+    || (n.type === "tag" && BLOCK_TAGS.has(n.name)))) {
+    // The body extractors call trimTrailingChrome(sanitizeBody(...)) synchronously. This tree
+    // already has exactly the serialized block boundaries. Never retain it past a GC cycle.
+    for (const n of roots) if (n.type !== "tag") $(n).remove();
+    const html = $.html();
+    lastNormalized = new WeakRef({ html, $ });
+    return html;
+  }
   const out: string[] = [];
   let run: string[] = [];
   let meaningful = false;
@@ -193,7 +204,9 @@ function isCjkCredit(text: string): boolean {
 }
 
 export function trimTrailingChrome(html: string): string {
-  const $ = cheerio.load(html, null, false);
+  const normalized = lastNormalized?.deref();
+  lastNormalized = undefined;
+  const $ = normalized?.html === html ? normalized.$ : cheerio.load(html, null, false);
   const blocks = $.root().children().toArray();
   let removed = false;
   // Empty blocks (a blank paragraph, a rule) do not stop the trim; they go only with a footer in front of them,

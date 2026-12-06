@@ -7,26 +7,30 @@ export const GROUPING_WARN_AFTER_MS = 10 * 60_000;
 type WaitingNews = Omit<BeforeJson<AdminRuns>["grouping"]["items"][number], "since"> & { since: Date };
 
 export async function waitingSelectedNews(): Promise<WaitingNews[]> {
-  const rows = await sql<Array<Omit<WaitingNews, "recovery"> & { running: boolean; receipt_status: string | null; released: boolean }>>`
+  const rows = await sql<Array<Omit<WaitingNews, "recovery"> & { receipt_status: string | null; released: boolean }>>`
     SELECT p.article_id AS "articleId", p.title,
            -- Waiting since it became a candidate, its last revision or an admin's regroup request (requestRegroup's job).
-           greatest(coalesce(p.selected_ready_at, p.discovered_at), revision.created_at,
-                    (SELECT max(j.created_on) FROM pgboss.job j WHERE j.name IN ('events.group', 'events.group-signal') AND j.data->>'articleId' = a.id
-                       AND j.singleton_key LIKE 'manual:group:%')) AS since,
+           greatest(coalesce(p.selected_ready_at, p.discovered_at), revision.created_at) AS since,
            a.grouping_status = 'failed' AS failed, a.grouping_receipt_id AS "receiptId", a.grouping_error AS error,
            r.status AS receipt_status,
-           EXISTS (SELECT 1 FROM pgboss.job j WHERE j.name IN ('events.group', 'events.group-signal') AND j.state IN ('created', 'retry', 'active')
-                   AND j.data->>'articleId' = a.id) AS running,
            ${alreadyAutoReleased} AS released
     FROM publications p JOIN articles a ON a.id = p.article_id LEFT JOIN receipts r ON r.id = a.grouping_receipt_id
     LEFT JOIN article_revisions revision ON revision.article_id = a.id AND revision.revision = a.revision
     WHERE p.selection_candidate AND p.eligible AND p.visibility = 'public' AND a.grouping_status <> 'complete'
     ORDER BY since, p.article_id`;
-  return rows.map(({ running, receipt_status, released, ...row }) => ({
-    ...row,
-    recovery: receipt_status === "unknown" ? (released ? "manual" : "receipt")
-      : !row.failed || running || receipt_status === "pending" ? "automatic" : "manual",
-  }));
+  if (!rows.length) return [];
+  const jobs = await sql<{ id: string; manual: Date | null; running: boolean }[]>`
+    SELECT data->>'articleId' AS id, max(created_on) FILTER (WHERE singleton_key LIKE 'manual:group:%') AS manual,
+           bool_or(state IN ('created', 'retry', 'active')) AS running
+    FROM pgboss.job WHERE name IN ('events.group','events.group-signal') AND data->>'articleId' = ANY(${rows.map(r => r.articleId)}::text[])
+    GROUP BY data->>'articleId'`;
+  const byArticle = new Map(jobs.map(job => [job.id, job]));
+  return rows.map<WaitingNews>(({ receipt_status, released, ...row }) => {
+    const job = byArticle.get(row.articleId);
+    return { ...row, since: job?.manual && job.manual > row.since ? job.manual : row.since,
+      recovery: receipt_status === "unknown" ? (released ? "manual" : "receipt")
+        : !row.failed || job?.running || receipt_status === "pending" ? "automatic" : "manual" };
+  }).sort((a, b) => a.since.getTime() - b.since.getTime() || a.articleId.localeCompare(b.articleId));
 }
 
 export function groupingOverview(items: WaitingNews[], now = Date.now()): BeforeJson<AdminRuns>["grouping"] {

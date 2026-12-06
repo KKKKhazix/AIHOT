@@ -8,6 +8,7 @@
 // out or answers unusably goes alone the next time a source still shows it; one whose request may have been billed
 // (its outcome unknown) waits until that request is released (operations/recover.ts), then goes alone once more and
 // no more: a lost answer is paid for again at most once, as everywhere else. After three attempts it stays Chinese.
+import { forEachConcurrent } from "../lib/http-fetch.ts";
 import { z } from "zod";
 import { ENGLISH } from "@aihot/contracts/english";
 import { sql, type Db } from "../db.ts";
@@ -318,27 +319,29 @@ async function translateBatch(texts: Text[], totals: Totals): Promise<void> {
     // An attempt, also one that may have been billed: its texts wait for that request's release (NOT_DUE).
     const held = failureKind(error) === "unknown" ? failedReceiptId(error) : null;
     await sql.begin(async (tx) => {
-      for (const t of texts) await failed(tx, t, held);
+      await failed(tx, texts, held);
     });
     totals.failed += texts.length;
     return;
   }
   const answers = new Map(res.data.t.map((a) => [a.id, a.en]));
   await sql.begin(async (tx) => {
-    for (const [i, t] of texts.entries()) {
+    const acceptedRows = texts.flatMap((t, i) => {
       const en = accepted(t, answers.get(i));
-      if (!en) {
-        await failed(tx, t, null);
-        totals.failed += 1;
-        continue;
-      }
-      const originalOf = input[i]!.original ? t.item : null;
-      await tx`
-        INSERT INTO english_copy (zh_hash, zh, kind, en, original_of, failures, held_by, updated_at)
-        VALUES (${copyKey(t.zh)}, ${t.zh}, ${t.kind}, ${en}, ${originalOf}, 0, NULL, now())
-        ON CONFLICT (zh_hash) DO UPDATE SET kind = EXCLUDED.kind, en = EXCLUDED.en, original_of = EXCLUDED.original_of, failures = 0, held_by = NULL, updated_at = now()`;
-      totals.stored += 1;
-    }
+      return en ? [{ ...t, en, original: input[i]!.original ? t.item : null }] : [];
+    });
+    const saved = new Set(acceptedRows.map(r => r.zh));
+    const rejected = texts.filter(t => !saved.has(t.zh));
+    if (acceptedRows.length) await tx`
+      INSERT INTO english_copy (zh_hash, zh, kind, en, original_of, failures, held_by, updated_at)
+      SELECT v.hash, v.zh, v.kind, v.en, nullif(v.original, ''), 0, NULL, now() FROM unnest(${acceptedRows.map(t => copyKey(t.zh))}::text[],
+        ${acceptedRows.map(t => t.zh)}::text[], ${acceptedRows.map(t => t.kind)}::text[],
+        ${acceptedRows.map(t => t.en)}::text[], ${acceptedRows.map(t => t.original ?? "")}::text[]) AS v(hash, zh, kind, en, original)
+      ON CONFLICT (zh_hash) DO UPDATE SET kind = EXCLUDED.kind, en = EXCLUDED.en, original_of = EXCLUDED.original_of,
+        failures = 0, held_by = NULL, updated_at = now()`;
+    if (rejected.length) await failed(tx, rejected, null);
+    totals.failed += rejected.length;
+    totals.stored += acceptedRows.length;
     await completeReceipt(tx, res.receiptId);
   });
 }
@@ -347,11 +350,11 @@ async function translateBatch(texts: Text[], totals: Totals): Promise<void> {
  * An attempt that failed. One whose request may have been billed (`held`) leaves the text a single try, after that
  * request's release: its retry is a request of its own, which ops.recover would release once more.
  */
-function failed(tx: Db, t: Text, held: number | null) {
+function failed(tx: Db, texts: Text[], held: number | null) {
   const last = MAX_FAILURES - 1;
   return tx`
     INSERT INTO english_copy (zh_hash, zh, kind, failures, held_by, updated_at)
-    VALUES (${copyKey(t.zh)}, ${t.zh}, ${t.kind}, ${held === null ? 1 : last}, ${held}, now())
+    SELECT v.*, ${held === null ? 1 : last}, ${held}, now() FROM unnest(${texts.map(t => copyKey(t.zh))}::text[], ${texts.map(t => t.zh)}::text[], ${texts.map(t => t.kind)}::text[]) v
     ON CONFLICT (zh_hash) DO UPDATE SET
       failures = ${held === null ? sql`english_copy.failures + 1` : sql`GREATEST(english_copy.failures + 1, ${last})`},
       held_by = EXCLUDED.held_by, updated_at = now()`;
@@ -379,6 +382,16 @@ function batches(texts: Text[]): Text[][] {
   return out;
 }
 
+let idleMark: string | null = null;
+let lastFullScan = 0;
+let idleGeneration = 0;
+
+export function invalidateEnglishIdleMark(): void {
+  idleMark = null;
+  // A scan already past the changed text cannot mark the next tick idle.
+  idleGeneration++;
+}
+
 /**
  * One run (content.english, every five minutes on a site with an English edition): the sources of texts in order,
  * each translated before the next is read, until the time budget is spent (no request starts that could outlast it).
@@ -387,19 +400,41 @@ function batches(texts: Text[]): Text[][] {
 export async function translateEnglish(opts: { budgetMs?: number } = {}): Promise<Totals> {
   const totals: Totals = { stored: 0, failed: 0, calls: 0 };
   if (!ENGLISH) return totals;
+  const generation = idleGeneration;
   const started = Date.now();
   const budgetMs = opts.budgetMs ?? 4 * 60_000;
   const left = () => budgetMs - (Date.now() - started) > REQUEST_MS && !shutdownSignal.signal.aborted;
+  // Check indexed high-water marks and the two small tables between full scans.
+  const mark = Object.keys(opts).length ? null : JSON.stringify((await sql`SELECT
+    (SELECT max(updated_at)::text FROM publications) AS publications,
+    (SELECT max(id) FROM stories) AS story_id,
+    (SELECT max(latest_at)::text FROM stories WHERE merged_into IS NULL) AS latest_story,
+    (SELECT max(id) FROM facts) AS fact_id,
+    (SELECT max(id) FROM audit_log) AS audit_id,
+    (SELECT array_agg(e->>'storyId' ORDER BY ord)
+       FROM (SELECT entries FROM hot_rankings WHERE published ORDER BY computed_at DESC LIMIT 1) h,
+            jsonb_array_elements(h.entries) WITH ORDINALITY AS entry(e, ord)) AS hot,
+    (SELECT max(updated_at)::text || ':' || count(*) FROM reports) AS reports,
+    (SELECT md5(coalesce(jsonb_agg(jsonb_build_array(id, name, enabled) ORDER BY id)::text, '')) FROM sources) AS sources`)[0]);
   // A text goes once a run, whichever sources show it: one that failed is tried again next run.
   const sent = new Set<string>();
   const send = async (texts: Text[]) => {
-    for (const batch of batches((await due(texts)).filter((t) => !sent.has(t.zh)))) {
-      if (!left()) return false;
+    let exhausted = false;
+    await forEachConcurrent(batches((await due(texts)).filter(t => !sent.has(t.zh))), 3, async batch => {
+      if (!left()) { exhausted = true; return; }
       for (const t of batch) sent.add(t.zh);
       await translateBatch(batch, totals);
-    }
+    });
+    if (exhausted) return false;
     return true;
   };
+  if (mark && idleMark === mark && started - lastFullScan < 60 * 60_000) {
+    // Modules can update their own text independently of the engine's tables.
+    try { await send(await moduleTexts()); }
+    catch (error) { if (!shutdownSignal.signal.aborted && !stopsBatchRun(error)) throw error; }
+    return totals;
+  }
+  idleMark = null;
   // Source names first: a new source's English is there for the texts that mention it (namesIn).
   const sources: Array<() => Promise<Text[]>> = [
     sourceNames,
@@ -429,6 +464,10 @@ export async function translateEnglish(opts: { budgetMs?: number } = {}): Promis
   } catch (error) {
     if (shutdownSignal.signal.aborted || stopsBatchRun(error)) return totals;
     throw error;
+  }
+  if (mark && generation === idleGeneration && left() && !totals.calls) {
+    idleMark = mark;
+    lastFullScan = started;
   }
   return totals;
 }

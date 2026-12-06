@@ -1,0 +1,484 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+import { MockAgent, getGlobalDispatcher, setGlobalDispatcher } from "undici";
+import { config } from "@aihot/backend/config";
+import { guardedFetch, setOriginConcurrencyLimit } from "@aihot/backend/lib/http-fetch";
+import { sha256, stableJson } from "@aihot/backend/lib/ids";
+import { ssim } from "@aihot/backend/media/similarity";
+import { fromHtml, readWebList } from "@aihot/backend/sources/web-list";
+import { fetchListing } from "@aihot/backend/sources/listing-fetch";
+import type { SourceRow } from "@aihot/backend/sources/types";
+import { reconcileMaterialSource } from "@aihot/backend/content/provenance";
+import { sql, type Db } from "@aihot/backend/db";
+import { QUEUES, QUEUE_OPTIONS } from "@aihot/backend/jobs/queue";
+import { createWaitingPostsCache } from "@aihot/backend/events/group";
+import { RecallVectors, cosine32 } from "@aihot/backend/events/recall";
+import { enterModelCircuit, recordModelHealth, type ModelCircuit } from "@aihot/backend/providers/circuit";
+import { rejectConnectFailure } from "@aihot/backend/providers/llm";
+import { ProviderRejectedError } from "@aihot/backend/providers/receipts";
+import { loadArticleImageParts } from "@aihot/backend/editorial/input";
+import { sanitizeBody, trimTrailingChrome } from "@aihot/backend/content/sanitize";
+
+const source = (path: string) => readFileSync(new URL("../" + path, import.meta.url), "utf8");
+
+test("worker configures the database, image cache and four requests per origin before startup", () => {
+  const main = source("apps/worker/src/main.ts").split("await ensureContentTargets()")[0]!;
+  assert.match(main, /setDbSessionTimeouts\(\{ statementTimeoutMs: 120_000, idleInTransactionTimeoutMs: 60_000 \}\)/);
+  assert.match(main, /setHotImageCacheLimit\(0\)/);
+  assert.match(main, /setOriginConcurrencyLimit\(4\)/);
+});
+
+test("public share cards are warmed before the first push and ranking comparisons include all displayed fields", () => {
+  const notify = source("packages/backend/src/jobs/notify.ts");
+  assert.match(notify, /if \(!attempt\) await warmShareImage\(articleId\);\s*const outcome = await pushSelected\(articleId\)/);
+  const ranking = source("packages/backend/src/events/hot.ts");
+  assert.match(ranking, /entries IS DISTINCT FROM \(SELECT entries FROM prior\) AS changed/);
+  assert.match(ranking, /if \(row!\.changed\) await notifyPublicCache\("lists"\)/);
+});
+
+test("watchdog sends once and outside the claim transaction", () => {
+  const watch = source("packages/backend/src/operations/watch.ts");
+  const claimEnd = watch.indexOf("if (transition)");
+  assert.ok(claimEnd > watch.indexOf("pg_advisory_xact_lock"));
+  assert.doesNotMatch(watch.slice(0, claimEnd), /await (wakeAgent|sendAlert)\(/);
+  assert.equal(watch.match(/await wakeAgent\(/g)?.length, 1);
+});
+
+test("healthy circuit permits require no database, and ambiguous transport errors stay ambiguous", async () => {
+  await recordModelHealth("fixture", {probe:null}, false);
+  for (const code of ["EAI_AGAIN","ECONNREFUSED","ENETUNREACH","UND_ERR_CONNECT_TIMEOUT"]) {
+    assert.throws(() => rejectConnectFailure(new Error("fetch failed", {cause:{code}})),
+      e => e instanceof ProviderRejectedError && e.status === null && e.retryable);
+  }
+  const reset = new Error("body interrupted", {cause:{code:"ECONNRESET"}});
+  assert.throws(() => rejectConnectFailure(reset), e => e === reset);
+  assert.match(source("packages/backend/src/providers/embeddings.ts"), /\.catch\(rejectConnectFailure\)/);
+});
+
+test("a success admitted before a concurrent failure clears it, then healthy calls skip the lock again", async t => {
+  let state: ModelCircuit = { failures: 0, firstFailureAt: 0, openUntil: 0, probe: null, probeUntil: 0 };
+  const tx = Object.assign(([query]: TemplateStringsArray, value: ModelCircuit) => {
+    if (query!.includes("SELECT value")) return [{value: {...state}}];
+    assert.match(query!, /UPDATE settings/);
+    state = value;
+    return [];
+  }, {json: (value: ModelCircuit) => value}) as unknown as Db;
+  const begin = t.mock.method(sql, "begin", async (run: (tx: Db) => Promise<void>) => run(tx));
+  const service = "overlap-fixture";
+  const [a, b] = await Promise.all([enterModelCircuit(tx, service, 1000), enterModelCircuit(tx, service, 1000)]);
+  assert.equal(b.dirty, false);
+  await recordModelHealth(service, a, true);
+  assert.equal(state.failures, 1);
+  await recordModelHealth(service, b, false);
+  assert.equal(state.failures, 0);
+  await recordModelHealth(service, b, false);
+  assert.equal(begin.mock.callCount(), 2);
+
+  state.failures = 1; // Another worker's failure is observed when admitting the next request.
+  assert.equal((await enterModelCircuit(tx, service, 1000)).dirty, true);
+  await recordModelHealth(service, b, false);
+  assert.equal(state.failures, 0);
+  assert.equal(begin.mock.callCount(), 3);
+});
+
+test("recall vectors normalize once, retain zero vectors and evict only the least recent hit", () => {
+  const lru = new RecallVectors(2);
+  const a = lru.put("a","v1",[3,4]);
+  const zero = lru.put("zero","v1",[0,0]);
+  assert.ok(Math.abs(a[0]! - 0.6) < 1e-6 && Math.abs(a[1]! - 0.8) < 1e-6);
+  assert.ok(Math.abs(cosine32(a,a)-1) < 1e-6);
+  assert.equal(cosine32(a,zero),0);
+  assert.equal(lru.get("a")?.vector,a);
+  lru.put("b","v1",[1,0]);
+  assert.equal(lru.get("zero"),undefined);
+  assert.equal(lru.get("a")?.vector,a);
+  assert.equal(cosine32(a,new Float32Array(1)),0);
+});
+
+test("cosine handles raw vectors regardless of their length or magnitude", () => {
+  const a = Float32Array.from([3, 4]);
+  assert.ok(Math.abs(cosine32(a, Float32Array.from([3, 4])) - 1) < 1e-6);
+  assert.ok(Math.abs(cosine32(a, Float32Array.from([-6, -8])) + 1) < 1e-6);
+  assert.equal(cosine32(a, Float32Array.from([-4, 3])), 0);
+});
+
+test("rematching and attribution filter before reading decisions and discovery records", () => {
+  const group = source("packages/backend/src/events/group.ts").split("async function rematchSignals")[1]!;
+  assert.ok(group.indexOf("if (!scores.size) return 0") >= 0 && group.indexOf("answeredFacts(") > group.indexOf("if (!scores.size) return 0"));
+  const provenance = source("packages/backend/src/content/provenance.ts").split("let owned =")[1]!;
+  assert.match(provenance, /publisherOwnsUrl[\s\S]+?return "unchanged"[\s\S]+?FROM article_discoveries/);
+});
+
+test("an oversized review needs no image reads", async () => {
+  assert.deepEqual(await loadArticleImageParts(Array.from({length:17}, (_,i) => String(i))), {parts:[],unverifiedCount:17});
+});
+
+test("single-pass body cleanup preserves the existing normalization and footer rules", () => {
+  for (const html of ["  leading <em>text</em> <div>story</div><p>Subscribe</p>", "<p>正文。（本文首发于某某App）</p>",
+    "<div><a href='/story'><img src='/photo'></a></div><hr>", "<p>正文</p>分享：", "<p>正文</p><p>Topics</p><hr>"]) {
+    const normalized = sanitizeBody(html, "https://example.org");
+    const reused = trimTrailingChrome(normalized);
+    assert.equal(reused, trimTrailingChrome(normalized));
+  }
+});
+
+test("origin limits admit eight by default, four on workers, and leave other origins free", async () => {
+  const original = getGlobalDispatcher();
+  const privateSetting = config.allowPrivateNetworkFetch;
+  const mock = new MockAgent();
+  mock.disableNetConnect();
+  setGlobalDispatcher(mock);
+  config.allowPrivateNetworkFetch = true;
+  const read = (host: string) => guardedFetch(`http://${host}.invalid/`, { route: "direct", timeoutMs: 2000 });
+  try {
+    for (const [limit, admitted] of [[undefined, 8], [4, 4], [0, 10], [-1, 10]] as const) {
+      if (limit !== undefined) setOriginConcurrencyLimit(limit);
+      const release = Promise.withResolvers<string>();
+      let calls = 0;
+      mock.get("http://slow.invalid").intercept({ path: "/" }).reply(200, () => {
+        calls++;
+        return release.promise;
+      }).times(10);
+      mock.get("http://fast.invalid").intercept({ path: "/" }).reply(200, "ready");
+      const slow = Promise.all(Array.from({length: 10}, () => read("slow")));
+      try {
+        assert.equal((await read("fast")).text(), "ready");
+        assert.equal(calls, admitted);
+      } finally {
+        release.resolve("ready");
+        await slow;
+      }
+      assert.equal(calls, 10);
+    }
+  } finally {
+    setOriginConcurrencyLimit(8);
+    config.allowPrivateNetworkFetch = privateSetting;
+    setGlobalDispatcher(original);
+    await mock.close();
+  }
+});
+
+test("a paid request that expires in its local origin queue can retry without an unknown receipt", async t => {
+  const mock = new MockAgent();
+  const original = getGlobalDispatcher();
+  const allowPrivate = config.allowPrivateNetworkFetch;
+  t.after(async () => {
+    setOriginConcurrencyLimit(8);
+    config.allowPrivateNetworkFetch = allowPrivate;
+    setGlobalDispatcher(original);
+    await mock.close();
+  });
+  config.allowPrivateNetworkFetch = true;
+  setOriginConcurrencyLimit(1);
+  mock.disableNetConnect();
+  setGlobalDispatcher(mock);
+  const origin = "http://paid.invalid";
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<string>();
+  mock.get(origin).intercept({path: "/occupied"}).reply(200, () => { started.resolve(); return release.promise; });
+  const deadline = setTimeout(() => release.resolve("done"), 2000);
+  const occupied = guardedFetch(origin + "/occupied", {route: "direct"});
+  try {
+    await started.promise;
+    const opts = {route: "direct" as const, timeoutMs: 30, beforeSendError: rejectConnectFailure};
+    await assert.rejects(guardedFetch(origin + "/paid", opts),
+      e => e instanceof ProviderRejectedError && e.retryable && e.status === null);
+    mock.get("http://redirect.invalid").intercept({path: "/"}).reply(302, "", {headers: {location: origin + "/paid"}});
+    await assert.rejects(guardedFetch("http://redirect.invalid", opts), {name: "TimeoutError"});
+  } finally {
+    clearTimeout(deadline);
+    release.resolve("done");
+    await occupied;
+  }
+  const timeout = t.mock.method(AbortSignal, "timeout");
+  mock.get(origin).intercept({path: "/listing"}).reply(200, "listing");
+  await fetchListing(origin + "/listing", {route: "direct", timeoutMs: 25_000});
+  const firstBudget = timeout.mock.calls[0]!.arguments[0];
+  assert.ok(firstBudget > 12_000 && firstBudget <= 25_000);
+  const pool = source("packages/backend/src/lib/http-fetch.ts").split("function destinationPool(")[1]!.split("\n}")[0]!;
+  assert.doesNotMatch(pool, /headersTimeout/, "the destination pool must respect each caller's response deadline");
+});
+
+test("attribution reads current T1 rules and checks discovery only for a different matching publisher", async () => {
+  const identity = { source_id: "feed", url: "https://publisher.test/news/item" };
+  const owner = { id: "publisher", kind: "web_list", config: { url: "https://publisher.test/news" } };
+  const rules = [{ id: "unrelated", kind: "web_list", config: { url: "https://elsewhere.test/" } }];
+  const queries: string[] = [];
+  const db = ((parts: TemplateStringsArray, ...values: unknown[]) => {
+    const query = parts.join("?");
+    if (query.includes("FROM sources")) {
+      assert.match(query, /WHERE tier = 'T1'/);
+      assert.doesNotMatch(query, /\b(?:article_discoveries|analyses|publications|articles)\b/i);
+      queries.push("sources");
+      return [...rules];
+    }
+    assert.match(query, /FROM article_discoveries/);
+    assert.deepEqual(values, ["article", [owner.id]]);
+    queries.push("discoveries");
+    return [];
+  }) as unknown as Db;
+
+  async function check(sourceId = identity.source_id) {
+    queries.length = 0;
+    assert.equal(await reconcileMaterialSource(db, "article", undefined, { ...identity, source_id: sourceId }), "unchanged");
+    return [...queries];
+  }
+  assert.deepEqual(await check(), ["sources"]);
+  rules.push(owner);
+  assert.deepEqual(await check(), ["sources", "discoveries"]);
+  assert.deepEqual(await check(owner.id), ["sources"]);
+  rules.pop();
+  assert.deepEqual(await check(), ["sources"]);
+});
+
+test("HTML listing cards preserve title, date, link resolution and deduplication", () => {
+  const source: SourceRow = { id: "example", name: "Example", kind: "web_list", tier: "T2",
+    participation_mode: "editorial", uses: [], interval_minutes: 30, enabled: true, cursor: null, fail_count: 0,
+    config: {itemSelector:".story",linkSelector:"a",titleSelector:"strong",publishedAtSelector:"time"} };
+  const card = '<div class="story"><a href="/a"><strong>A &amp; B</strong></a><time datetime="2025-01-23"></time></div>';
+  const items = fromHtml(card + card, "https://feed.test/news", source);
+  assert.equal(items.length, 1);
+  assert.equal(items[0]!.url, "https://feed.test/a");
+  assert.equal(items[0]!.title, "A & B");
+  assert.equal(items[0]!.publicationTime, "2025-01-23");
+});
+
+test("a validated MiMo homepage still reads changing blog chunks without conditional headers", async t => {
+  const mock = new MockAgent();
+  const original = getGlobalDispatcher();
+  const previous = { allowPrivateNetworkFetch: config.allowPrivateNetworkFetch, egressProxyUrl: config.egressProxyUrl };
+  t.after(async () => {
+    Object.assign(config, previous);
+    setGlobalDispatcher(original);
+    await mock.close();
+  });
+  config.allowPrivateNetworkFetch = true;
+  config.egressProxyUrl = null;
+  mock.disableNetConnect();
+  setGlobalDispatcher(mock);
+  const origin = "https://publisher.invalid";
+  const feed = { adapter: "mimo_home", url: origin + "/" };
+  const listing = { configHash: sha256(stableJson(feed)), responseUrl: feed.url, etag: '"shell"', lastModified: "Thu, 01 Oct 2026 00:00:00 GMT" };
+  const source: SourceRow = { id: "blog", name: "Blog", kind: "web_list", tier: "T1", enabled: true,
+    participation_mode: "editorial", uses: [], interval_minutes: 30, fail_count: 0, config: feed, cursor: { listing } };
+  const site = mock.get(origin);
+  site.intercept({ path: "/", headers: h => !("if-none-match" in h || "if-modified-since" in h) })
+    .reply(200, '<html><body><script src="/app.js"></script></body></html>', {headers: {etag: listing.etag}}).times(2);
+  site.intercept({ path: "/app.js" }).reply(200,
+    '{path:"/",load:()=>r.e("blog")};r.p="/";"static/js/async/"+i+"."+{blog:"abc"}[i]+".js"').times(2);
+  for (const slug of ["first", "second"]) {
+    site.intercept({ path: "/static/js/async/blog.abc.js" }).reply(200,
+      `sectionTitle:"Blog",blogs:[{title:"${slug}",link:"/blog/${slug}"}]`);
+    const result = await readWebList(source);
+    assert.equal(result.notModified, false);
+    assert.equal(result.validator, null);
+    assert.deepEqual(result.candidates.map(c => c.url), [origin + "/blog/" + slug]);
+  }
+});
+
+test("direct detail reads overlap and a Jina budget refusal leaves the remaining pages unattempted", () => {
+  execFileSync(process.execPath, ["--experimental-test-module-mocks", "--input-type=module", "-e", `
+    import assert from "node:assert/strict";
+    import { mock } from "node:test";
+    import { BudgetExceededError } from "@aihot/backend/providers/receipts";
+    import * as webList from "@aihot/backend/sources/web-list";
+    let fetchDetail;
+    mock.module("@aihot/backend/sources/web-list", {namedExports: {
+      ...webList, fetchDetail: (...args) => fetchDetail(...args),
+    }});
+    const { enrichDetails } = await import("@aihot/backend/sources/collect");
+    const direct = "https://publisher.test/list";
+    const jina = "https://r.jina.ai/" + direct;
+    for (const [url, detail, paid] of [
+      [direct, {publishedAtRegex: "(.*)"}, false], [jina, {publishedAtSelector: "time"}, false],
+      [jina, {publishedAtRegex: "(.*)"}, true], [jina, {titleRegex: "(.*)", titleAuthoritative: true}, true],
+    ]) {
+      let attempts = 0, active = 0, peak = 0;
+      fetchDetail = async () => {
+        const current = ++attempts;
+        peak = Math.max(peak, ++active);
+        await new Promise(resolve => setImmediate(resolve));
+        active--;
+        if (paid && current === 2) throw new BudgetExceededError("jina", "minute", 60);
+        return {publishedAt: null, publicationTime: null, title: null, summary: null, body: null};
+      };
+      const candidates = Array.from({length: 5}, (_, i) => ({
+        identityKey: String(i), title: "Article " + i, url: "https://publisher.test/" + i,
+      }));
+      const source = {id: "fixture", participation_mode: "hot_signal", uses: [], config: {url, detail}};
+      const reads = await enrichDetails(candidates, source, new Map(),
+        {budget: 5, datedOut: {}, retries: {}, admits: () => true});
+      assert.equal(peak, paid ? 1 : 4);
+      assert.equal(attempts, paid ? 2 : 5);
+      assert.equal(reads.pending, paid ? 4 : 0);
+      assert.deepEqual(reads.failures, []);
+    }
+  `], {timeout: 10_000, stdio: "pipe"});
+});
+
+test("large-image SSIM preserves fine-detail differences and scores identical inputs one", () => {
+  const width = 1024, height = 16;
+  const values = Float32Array.from({length: width * height}, (_, i) => i % 2 ? 255 : 0);
+  const reference = { values, width, height };
+  assert.equal(ssim(reference, reference), 1);
+  assert.ok(ssim(reference, {values: values.map(v => 255 - v), width, height})! < 0);
+});
+
+test("every engine queue wakes the worker on enqueue", () => {
+  for (const name of Object.values(QUEUES)) {
+    assert.equal(QUEUE_OPTIONS[name]?.notify, true, `enable notify for ${name} in QUEUE_OPTIONS`);
+  }
+  assert.equal(QUEUE_OPTIONS[QUEUES.rematch]?.retryLimit, 2);
+  assert.equal(QUEUE_OPTIONS[QUEUES.rematch]?.retryDelay, 30);
+});
+
+test("waiting posts share a snapshot and keep committed changes during a refresh", async t => {
+  let now = 1_000_000;
+  t.mock.method(Date, "now", () => now);
+  const rows = [{article_id: "attached", revision: 1}, {article_id: "edited", revision: 1}];
+  let reads = 0;
+  const refresh = Promise.withResolvers<typeof rows>();
+  const posts = createWaitingPostsCache(async () => ++reads === 1 ? rows : refresh.promise);
+  assert.deepEqual(await posts.get(), new Map([["attached", 1], ["edited", 1]]));
+  posts.update("new", 1);
+  posts.update("attached", null);
+  now += 19_999;
+  assert.deepEqual(await posts.get(), new Map([["new", 1], ["edited", 1]]));
+  assert.equal(reads, 1);
+
+  now++;
+  const first = posts.get();
+  const second = posts.get();
+  posts.update("attached", null);
+  posts.update("edited", 2);
+  posts.update("new", 2);
+  refresh.resolve(rows);
+  assert.deepEqual(await first, new Map([["edited", 2], ["new", 2]]));
+  assert.equal(await second, await first);
+  assert.equal(reads, 2);
+});
+
+test("clearing waiting posts during a read leaves the next snapshot in place", async () => {
+  const old = Promise.withResolvers<Array<{article_id: string; revision: number}>>();
+  let reads = 0;
+  const posts = createWaitingPostsCache(async () => ++reads === 1 ? old.promise : []);
+  const previous = posts.get();
+  posts.clear();
+  await posts.get();
+  posts.update("current", 2);
+  old.resolve([{article_id: "old", revision: 1}]);
+  await previous;
+  assert.deepEqual(await posts.get(), new Map([["current", 2]]));
+  assert.equal(reads, 2);
+});
+
+test("translation candidates exclude declared Chinese in SQL and apply the shared heuristic before the limit", () => {
+  const scan = source("packages/backend/src/editorial/translate.ts").split("export async function translatePending")[1]!.split("const done:")[0]!;
+  assert.match(scan, /split_part\(replace\(lower\(coalesce\(a\.language, ''\)\), '_', '-'\), '-', 1\) <> 'zh'/);
+  assert.doesNotMatch(scan.split("`")[1]!, /regexp_count|\bLIMIT\b/i);
+  assert.match(scan, /filter\(row => !isChineseText\(row\.text \?\? "", row\.language\)\)\.slice/);
+});
+
+test("the English change check only probes indexed columns on large tables", () => {
+  const mark = source("packages/backend/src/editorial/english.ts").split("const mark =")[1]!.split("`)[0]")[0]!;
+  const probes = [...mark.matchAll(/\(SELECT ([^\n]+?) FROM (publications|stories|facts|audit_log|hot_rankings)\b/gi)]
+    .map(([, cols, table]) => [table, cols]);
+  assert.deepEqual(probes, [
+    ["publications", "max(updated_at)::text"], ["stories", "max(id)"], ["stories", "max(latest_at)::text"],
+    ["facts", "max(id)"], ["audit_log", "max(id)"], ["hot_rankings", "entries"],
+  ]);
+  assert.match(mark, /max\(latest_at\)::text FROM stories WHERE merged_into IS NULL/);
+  assert.match(mark, /array_agg\(e->>'storyId' ORDER BY ord\)\s+FROM \(SELECT entries FROM hot_rankings WHERE published ORDER BY computed_at DESC LIMIT 1\) h,\s+jsonb_array_elements\(h\.entries\) WITH ORDINALITY AS entry\(e, ord\)/);
+});
+
+test("committed digest writes, clears and receipt releases wake the next English scan", () => {
+  const digest = source("packages/backend/src/events/digest.ts");
+  assert.match(digest, /if \(cleared\.count\) invalidateEnglishIdleMark\(\)/);
+  assert.match(digest, /return true;\s*\}\);\s*if \(updated\) invalidateEnglishIdleMark\(\)/);
+  const recover = source("packages/backend/src/operations/recover.ts");
+  assert.match(recover, /requeued \};\s*\}\);\s*if \(released\) invalidateEnglishIdleMark\(\)/);
+
+  execFileSync(process.execPath, ["--experimental-test-module-mocks", "--input-type=module", "-e", `
+    import assert from "node:assert/strict";
+    import { mock } from "node:test";
+    import * as db from "@aihot/backend/db";
+    import * as edition from "@aihot/contracts/english";
+    let scans = 0, onScan;
+    const sql = ([query]) => {
+      if (query?.includes("AS audit_id")) return [{audit_id: 1}];
+      if (query?.includes("SELECT DISTINCT s.name FROM sources s")) {
+        scans++;
+        onScan?.();
+      }
+      return [];
+    };
+    mock.module("@aihot/backend/db", {namedExports: {...db, sql}});
+    mock.module("@aihot/contracts/english", {namedExports: {...edition, ENGLISH: {glossary: {}}}});
+    mock.module("@aihot/backend/site/meta", {namedExports: {loadChangelog: () => ({releases: []})}});
+    mock.module("@aihot/backend/publication/topics", {namedExports: {
+      ...await import("@aihot/backend/publication/topics"), listTopicSummaries: () => ({groups: [], topics: []}),
+    }});
+    const {translateEnglish, invalidateEnglishIdleMark} = await import("@aihot/backend/editorial/english");
+    await translateEnglish();
+    await translateEnglish();
+    assert.equal(scans, 1, "unchanged inputs reuse the idle mark");
+    invalidateEnglishIdleMark();
+    onScan = invalidateEnglishIdleMark;
+    await translateEnglish();
+    assert.equal(scans, 2, "invalidation wakes a scan with the same database mark");
+    onScan = undefined;
+    await translateEnglish();
+    await translateEnglish();
+    assert.equal(scans, 3, "an invalidation during the scan survives until the next tick");
+  `], {timeout: 10_000, stdio: "pipe"});
+});
+
+test("scores and structure overlap, and only successful structure allows a paid writing step", () => {
+  execFileSync(process.execPath, ["--experimental-test-module-mocks", "--input-type=module", "-e", `
+    import assert from "node:assert/strict";
+    import { mock } from "node:test";
+    import * as provider from "@aihot/backend/providers/llm";
+    import * as models from "@aihot/backend/editorial/models";
+    import { ProviderRejectedError } from "@aihot/backend/providers/receipts";
+    const written = new Error("reached writing");
+    let score, structure, scored, calls;
+    mock.module("@aihot/backend/editorial/models", {namedExports: {
+      ...models, modelFor: async () => "fixture", modelRoute: async () => ({model: "fixture"}),
+    }});
+    mock.module("@aihot/backend/providers/llm", {namedExports: {
+      ...provider, chatJson: async ({purpose}) => {
+        calls.push(purpose);
+        if (purpose === "prefilter_article") return {data: {label: "PASS"}};
+        if (purpose === "structure_article") return structure.promise;
+        if (purpose === "score_article") {
+          scored.resolve();
+          return {data: {attentionScore: score}};
+        }
+        throw written;
+      },
+    }});
+    const {runAnalysis} = await import("@aihot/backend/editorial/analyze");
+    const article = {id: "fixture", revision: 1, title: "Analysis fixture", url: "https://example.test/report",
+      bodyStatus: "ok", bodyText: "The report explains the evaluation results.".repeat(10), media: [],
+      xPost: null, source: {name: "Fixture", kind: "rss", tier: "T1", firstParty: true}};
+    for (const failure of [new Error("structure failed"), new ProviderRejectedError("content_filter", 400, false), null]) {
+      for (score of [0, 100]) {
+        calls = [];
+        structure = Promise.withResolvers();
+        scored = Promise.withResolvers();
+        const done = assert.rejects(runAnalysis(article), error => error === (failure ?? written));
+        await scored.promise;
+        await new Promise(resolve => setImmediate(resolve));
+        assert.ok(calls.includes("structure_article") && calls.includes("score_article"));
+        const writing = () => calls.filter(p => ["understand_article", "summarize_article"].includes(p));
+        assert.deepEqual(writing(), []);
+        if (failure) structure.reject(failure);
+        else structure.resolve({data:{subjects: [], tags: [], scope: "single"}});
+        await done;
+        assert.deepEqual(writing(), failure ? [] : [score ? "understand_article" : "summarize_article"]);
+      }
+    }
+  `], {timeout: 10_000, stdio: "pipe"});
+});

@@ -8,7 +8,7 @@ import { after, test } from "node:test";
 import { z } from "zod";
 import { closeDb, sql } from "@aihot/backend/db";
 import { chatJson } from "@aihot/backend/providers/llm";
-import { embeddingsAvailable } from "@aihot/backend/providers/embeddings";
+import { embeddingsAvailable, ensureEmbeddings } from "@aihot/backend/providers/embeddings";
 import { estimatedCharge, freshTokens } from "@aihot/backend/providers/prices";
 import { assertAccepted, completeReceipt, failureKind, isArchivedReceiptResponse, ModelUnavailableError, ProviderRejectedError, BudgetExceededError, logicalKeyFor, markStalePendingReceipts, ModelOutputError, paidRequest, providerStopKey, pruneCompletedReceiptResponses, ReceiptArchivedError, ReceiptUnknownError, stopsBatchRun } from "@aihot/backend/providers/receipts";
 import { autoReleaseUnknownReceipts } from "@aihot/backend/operations/recover";
@@ -561,5 +561,36 @@ test("settled receipt payload pruning slims chat traces and archives windowed fe
     assert.equal(recentRow!.response.choices[0].message.reasoning_content, "keep");
   } finally {
     await sql`DELETE FROM receipts WHERE service = ${service} OR subject IN (${chatSubject}, ${reqJina.subject}, ${reqTweet.subject})`;
+  }
+});
+
+test("a saved receipt is returned while another transaction holds the service budget lock", async () => {
+  const req = { service: "deepseek", purpose: "test-reuse", identity: tag() };
+  const saved = await paidRequest(req, async () => ({response:{answer:42}}));
+  await sql.begin(async tx => {
+    await tx`SELECT pg_advisory_xact_lock(hashtext(${"budget:" + req.service}))`;
+    const reuse = paidRequest(req, async () => { throw new Error("unexpected paid call"); });
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      assert.deepEqual(await Promise.race([reuse, new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("receipt reuse waited for the budget lock")), 1500);
+      })]), { ...saved, reused:true });
+    } finally { clearTimeout(timer); }
+  });
+});
+
+test("a refused embedding connection records a retryable failed receipt", async t => {
+  const id = tag();
+  const saved = process.env.DASHSCOPE_API_KEY;
+  process.env.DASHSCOPE_API_KEY = "test-embedding";
+  t.mock.method(globalThis, "fetch", async () => {
+    throw new TypeError("fetch failed", {cause: Object.assign(new Error("connect failed"), {code: "ECONNREFUSED"})});
+  });
+  try {
+    await assert.rejects(ensureEmbeddings([{id, text: id}]), e => e instanceof ProviderRejectedError && e.retryable && e.status === null);
+    const [receipt] = await sql`SELECT status FROM receipts WHERE subject = ${`article:${id}`} AND purpose = 'embedding'`;
+    assert.equal(receipt?.status, "failed");
+  } finally {
+    if (saved === undefined) delete process.env.DASHSCOPE_API_KEY; else process.env.DASHSCOPE_API_KEY = saved;
   }
 });

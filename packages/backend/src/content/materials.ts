@@ -270,10 +270,18 @@ export async function upsertMaterial(m: MaterialInput, db: Db = sql): Promise<Ma
   return "begin" in db ? (db as typeof sql).begin(run) : run(db);
 }
 
-async function lockMaterial(db: Db, identityKey: string) {
-  const [existing] = await db<{ id: string; source_id: string; revision: number; content_hash: string | null; backfill: boolean; published_at: Date | null; publication_time: string | null; title: string; body_text: string | null; excerpt: string | null }[]>`
-    SELECT id, source_id, revision, content_hash, backfill, published_at, publication_time, title, body_text, excerpt
-    FROM articles WHERE identity_key = ${identityKey} FOR UPDATE`;
+type PresentationRow = {
+    revision: number; title: string; body_text: string | null; excerpt: string | null; content_hash: string | null;
+    body_html: string | null; cover: Record<string, any> | null; media: MediaItem[];
+    x_post: XPostData | null; x_article: Record<string, any> | null; participation_mode: string;
+  };
+
+async function lockMaterial(db: Db, identityKey: string, presentation: boolean) {
+  const [existing] = await db<(PresentationRow & { id: string; source_id: string; url: string; backfill: boolean; published_at: Date | null; publication_time: string | null })[]>`
+    SELECT a.id, a.source_id, a.url, a.revision, a.content_hash, a.backfill, a.published_at, a.publication_time,
+      a.title, a.body_text, a.excerpt, ${presentation ? db`a.body_html, a.cover, a.media, a.x_post, a.x_article`
+        : db`NULL AS body_html, NULL AS cover, NULL AS media, NULL AS x_post, NULL AS x_article`}, s.participation_mode
+    FROM articles a JOIN sources s ON s.id = a.source_id WHERE identity_key = ${identityKey} FOR UPDATE OF a`;
   return existing;
 }
 
@@ -290,7 +298,8 @@ async function upsertIn(db: Db, m: MaterialInput): Promise<MaterialResult> {
   // Most listing entries are already stored. Lock and reuse those rows without attempting an
   // insert of their body and raw payload on every collection. The unique key still arbitrates
   // concurrent first discoveries; after losing that insert, read and lock its winner.
-  let existing = await lockMaterial(db, identityKey);
+  const presentation = m.bodyHtml !== undefined || m.media !== undefined || m.xPost !== undefined;
+  let existing = await lockMaterial(db, identityKey, presentation);
   if (!existing) {
     const newId = m.id ?? newArticleId();
     const hash = contentHash({ title, bodyText: m.bodyText, excerpt: m.excerpt });
@@ -309,17 +318,17 @@ async function upsertIn(db: Db, m: MaterialInput): Promise<MaterialResult> {
                VALUES (${newId}, 1, ${hash}, ${title}, ${m.bodyText ?? null})`;
       await db`INSERT INTO article_discoveries (article_id, source_id, via, discovered_at)
                VALUES (${newId}, ${m.sourceId}, ${m.via}, ${discoveredAt}) ON CONFLICT DO NOTHING`;
-      await reconcileMaterialSource(db, newId, { sourceId: m.sourceId, author: m.author });
+      await reconcileMaterialSource(db, newId, { sourceId: m.sourceId, author: m.author }, { source_id: m.sourceId, url: m.url });
       return materialResult(newId, "created", t.backfill);
     }
-    existing = await lockMaterial(db, identityKey);
+    existing = await lockMaterial(db, identityKey, presentation);
   }
   await db`INSERT INTO article_discoveries (article_id, source_id, via, discovered_at)
            VALUES (${existing!.id}, ${m.sourceId}, ${m.via}, ${discoveredAt}) ON CONFLICT DO NOTHING`;
   const unchanged = materialResult(existing!.id, "unchanged", existing!.backfill);
   // Configuration may have gained a verified publisher since this same discovery channel last
   // saw the URL. Reconcile before accepting any of that channel's material changes.
-  const attribution = await reconcileMaterialSource(db, existing!.id, { sourceId: m.sourceId, author: m.author });
+  const attribution = await reconcileMaterialSource(db, existing!.id, { sourceId: m.sourceId, author: m.author }, existing!);
   if (attribution === "promoted") return materialResult(existing!.id, "promoted", existing!.backfill);
   if (attribution === "reattributed") return unchanged;
   // Another source listing the same material (an aggregator, a translated mirror, a hot signal) is a
@@ -341,7 +350,8 @@ async function upsertIn(db: Db, m: MaterialInput): Promise<MaterialResult> {
   const excerpt = m.excerpt ?? existing!.excerpt;
   const next = contentHash({ title, bodyText, excerpt });
   if (!time && existing!.content_hash === next) {
-    const updated = await updatePresentation(db, existing!.id, { html: m.bodyHtml, media: m.media, xPost: m.xPost ?? undefined });
+    if (!presentation) return unchanged;
+    const updated = await updatePresentation(db, existing!.id, { html: m.bodyHtml, media: m.media, xPost: m.xPost ?? undefined }, existing!);
     if (updated === "revised") {
       return materialResult(existing!.id, "revised", existing!.backfill);
     }
@@ -369,7 +379,7 @@ async function upsertIn(db: Db, m: MaterialInput): Promise<MaterialResult> {
   ));
   if (repeat) {
     if (editorialPolicy().reviewAnalysis && (m.bodyHtml !== undefined || m.media !== undefined || m.xPost !== undefined)) {
-      const updated = await updatePresentation(db, existing!.id, { html: m.bodyHtml, media: m.media, xPost: m.xPost ?? undefined });
+      const updated = await updatePresentation(db, existing!.id, { html: m.bodyHtml, media: m.media, xPost: m.xPost ?? undefined }, existing!);
       if (updated === "revised") return materialResult(existing!.id, "revised", existing!.backfill);
     }
     return unchanged;
@@ -393,15 +403,13 @@ export async function updatePresentation(
   db: Db,
   articleId: string,
   next: { html?: string | null; media?: MediaItem[]; xArticleHtml?: string; cover?: Record<string, any> | null; xPost?: XPostData | null },
+  locked?: PresentationRow,
 ): Promise<false | "updated" | "revised"> {
-  const [a] = await db<{
-    revision: number; title: string; body_text: string | null; excerpt: string | null; content_hash: string | null;
-    body_html: string | null; cover: Record<string, any> | null; media: MediaItem[];
-    x_post: XPostData | null; x_article: Record<string, any> | null; participation_mode: string;
-  }[]>`
+  if (Object.values(next).every(value => value == null)) return false;
+  const a = locked ?? (await db<PresentationRow[]>`
     SELECT a.revision, a.title, a.body_text, a.excerpt, a.content_hash, a.body_html, a.cover, a.media,
            a.x_post, a.x_article, s.participation_mode
-    FROM articles a JOIN sources s ON s.id = a.source_id WHERE a.id=${articleId} FOR UPDATE OF a`;
+    FROM articles a JOIN sources s ON s.id = a.source_id WHERE a.id=${articleId} FOR UPDATE OF a`)[0];
   if (!a) return false;
   const oldXHtml = typeof a.x_article?.html === "string" ? a.x_article.html : null;
   const html = next.html ?? a.body_html;

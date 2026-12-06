@@ -1,9 +1,9 @@
 // What the judging steps read about an article: loaded once per analysis and rendered per step.
+import { forEachConcurrent, HttpStatusError } from "../lib/http-fetch.ts";
 import sharp from "sharp";
 import { describePublicationTime } from "../sources/dates.ts";
 import { sourceFetchesBody } from "../sources/uses.ts";
 import { sql } from "../db.ts";
-import { HttpStatusError } from "../lib/http-fetch.ts";
 import { collapseWhitespace, htmlBlockText, mergeDistinctText, truncate } from "../lib/text.ts";
 import { produceImage, rasterImage, SVG_PASSTHROUGH_MAX_BYTES } from "../media/images.ts";
 import { editorialPolicy } from "../modules.ts";
@@ -162,10 +162,11 @@ function decodeDataImage(url: string): { body: Buffer; type: string } | null {
 /** Loads all displayable article images as bitmap thumbnails for vision compliance review. */
 export async function loadArticleImageParts(urls: readonly string[]): Promise<EditorialLoadedImages> {
   const unique = [...new Set(urls.filter(Boolean))];
-  if (!unique.length) return { parts: [], unverifiedCount: 0 };
+  if (unique.length > MAX_REVIEW_IMAGES) return { parts: [], unverifiedCount: unique.length };
   const parts: ContentPart[] = [];
-  let unverifiedCount = unique.length > MAX_REVIEW_IMAGES ? unique.length - MAX_REVIEW_IMAGES : 0;
-  for (const url of unique.slice(0, MAX_REVIEW_IMAGES)) {
+  let unverifiedCount = 0;
+  await forEachConcurrent(unique, 4, async (url, index) => {
+    if (unverifiedCount) { unverifiedCount++; return; }
     try {
       let body: Buffer;
       let type: string;
@@ -173,7 +174,7 @@ export async function loadArticleImageParts(urls: readonly string[]): Promise<Ed
         const decoded = decodeDataImage(url);
         if (!decoded) {
           unverifiedCount += 1;
-          continue;
+          return;
         }
         ({ body, type } = await rasterImage(decoded.body, decoded.type, "thumb"));
       } else {
@@ -184,14 +185,14 @@ export async function loadArticleImageParts(urls: readonly string[]): Promise<Ed
       }
       const part = await imagePart(body, type);
       if (part) {
-        parts.push(part);
+        parts[index] = part;
       } else {
         unverifiedCount += 1;
       }
     } catch (error) {
-      if (error instanceof HttpStatusError && (error.status === 404 || error.status === 410)) continue;
+      if (error instanceof HttpStatusError && (error.status === 404 || error.status === 410)) return;
       unverifiedCount += 1;
     }
-  }
-  return { parts, unverifiedCount };
+  });
+  return { parts: unverifiedCount ? [] : parts.filter(Boolean), unverifiedCount };
 }

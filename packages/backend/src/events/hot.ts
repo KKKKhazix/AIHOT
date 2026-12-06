@@ -182,87 +182,99 @@ export function heatIndex(heat: number): number {
   return Math.round(heat * 100) / 10; // one decimal on the 10× scale shown to readers
 }
 
+let nextPrune = 0;
+
 export async function computeHotRanking(at = new Date()): Promise<{ id: number; entries: number }> {
   const behind = behindSources(await sourceClocks(), at.getTime(), true);
   const rows = (await heatRows(at, behind)).filter((r) => Number(r.participants) >= MIN_PARTICIPANTS && Number(r.editorial_participants) >= 1);
-  rows.sort((a, b) => Number(b.heat) - Number(a.heat) || (b.latest_at?.getTime() ?? 0) - (a.latest_at?.getTime() ?? 0));
+  rows.sort((a, b) => Number(b.heat) - Number(a.heat) || (b.latest_at?.getTime() ?? 0) - (a.latest_at?.getTime() ?? 0) || Number(a.story_id) - Number(b.story_id));
 
   const entries: HotEntry[] = [];
-  for (const r of rows) {
-    if (entries.length >= 10) break;
-    const reports = await sql<Array<RepresentativeIdentity & { id: string; url: string; title: string; source_id: string; source_name: string; selected: boolean; score: number | null; at: Date; timeline_at: Date; body_mode: "full" | "summary"; fact_id: number }>>`
-      SELECT DISTINCT ON (p.article_id) p.article_id AS id, p.url, p.title, s.id AS source_id, s.name AS source_name, p.selected, p.score, p.timeline_at, p.body_mode,
+  for (let offset = 0; entries.length < 10 && offset < rows.length; offset += 10) {
+    const batch = rows.slice(offset, offset + 10);
+    const ids = batch.map(r => r.story_id);
+    const allReports = await sql<Array<RepresentativeIdentity & { story_id: number; id: string; url: string; title: string; source_id: string; source_name: string; selected: boolean; score: number | null; at: Date; timeline_at: Date; body_mode: "full" | "summary"; fact_id: number }>>`
+      SELECT DISTINCT ON (f.story_id, p.article_id) f.story_id, p.article_id AS id, p.url, p.title, s.id AS source_id, s.name AS source_name, p.selected, p.score, p.timeline_at, p.body_mode,
              f.id AS fact_id, ${REPRESENTATIVE_COLUMNS}, coalesce(p.published_at, p.discovered_at) AS at
       FROM facts f JOIN fact_articles fa ON fa.fact_id = f.id JOIN publications p ON p.article_id = fa.article_id
       JOIN sources s ON s.id = p.source_id
-      WHERE f.story_id = ${r.story_id} AND ${evidenceCondition()} AND ${listedCondition(at)}
-      ORDER BY p.article_id, (fa.role = 'primary') DESC, f.id`;
-    if (reports.length === 0) continue;
-    // The event is shown under its own title, linked to the fact most sources report: the launch,
-    // not the leak or teaser that came first. Between equally reported facts the earlier one stands,
-    // so a single high-scoring follow-up cannot take the link.
-    type Report = (typeof reports)[number];
-    const byFact = new Map<number, Report[]>();
-    for (const report of reports) byFact.set(report.fact_id, [...(byFact.get(report.fact_id) ?? []), report]);
-    const sourceCount = (list: Report[]) => new Set(list.map((report) => report.source_id)).size;
-    const firstSeen = (list: Report[]) => Math.min(...list.map((report) => report.timeline_at.getTime()));
-    const members = [...byFact.values()].sort((a, b) => sourceCount(b) - sourceCount(a) || firstSeen(a) - firstSeen(b) || a[0]!.fact_id - b[0]!.fact_id)[0]!;
-    const selected = members.filter((report) => report.selected);
-    const rep = pickRepresentative(selected.length ? selected : members);
-    const participants = await sql<{ source_id: string; name: string; kind: "editorial" | "signal"; tier: string; at: Date }[]>`
-      SELECT DISTINCT ON (cs.participant_key) s.id AS source_id, s.name, cs.kind, s.tier, cs.observed_at AS at
+      WHERE f.story_id = ANY(${ids}::bigint[]) AND ${evidenceCondition()} AND ${listedCondition(at)}
+      ORDER BY f.story_id, p.article_id, (fa.role = 'primary') DESC, f.id`;
+    const allParticipants = await sql<{ story_id: number; source_id: string; name: string; kind: "editorial" | "signal"; tier: string; at: Date }[]>`
+      SELECT DISTINCT ON (cs.story_id, cs.participant_key) cs.story_id, s.id AS source_id, s.name, cs.kind, s.tier, cs.observed_at AS at
       FROM ${currentSignals()} cs JOIN sources s ON s.id = cs.source_id
-      WHERE cs.story_id = ${r.story_id} AND cs.observed_at > ${at}::timestamptz - make_interval(hours => ${HEAT_WINDOW_HOURS}) AND cs.observed_at <= ${at}
-      ORDER BY cs.participant_key, (cs.kind = 'editorial') DESC, cs.observed_at DESC`;
-    // The reporting sources of the window, latest first (signal participants are counted separately).
-    const reporting = participants.filter((p) => p.kind === "editorial").sort((x, y) => y.at.getTime() - x.at.getTime());
-    const heat = heatIndex(Number(r.heat));
-    // The change against six hours before compares only participants whose sources were observed
-    // throughout; with none of the earlier ones observed there is no comparison.
-    const prevAll = heatIndex(Number(r.heat_prev));
-    const [cur, prev] = Number(r.uncomparable) > 0 ? [heatIndex(Number(r.heat_obs)), heatIndex(Number(r.heat_prev_obs))] : [heat, prevAll];
-    const pct = prev > 0 ? (cur - prev) / prev : null;
-    const firstAt = r.first_report_at ?? reports[0]!.at;
-    const isNew = at.getTime() - firstAt.getTime() < 6 * 3600 * 1000;
-    const surge = Number(r.recent6h) >= 3 && Number(r.recent6h) / Number(r.participants) >= 0.5;
-    const badges: HotEntry["badges"] = [];
-    if (surge) badges.push("surge");
-    if (isNew) badges.push("new");
-    if (!surge && pct !== null && pct > 0.15) badges.push("rising");
-    const sourceNames = [...new Set(reporting.map((x) => x.name))].slice(0, 8);
-    entries.push({
-      rank: entries.length + 1,
-      storyId: r.story_id,
-      storyPublicId: r.public_id,
-      title: r.title,
-      heat,
-      trend: prevAll <= 0 ? "new" : pct === null ? "unknown" : pct > 0.1 ? "up" : pct < -0.1 ? "down" : "flat",
-      trendPct: pct === null ? null : Math.round(pct * 1000) / 10,
-      badges,
-      participantCount: Number(r.participants),
-      sourceCount: Number(r.editorial_participants),
-      signalCount: Number(r.signal_participants),
-      reportCount: reports.length,
-      sourceNames,
-      latestAt: (r.latest_at ?? at).toISOString(),
-      firstReportAt: firstAt.toISOString(),
-      representativeItemId: rep.id,
-      representativeUrl: rep.url,
-      representativeSource: rep.source_name,
-      // Faces go to the 精选组 by tier, the most recently active first within a tier (ordered before the cap).
-      participants: participants
-        .sort((x, y) => Number(y.kind === "editorial") - Number(x.kind === "editorial") || tierRank(x.tier) - tierRank(y.tier) || y.at.getTime() - x.at.getTime())
-        .slice(0, 40).map(({ source_id, name, kind, tier }) => ({ sourceId: source_id, name, kind, tier })),
-    });
+      WHERE cs.story_id = ANY(${ids}::bigint[]) AND cs.observed_at > ${at}::timestamptz - make_interval(hours => ${HEAT_WINDOW_HOURS}) AND cs.observed_at <= ${at}
+      ORDER BY cs.story_id, cs.participant_key, (cs.kind = 'editorial') DESC, cs.observed_at DESC`;
+    for (const r of batch) {
+      if (entries.length >= 10) break;
+      const reports = allReports.filter(report => report.story_id === r.story_id);
+      if (reports.length === 0) continue;
+      // The event is shown under its own title, linked to the fact most sources report: the launch,
+      // not the leak or teaser that came first. Between equally reported facts the earlier one stands,
+      // so a single high-scoring follow-up cannot take the link.
+      type Report = (typeof reports)[number];
+      const byFact = new Map<number, Report[]>();
+      for (const report of reports) byFact.set(report.fact_id, [...(byFact.get(report.fact_id) ?? []), report]);
+      const sourceCount = (list: Report[]) => new Set(list.map((report) => report.source_id)).size;
+      const firstSeen = (list: Report[]) => Math.min(...list.map((report) => report.timeline_at.getTime()));
+      const members = [...byFact.values()].sort((a, b) => sourceCount(b) - sourceCount(a) || firstSeen(a) - firstSeen(b) || a[0]!.fact_id - b[0]!.fact_id)[0]!;
+      const selected = members.filter((report) => report.selected);
+      const rep = pickRepresentative(selected.length ? selected : members);
+      const participants = allParticipants.filter(p => p.story_id === r.story_id);
+      // The reporting sources of the window, latest first (signal participants are counted separately).
+      const reporting = participants.filter((p) => p.kind === "editorial").sort((x, y) => y.at.getTime() - x.at.getTime());
+      const heat = heatIndex(Number(r.heat));
+      // The change against six hours before compares only participants whose sources were observed
+      // throughout; with none of the earlier ones observed there is no comparison.
+      const prevAll = heatIndex(Number(r.heat_prev));
+      const [cur, prev] = Number(r.uncomparable) > 0 ? [heatIndex(Number(r.heat_obs)), heatIndex(Number(r.heat_prev_obs))] : [heat, prevAll];
+      const pct = prev > 0 ? (cur - prev) / prev : null;
+      const firstAt = r.first_report_at ?? reports[0]!.at;
+      const isNew = at.getTime() - firstAt.getTime() < 6 * 3600 * 1000;
+      const surge = Number(r.recent6h) >= 3 && Number(r.recent6h) / Number(r.participants) >= 0.5;
+      const badges: HotEntry["badges"] = [];
+      if (surge) badges.push("surge");
+      if (isNew) badges.push("new");
+      if (!surge && pct !== null && pct > 0.15) badges.push("rising");
+      const sourceNames = [...new Set(reporting.map((x) => x.name))].slice(0, 8);
+      entries.push({
+        rank: entries.length + 1,
+        storyId: r.story_id,
+        storyPublicId: r.public_id,
+        title: r.title,
+        heat,
+        trend: prevAll <= 0 ? "new" : pct === null ? "unknown" : pct > 0.1 ? "up" : pct < -0.1 ? "down" : "flat",
+        trendPct: pct === null ? null : Math.round(pct * 1000) / 10,
+        badges,
+        participantCount: Number(r.participants),
+        sourceCount: Number(r.editorial_participants),
+        signalCount: Number(r.signal_participants),
+        reportCount: reports.length,
+        sourceNames,
+        latestAt: (r.latest_at ?? at).toISOString(),
+        firstReportAt: firstAt.toISOString(),
+        representativeItemId: rep.id,
+        representativeUrl: rep.url,
+        representativeSource: rep.source_name,
+        // Faces go to the 精选组 by tier, the most recently active first within a tier (ordered before the cap).
+        participants: participants
+          .sort((x, y) => Number(y.kind === "editorial") - Number(x.kind === "editorial") || tierRank(x.tier) - tierRank(y.tier) || y.at.getTime() - x.at.getTime())
+          .slice(0, 40).map(({ source_id, name, kind, tier }) => ({ sourceId: source_id, name, kind, tier })),
+      });
+    }
   }
-  const [row] = await sql<{ id: number }[]>`
+  const [row] = await sql<{ id: number; changed: boolean }[]>`
+    WITH prior AS MATERIALIZED (SELECT entries FROM hot_rankings WHERE published ORDER BY computed_at DESC LIMIT 1)
     INSERT INTO hot_rankings (computed_at, rule_version, entries, evidence, published)
     VALUES (${at}, ${HOT_RULE_VERSION}, ${sql.json(entries as never)},
             ${sql.json({ windowHours: HEAT_WINDOW_HOURS, halfLifeHours: HALF_LIFE_HOURS, minParticipants: MIN_PARTICIPANTS, candidates: rows.length } as never)}, true)
-    RETURNING id`;
-  await notifyPublicCache("lists");
+    RETURNING id, entries IS DISTINCT FROM (SELECT entries FROM prior) AS changed`;
+  if (row!.changed) await notifyPublicCache("lists");
   // Keep a bounded history of rankings.
-  await sql`DELETE FROM hot_rankings WHERE computed_at < now() - interval '30 days'`;
+  if (Date.now() >= nextPrune) {
+    await sql`DELETE FROM hot_rankings WHERE computed_at < now() - interval '30 days'`;
+    nextPrune = Date.now() + 86_400_000;
+  }
   return { id: row!.id, entries: entries.length };
 }
 

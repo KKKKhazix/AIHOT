@@ -1,5 +1,6 @@
 // Jina Reader (r.jina.ai): browser-rendered page text. Paid per request, reached through the egress
 // proxy, always behind receipts and the per-minute/hour/day budget (any zero stops it).
+import { rejectConnectFailure } from "./llm.ts";
 import { randomUUID } from "node:crypto";
 import { credential } from "../config.ts";
 import { guardedFetch } from "../lib/http-fetch.ts";
@@ -51,6 +52,7 @@ export async function jinaRead(
         headers: { authorization: `Bearer ${key}`, "x-return-format": opts.format ?? "markdown", accept: "text/plain", ...tolerance, ...remove },
         timeoutMs: 60_000,
         maxBytes: 6 * 1024 * 1024,
+        beforeSendError: rejectConnectFailure,
       });
       const text = res.text();
       assertAccepted("jina", res.status, text);

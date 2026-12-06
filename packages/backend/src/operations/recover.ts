@@ -6,6 +6,7 @@
 // A primary already handed to a backup is retained for billing; only the backup may need recovery.
 import { audit, Conflict } from "../audit.ts";
 import { sql } from "../db.ts";
+import { invalidateEnglishIdleMark } from "../editorial/english.ts";
 import { resumeAfterRelease } from "../jobs/content.ts";
 import { sweepUngrouped } from "../jobs/events.ts";
 import { retryReleasedReceiptJobs } from "../jobs/queue.ts";
@@ -16,13 +17,15 @@ import { AUTO_RELEASE_NOTE, alreadyAutoReleased, awaitingRelease, markStalePendi
 const AUTO_RELEASE_AFTER_MS = 30 * 60_000;
 
 async function release(id: number, error: string, actor: string, note: string, billed: boolean | null, autoReleased = false) {
-  return sql.begin(async (tx) => {
+  const released = await sql.begin(async (tx) => {
     const receipt = await releaseUnknownReceipt(tx, id, error, { autoReleased });
     if (!receipt) return null;
     const requeued = await resumeAfterRelease(receipt, tx);
     await audit(actor, "receipt.release", `receipt:${id}`, note, { status: "unknown" }, { status: "failed", billed, requeued }, { db: tx });
     return { id, status: "failed", subject: receipt.subject, purpose: receipt.purpose, requeued };
   });
+  if (released) invalidateEnglishIdleMark();
+  return released;
 }
 
 /** Record verified billing, or explicitly unknown billing for an authorized manual recovery. */

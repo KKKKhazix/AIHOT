@@ -27,6 +27,7 @@ afterEach(async () => {
   config.baiduPushToken = null;
   installModules([]);
   await sql`DELETE FROM settings WHERE key = 'baidu-push.state'`;
+  await sql`DELETE FROM discovery_push_state WHERE key = 'baidu-push.state'`;
 });
 
 // 10:00, 11:00 and the next day 10:00 in Beijing.
@@ -203,4 +204,19 @@ test('the report goes first, then pages that answer lasting searches, then stori
   assert.ok(at(`/story/${olderStory}`) < at('/items/baidu-newer'));
   assert.ok(at('/items/baidu-newer') < at('/items/baidu-older'));
   assert.ok(at('/items/baidu-older') < at('/about-new'), 'any other page last');
+});
+
+test('legacy Baidu state supplies the inventory and quota until the next acknowledged push', async () => {
+  let paths = ['/p/legacy'];
+  pages(() => paths);
+  const { requests } = baidu(5);
+  await submitBaiduPush(DAY1_LATER);
+  await sql`WITH moved AS (DELETE FROM discovery_push_state WHERE key = 'baidu-push.state' RETURNING key, value)
+    INSERT INTO settings (key, value) SELECT key, value || '{"day":"2026-10-09","remain":2}' FROM moved`;
+  paths = [...paths, '/p/fresh-a', '/p/fresh-b'];
+  assert.equal((await submitBaiduPush(DAY1_LATER)).status, 'sent');
+  assert.deepEqual(requests, [[`${config.siteUrl}/p/fresh-a`, `${config.siteUrl}/p/fresh-b`]]);
+  assert.equal((await sql`SELECT 1 FROM settings WHERE key='baidu-push.state'`).length, 0);
+  await sql`INSERT INTO settings (key, value) VALUES ('baidu-push.state', '{"known":[],"day":"","remain":null}')`;
+  assert.equal((await submitBaiduPush(DAY1_LATER)).status, 'empty', 'the new copy takes precedence');
 });

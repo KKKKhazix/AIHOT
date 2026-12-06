@@ -249,11 +249,13 @@ interface Corpus {
   recentPubXor: bigint;
   pool: Map<string, PoolEntry>;
   poolXor: bigint;
-  blocked: Map<string, bigint>;
+  blockedArticles: Map<string, bigint>;
   blockedXor: bigint;
   allowedOriginals: Set<string>;
-  t1Sources: Map<string, bigint>;
-  t1Xor: bigint;
+  t1Sources: Set<string>;
+  blocked: Set<string>;
+  sourceCount: number;
+  sourceXor: bigint;
   enIndex: BitSlicedIndex;
   enBySlot: Array<EnglishEntry | undefined>;
   enByHash: Map<string, EnglishEntry>;
@@ -423,7 +425,7 @@ function toPubMeta(slot: number, r: PubRow, existingPool?: PoolEntry, pages?: Bu
     timelineAtMs: r.timeline_at.getTime(),
     sortAtMs: r.sort_at.getTime(),
     publishedOrDiscoveredMs: r.pub_or_disc.getTime(),
-    visibleAfterMs: r.visible_after ? r.visible_after.getTime() : -Infinity,
+    visibleAfterMs: r.visible_after?.getTime() ?? (r.selected ? Infinity : -Infinity),
     titleLower: r.title.toLowerCase(),
     titleZhHash: sha256(r.title),
     summaryZhHash: r.summary ? sha256(r.summary) : null,
@@ -597,28 +599,32 @@ async function loadAllBlocked(db: Db, c: Corpus): Promise<string[]> {
     next.set(r.article_id, sig);
     xor ^= sig;
     // Original restrictions and withdrawal can change independently while the row remains in this set.
-    if (c.blocked.get(r.article_id) !== sig) changedIds.push(r.article_id);
+    if (c.blockedArticles.get(r.article_id) !== sig) changedIds.push(r.article_id);
   }
-  for (const id of c.blocked.keys()) {
+  for (const id of c.blockedArticles.keys()) {
     if (!next.has(id)) changedIds.push(id);
   }
-  c.blocked = next;
+  c.blockedArticles = next;
   c.blockedXor = xor;
   return changedIds;
 }
 
-async function loadAllT1(db: Db, c: Corpus) {
-  const rows = await db<{ id: string; row_sig: string }[]>`
-    SELECT id, hashtextextended(id || ':' || xmin::text || ':' || ctid::text, 0)::text AS row_sig
-    FROM sources WHERE tier = 'T1'`;
+// Source restrictions and withdrawn original articles have independent identities.
+const relevantSource = sql`(tier = 'T1' OR participation_mode <> 'editorial')`;
+const sourceSignature = sql`hashtextextended(id || ':' || tier || ':' || participation_mode, 0)`;
+
+async function loadSourceScope(db: Db, c: Corpus) {
+  const rows = await db<{ id: string; tier: string; participation_mode: string; row_sig: string }[]>`
+    SELECT id, tier, participation_mode, ${sourceSignature}::text AS row_sig FROM sources WHERE ${relevantSource}`;
   c.t1Sources.clear();
-  let xor = 0n;
+  c.blocked.clear();
+  c.sourceCount = rows.length;
+  c.sourceXor = 0n;
   for (const r of rows) {
-    const sig = BigInt(r.row_sig);
-    c.t1Sources.set(r.id, sig);
-    xor ^= sig;
+    if (r.tier === "T1") c.t1Sources.add(r.id);
+    if (r.participation_mode !== "editorial") c.blocked.add(r.id);
+    c.sourceXor ^= BigInt(r.row_sig);
   }
-  c.t1Xor = xor;
 }
 
 function addEnglish(c: Corpus, r: EngRow & { en: string }, pages: BufferPages) {
@@ -731,11 +737,13 @@ function emptyCorpus(windowSince: Date): Corpus {
     recentPubXor: 0n,
     pool: new Map(),
     poolXor: 0n,
-    blocked: new Map(),
+    blockedArticles: new Map(),
     blockedXor: 0n,
     allowedOriginals: new Set(),
-    t1Sources: new Map(),
-    t1Xor: 0n,
+    t1Sources: new Set(),
+    blocked: new Set(),
+    sourceCount: 0,
+    sourceXor: 0n,
     enIndex: new BitSlicedIndex(512, 1024),
     enBySlot: [],
     enByHash: new Map(),
@@ -758,7 +766,7 @@ async function syncInSnapshot(tx: Db): Promise<Corpus> {
     const fresh = emptyCorpus(new Date(snapRow!.db_now.getTime() - 15 * 60_000));
     await loadAllPubsAndPool(tx, fresh);
     await loadAllBlocked(tx, fresh);
-    await loadAllT1(tx, fresh);
+    await loadSourceScope(tx, fresh);
     await loadAllEnglish(tx, fresh);
     fresh.snap = snap;
     corpus = fresh;
@@ -768,7 +776,7 @@ async function syncInSnapshot(tx: Db): Promise<Corpus> {
   const c = corpus;
   try {
     if (c.pubs.size > fullXorMaxPubs) {
-      // Production fast-path (~1 ms): fixed-anchor rolling 15-minute window tuple-XOR + max watermarks + blocked/T1 signatures.
+      // Production fast-path (~1 ms): fixed-anchor rolling 15-minute window tuple-XOR + max watermarks + article/source signatures.
       // Catches out-of-order transaction_timestamp() commits, same-microsecond updates, revocations, and raw withdrawals.
       const [wm] = await tx<{
         pub_max: Date | null;
@@ -776,8 +784,8 @@ async function syncInSnapshot(tx: Db): Promise<Corpus> {
         rpub_xor: string;
         blk_n: number;
         blk_xor: string;
-        t1_n: number;
-        t1_xor: string;
+        source_n: number;
+        source_xor: string;
         en_max: Date | null;
         ren_n: number;
         ren_xor: string;
@@ -788,8 +796,8 @@ async function syncInSnapshot(tx: Db): Promise<Corpus> {
           (SELECT coalesce(bit_xor(hashtextextended(article_id || ':' || xmin::text || ':' || ctid::text, 0)), 0)::text FROM publications WHERE updated_at >= ${c.windowSince}) AS rpub_xor,
           (SELECT count(*)::int FROM publications WHERE visibility = 'withdrawn' OR suppress_original) AS blk_n,
           (SELECT coalesce(bit_xor(hashtextextended(article_id || ':' || xmin::text || ':' || ctid::text, 0)), 0)::text FROM publications WHERE visibility = 'withdrawn' OR suppress_original) AS blk_xor,
-          (SELECT count(*)::int FROM sources WHERE tier = 'T1') AS t1_n,
-          (SELECT coalesce(bit_xor(hashtextextended(id || ':' || xmin::text || ':' || ctid::text, 0)), 0)::text FROM sources WHERE tier = 'T1') AS t1_xor,
+          (SELECT count(*)::int FROM sources WHERE ${relevantSource}) AS source_n,
+          (SELECT coalesce(bit_xor(${sourceSignature}), 0)::text FROM sources WHERE ${relevantSource}) AS source_xor,
           ${ENGLISH ? tx`(SELECT updated_at FROM english_copy WHERE en IS NOT NULL ORDER BY updated_at DESC LIMIT 1)` : tx`NULL::timestamptz`} AS en_max,
           ${ENGLISH ? tx`(SELECT count(*)::int FROM english_copy WHERE en IS NOT NULL AND updated_at >= ${c.windowSince})` : tx`0`} AS ren_n,
           ${ENGLISH ? tx`(SELECT coalesce(bit_xor(hashtextextended(zh_hash || ':' || xmin::text || ':' || ctid::text, 0)), 0)::text FROM english_copy WHERE en IS NOT NULL AND updated_at >= ${c.windowSince})` : tx`'0'`} AS ren_xor`;
@@ -798,8 +806,8 @@ async function syncInSnapshot(tx: Db): Promise<Corpus> {
       const enMaxIso = wm?.en_max ? wm.en_max.toISOString() : "";
       const rpubChanged = wm!.rpub_n !== c.recentPubSigs.size || BigInt(wm!.rpub_xor) !== c.recentPubXor;
       const pubMaxChanged = pubMaxIso !== c.pubMaxIso;
-      const blockedChanged = c.blocked.size !== wm!.blk_n || c.blockedXor !== BigInt(wm!.blk_xor);
-      const t1Changed = c.t1Sources.size !== wm!.t1_n || c.t1Xor !== BigInt(wm!.t1_xor);
+      const blockedChanged = c.blockedArticles.size !== wm!.blk_n || c.blockedXor !== BigInt(wm!.blk_xor);
+      const sourcesChanged = c.sourceCount !== wm!.source_n || c.sourceXor !== BigInt(wm!.source_xor);
 
       let reloadedAllPubs = false;
       const touchedPubIds = new Set<string>();
@@ -850,7 +858,7 @@ async function syncInSnapshot(tx: Db): Promise<Corpus> {
         c.pubMaxAt = wm.pub_max;
         c.pubMaxIso = pubMaxIso;
       }
-      if (t1Changed) await loadAllT1(tx, c);
+      if (sourcesChanged) await loadSourceScope(tx, c);
 
       if (ENGLISH) {
         const renChanged = wm!.ren_n !== c.recentEnSigs.size || BigInt(wm!.ren_xor) !== c.recentEnXor;
@@ -943,7 +951,7 @@ async function syncInSnapshot(tx: Db): Promise<Corpus> {
       pub_n: number; pub_xor: string;
       pool_n: number; pool_xor: string;
       blk_n: number; blk_xor: string;
-      t1_n: number; t1_xor: string;
+      source_n: number; source_xor: string;
       en_n: number; en_xor: string;
     }[]>`
       SELECT
@@ -953,15 +961,15 @@ async function syncInSnapshot(tx: Db): Promise<Corpus> {
         (SELECT coalesce(bit_xor(hashtextextended(article_id || ':' || xmin::text || ':' || ctid::text, 0)), 0)::text FROM pool_search) AS pool_xor,
         (SELECT count(*)::int FROM publications WHERE visibility = 'withdrawn' OR suppress_original) AS blk_n,
         (SELECT coalesce(bit_xor(hashtextextended(article_id || ':' || xmin::text || ':' || ctid::text, 0)), 0)::text FROM publications WHERE visibility = 'withdrawn' OR suppress_original) AS blk_xor,
-        (SELECT count(*)::int FROM sources WHERE tier = 'T1') AS t1_n,
-        (SELECT coalesce(bit_xor(hashtextextended(id || ':' || xmin::text || ':' || ctid::text, 0)), 0)::text FROM sources WHERE tier = 'T1') AS t1_xor,
+        (SELECT count(*)::int FROM sources WHERE ${relevantSource}) AS source_n,
+        (SELECT coalesce(bit_xor(${sourceSignature}), 0)::text FROM sources WHERE ${relevantSource}) AS source_xor,
         ${ENGLISH ? tx`(SELECT count(*)::int FROM english_copy WHERE en IS NOT NULL)` : tx`0`} AS en_n,
         ${ENGLISH ? tx`(SELECT coalesce(bit_xor(hashtextextended(zh_hash || ':' || xmin::text || ':' || ctid::text, 0)), 0)::text FROM english_copy WHERE en IS NOT NULL)` : tx`'0'`} AS en_xor`;
 
     const targetPubXor = BigInt(sigs!.pub_xor);
     const targetPoolXor = BigInt(sigs!.pool_xor);
     const targetBlkXor = BigInt(sigs!.blk_xor);
-    const targetT1Xor = BigInt(sigs!.t1_xor);
+    const targetSourceXor = BigInt(sigs!.source_xor);
     const targetEnXor = BigInt(sigs!.en_xor);
 
     let pubsTouched = false;
@@ -979,9 +987,9 @@ async function syncInSnapshot(tx: Db): Promise<Corpus> {
       pubsTouched = true;
     }
 
-    const blockedChanged = c.blocked.size !== sigs!.blk_n || c.blockedXor !== targetBlkXor;
+    const blockedChanged = c.blockedArticles.size !== sigs!.blk_n || c.blockedXor !== targetBlkXor;
     if (blockedChanged) await loadAllBlocked(tx, c);
-    if (c.t1Sources.size !== sigs!.t1_n || c.t1Xor !== targetT1Xor) await loadAllT1(tx, c);
+    if (c.sourceCount !== sigs!.source_n || c.sourceXor !== targetSourceXor) await loadSourceScope(tx, c);
 
     if (ENGLISH) {
       if (c.enByHash.size !== sigs!.en_n || c.enXor !== targetEnXor) {
@@ -1098,9 +1106,13 @@ function candidatePubs(c: Corpus, compiled: readonly TermCheck[], entityTag: str
     }
   }
 
+  return pubsFromMask(c, finalMask);
+}
+
+function pubsFromMask(c: Corpus, mask: Uint32Array): PubMeta[] {
   const out: PubMeta[] = [];
-  for (let w = 0; w < docWords; w++) {
-    let bits = finalMask[w]!;
+  for (let w = 0; w < mask.length; w++) {
+    let bits = mask[w]!;
     while (bits !== 0) {
       const tz = 31 - Math.clz32(bits & -bits);
       const slot = (w << 5) + tz;
@@ -1131,6 +1143,29 @@ function isListedAt(pub: PubMeta, nowMs: number): boolean {
 
 function isSeatedAt(pub: PubMeta, nowMs: number): boolean {
   return pub.visibility === "public" && pub.selected && pub.seat && pub.visibleAfterMs <= nowMs;
+}
+
+/** Listed reports whose own search text contains all terms, newest first. */
+export async function searchListedBySubstrings(
+  db: Db, opts: { tokens: readonly string[]; compactKey?: string; now?: Date; limit?: number },
+): Promise<string[]> {
+  const tokens = opts.tokens.filter(Boolean).map(token => Buffer.from(token.toLowerCase()));
+  if (!tokens.length || (opts.limit !== undefined && opts.limit <= 0)) return [];
+  const nowMs = opts.now?.getTime() ?? Date.now();
+  const c = await syncCorpus(db);
+  const mask = new Uint32Array(c.docIndex.activeWords());
+  const rows = tokens.flatMap(token => c.docIndex.rowsForTerm(token));
+  c.docIndex.matchRows(rows, mask.length, mask);
+
+  // Include the typographic hyphens accepted in linked names as well as ASCII separators.
+  const compact = (text: string) => text.replace(/[\s._\u2010-\u2013-]+/g, "");
+  const key = opts.compactKey?.toLowerCase();
+  return pubsFromMask(c, mask)
+    .filter(pub => isListedAt(pub, nowMs) && !c.blocked.has(pub.sourceId)
+      && tokens.every(token => pub.searchTextBuf.includes(token))
+      && (!key || compact(pub.searchTextBuf.toString("utf8")).includes(key)))
+    .sort((a, b) => b.timelineAtMs - a.timelineAtMs || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0))
+    .slice(0, opts.limit ?? 2000).map(pub => pub.id);
 }
 
 export async function searchPoolIds(

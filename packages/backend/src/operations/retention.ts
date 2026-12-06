@@ -5,7 +5,10 @@
 import { readdir, stat, unlink } from "node:fs/promises";
 import path from "node:path";
 import { config } from "../config.ts";
-import { sql } from "../db.ts";
+import { inBatches, sql } from "../db.ts";
+import { pruneStoryHeatHourly } from "../events/hot.ts";
+import { pruneGroupingDecisions } from "../events/related.ts";
+import { compactSentDeliveryPayloads } from "../notify/deliver.ts";
 import { READING_DAYS, RECALL_DAYS } from "../events/recall.ts";
 import { expireFeedbackBans, feedbackScreenshotsDir, pruneFeedbackSubmissionState, screenshotsForwarded } from "./feedback.ts";
 import { serverModules } from "../modules.ts";
@@ -16,8 +19,8 @@ import { pruneCompletedReceiptResponses } from "../providers/receipts.ts";
 const DAY_MS = 86_400_000;
 /** Proxied images and share cards are derived disk caches behind the CDN; older items rebuild on demand. */
 const DERIVED_CACHE_DAYS = 7;
-/** Settled receipts keep raw provider payloads for two months of review before compacting to a marker. */
-const RECEIPT_PAYLOAD_DAYS = 60;
+/** Settled receipts keep raw provider payloads for a month of review before compacting to a marker. */
+const RECEIPT_PAYLOAD_DAYS = 30;
 
 /** Removes files under `dir` last written more than `maxAgeMs` ago. */
 async function removeOlderThan(dir: string, maxAgeMs: number, now: number): Promise<number> {
@@ -41,7 +44,7 @@ async function removeOlderThan(dir: string, maxAgeMs: number, now: number): Prom
   return removed;
 }
 
-export async function dailyRetention(now = new Date()) {
+export async function pruneOperationalData(now: Date) {
   // The modules' periods first (their aggregates before their deletions, as the engine's).
   const modules: Record<string, unknown> = {};
   for (const m of serverModules()) if (m.retention) Object.assign(modules, await m.retention(now));
@@ -49,8 +52,21 @@ export async function dailyRetention(now = new Date()) {
   const expiredFeedbackBans = await sql.begin(tx => expireFeedbackBans(tx, now));
   const expiredFeedbackState = await pruneFeedbackSubmissionState(now);
   // Scheduled-task history: 30 days (failures 90) is enough for the runs view.
-  const runs = await sql`DELETE FROM job_runs WHERE started_at < ${new Date(now.getTime() - 30 * DAY_MS)} AND (status IS DISTINCT FROM 'failed' OR started_at < ${new Date(now.getTime() - 90 * DAY_MS)})`;
   const monthMs = 30 * DAY_MS;
+  const monthAgo = new Date(+now - monthMs);
+  const quarterAgo = new Date(+now - 90 * DAY_MS);
+  const deletedJobRuns = await inBatches(5000, limit => sql`DELETE FROM job_runs WHERE id IN (
+    SELECT id FROM job_runs WHERE status <> 'running' AND started_at < ${monthAgo}
+      AND (status <> 'failed' OR started_at < ${quarterAgo}) LIMIT ${limit} FOR UPDATE)`);
+  const deletedFetchRuns = await inBatches(5000, limit => sql`DELETE FROM fetch_runs WHERE id IN (
+    SELECT f.id FROM fetch_runs f WHERE f.status <> 'running' AND f.started_at < ${quarterAgo}
+      AND EXISTS (SELECT 1 FROM fetch_runs newer WHERE newer.source_id = f.source_id
+        AND (newer.started_at, newer.id) > (f.started_at, f.id)) LIMIT ${limit} FOR UPDATE OF f)`);
+  const deletedIngestEvents = await inBatches(5000, limit => sql`DELETE FROM ingest_events WHERE id IN (
+    SELECT id FROM ingest_events WHERE created_at < ${quarterAgo} LIMIT ${limit} FOR UPDATE)`);
+  const deletedStoryHeat = await pruneStoryHeatHourly(monthAgo);
+  const deletedGroupingDecisions = await pruneGroupingDecisions(quarterAgo);
+  const compactedDeliveryPayloads = await compactSentDeliveryPayloads(new Date(+now - 60 * DAY_MS));
   const derivedCacheMs = DERIVED_CACHE_DAYS * DAY_MS;
   // Events the hub took (notify/agent.ts): their readers look back a day (handoff counts) or a week (Token
   // 羊毛's effectiveness). Undelivered ones stay for their retries. An agent-only problem still open after
@@ -72,7 +88,12 @@ export async function dailyRetention(now = new Date()) {
     deletedLeases: leases.count,
     expiredFeedbackBans,
     expiredFeedbackState,
-    deletedJobRuns: runs.count,
+    deletedJobRuns,
+    deletedFetchRuns,
+    deletedIngestEvents,
+    deletedStoryHeat,
+    deletedGroupingDecisions,
+    compactedDeliveryPayloads,
     deletedAgentEvents,
     deletedScreenshots,
     prunedCache,

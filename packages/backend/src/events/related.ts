@@ -3,7 +3,7 @@
 // A judgement counts for the story its fact is in now, as links are made, so a story merge carries it along.
 // Which judgement ties a report to another story is written once here, for making links
 // (consolidate.ts linkRelatedStories) and for reading them.
-import { sql } from "../db.ts";
+import { inBatches, sql } from "../db.ts";
 import { latestCompositeCondition, storyReportCondition } from "../publication/scope.ts";
 import { TIE_MIN_CONFIDENCE, TIE_RELATIONS } from "./relate.ts";
 
@@ -20,10 +20,15 @@ export function latestJudgements(scope: Fragment) {
     WHERE d.verdict <> 'kept' AND ${scope} ORDER BY d.article_id, d.id DESC`;
 }
 
+const bridgeVerdicts = sql`('same-fact', 'same-card', 'same-url', 'new-fact-in-story', 'new-story')`;
+
+function firmCandidate(c: Fragment) {
+  return sql`${c}->>'relation' IN ${sql(TIE_RELATIONS)} AND (${c}->>'confidence')::numeric >= ${TIE_MIN_CONFIDENCE}`;
+}
+
 /** Judgement `d` firmly tied its report to candidate `c`, one of `d.candidates` (relate.ts firmlyTied). */
 export function firmTie(d: Fragment, c: Fragment) {
-  return sql`${d}.verdict IN ('same-fact', 'same-card', 'same-url', 'new-fact-in-story', 'new-story')
-    AND ${c}->>'relation' IN ${sql(TIE_RELATIONS)} AND (${c}->>'confidence')::numeric >= ${TIE_MIN_CONFIDENCE}`;
+  return sql`${d}.verdict IN ${bridgeVerdicts} AND ${firmCandidate(c)}`;
 }
 
 /** One row per known bridge report, with its current validity. Missing history proves no revocation. */
@@ -46,4 +51,23 @@ export function relatedEvidence(story: Fragment, other: Fragment, now: Date) {
     LEFT JOIN publications p ON p.article_id = j.article_id LEFT JOIN sources s ON s.id = p.source_id
     GROUP BY j.article_id
   )`;
+}
+
+// Retain both generations of tie judgements. For a report with a bridge, its latest
+// non-kept judgement also matters: deleting a revocation would make the old link valid again.
+function hasBridge(d: Fragment) {
+  return sql`${d}.verdict IN ${bridgeVerdicts} AND EXISTS (
+    SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(${d}.candidates) = 'array' THEN ${d}.candidates END) c
+    WHERE (${firmCandidate(sql`c`)}) OR (c->>'relation' IN ('same-event', 'same-product', 'same-company')
+      AND coalesce((c->>'confidence')::double precision, 0) >= 0.72))`;
+}
+
+export function pruneGroupingDecisions(before: Date): Promise<number> {
+  return inBatches(5000, limit => sql`DELETE FROM grouping_decisions WHERE ctid IN (
+    SELECT d.ctid FROM grouping_decisions d WHERE d.created_at < ${before}
+      AND NOT (${hasBridge(sql`d`)})
+      AND (d.verdict = 'kept'
+        OR EXISTS (SELECT 1 FROM grouping_decisions n WHERE n.article_id = d.article_id AND n.id > d.id AND n.verdict <> 'kept')
+        OR NOT EXISTS (SELECT 1 FROM grouping_decisions b WHERE b.article_id = d.article_id AND b.id < d.id AND ${hasBridge(sql`b`)}))
+    LIMIT ${limit} FOR UPDATE OF d)`);
 }

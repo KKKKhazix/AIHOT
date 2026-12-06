@@ -2,7 +2,7 @@
 // Each participant counts once per window (repeat collection does not add heat), decays with a
 // 24-hour half-life, and the source time (not collection time) places evidence in the window.
 import { COMMUNITY_FEEDS } from "@aihot/site";
-import { sql, type Db } from "../db.ts";
+import { inBatches, sql, type Db } from "../db.ts";
 import { notifyPublicCache } from "../lib/cache-notify.ts";
 import { pickRepresentative, REPRESENTATIVE_COLUMNS, type RepresentativeIdentity } from "../publication/representative.ts";
 import { evidenceCondition, listedCondition } from "../publication/scope.ts";
@@ -347,4 +347,9 @@ export async function heatSeries(storyId: number, now = new Date(), days = 7): P
     return { hour: new Date(hour), heat: heatIndex(heat), participants };
   });
   return series.some((p) => p.heat > 0) ? series : [];
+}
+
+export function pruneStoryHeatHourly(before: Date): Promise<number> {
+  return inBatches(5000, limit => sql`DELETE FROM story_heat_hourly WHERE ctid IN (
+    SELECT ctid FROM story_heat_hourly WHERE hour < ${before} LIMIT ${limit} FOR UPDATE)`);
 }

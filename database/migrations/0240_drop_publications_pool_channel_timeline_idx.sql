@@ -1,0 +1,1 @@
+DROP INDEX CONCURRENTLY IF EXISTS publications_pool_channel_timeline_idx;

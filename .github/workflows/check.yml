@@ -12,8 +12,10 @@ on:
 permissions:
   contents: read
 
+# main does not ask for a branch that is up to date: each merge is checked once more on main. That check is grouped by
+# its commit, so the next merge does not cancel it and a failure stays with the merge that caused it.
 concurrency:
-  group: check-${{ github.event.pull_request.number || github.ref }}
+  group: check-${{ github.event.pull_request.number || (github.event_name == 'push' && github.sha) || github.ref }}
   cancel-in-progress: true
 
 jobs:

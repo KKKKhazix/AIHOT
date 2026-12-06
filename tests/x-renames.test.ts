@@ -1,6 +1,6 @@
 // An X account renamed under us: a search by the old handle finds nothing and still succeeds, so the
-// account only looks quiet. Accounts quiet for a day are looked up by their newest stored post; a new
-// author handle replaces the old one in the source, and the posts since that post are read at once.
+// account only looks quiet. Accounts quiet for three days are looked up by their newest stored post;
+// a new author handle replaces the old one in the source, and the posts since that post are read at once.
 import { Reply, stub, tag } from "./setup.ts";
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
@@ -65,20 +65,22 @@ async function accounts() {
   await sql`DELETE FROM articles WHERE source_id LIKE 'test-xr-%'`;
   await sql`DELETE FROM sources WHERE id LIKE 'test-xr-%'`;
   const T = tag();
-  const base = BigInt(Date.now() - 3 * DAY - 1288834974657) << 22n;
+  const base = BigInt(Date.now() - 4 * DAY - 1288834974657) << 22n;
   const tid = (n: number) => String(base + BigInt(n));
   const h = (name: string) => `${name}${T}`.slice(0, 15);
   const post = (n: number, ageDays: number, now: string | null) => ({ n, ageDays, now });
   const all = {
-    aa_private: { query: `from:${h("private")} -filter:replies`, name: "Private account", posts: [post(54, 3, "private"), post(55, 4, null)] },
-    renamed: { query: `from:${h("olda")} -filter:replies`, name: `X：A (@${h("olda")})`, posts: [post(1, 3, h("newa"))] },
-    keywords: { query: `from:${h("oldf")} -filter:replies (Grok OR xAI)`, name: `X：F (@${h("oldf")})`, posts: [post(2, 3, h("newf"))] },
+    aa_private: { query: `from:${h("private")} -filter:replies`, name: "Private account", posts: [post(54, 4, "private"), post(55, 5, null)] },
+    renamed: { query: `from:${h("olda")} -filter:replies`, name: `X：A (@${h("olda")})`, posts: [post(1, 4, h("newa"))] },
+    keywords: { query: `from:${h("oldf")} -filter:replies (Grok OR xAI)`, name: `X：F (@${h("oldf")})`, posts: [post(2, 4, h("newf"))] },
     // The newest post was deleted; an older one still names the account.
-    olderpost: { query: `from:${h("oldg")} -filter:replies`, name: `X：G (@${h("oldg")})`, posts: [post(7, 3, null), post(8, 5, h("newg"))] },
-    recased: { query: `from:${h("caseb")} -filter:replies`, name: `X：B (@${h("caseb")})`, posts: [post(3, 3, h("caseb").toUpperCase())] },
+    olderpost: { query: `from:${h("oldg")} -filter:replies`, name: `X：G (@${h("oldg")})`, posts: [post(7, 4, null), post(8, 6, h("newg"))] },
+    recased: { query: `from:${h("caseb")} -filter:replies`, name: `X：B (@${h("caseb")})`, posts: [post(3, 4, h("caseb").toUpperCase())] },
     active: { query: `from:${h("livec")} -filter:replies`, name: `X：C (@${h("livec")})`, posts: [post(4, 0.1, h("newc"))] },
-    deleted: { query: `from:${h("gone")} -filter:replies`, name: `X：D (@${h("gone")})`, posts: [post(5, 3, null), post(51, 4, null), post(52, 5, null), post(53, 6, null)] },
-    paused: { query: `from:${h("pause")} -filter:replies`, name: `X：E (@${h("pause")})`, posts: [post(6, 3, h("newe"))] },
+    // Quiet under three days: skipped to avoid paying daily lookups for normal lulls.
+    recent: { query: `from:${h("lullr")} -filter:replies`, name: `X：R (@${h("lullr")})`, posts: [post(9, 2, h("newr"))] },
+    deleted: { query: `from:${h("gone")} -filter:replies`, name: `X：D (@${h("gone")})`, posts: [post(5, 4, null), post(51, 5, null), post(52, 6, null), post(53, 7, null)] },
+    paused: { query: `from:${h("pause")} -filter:replies`, name: `X：E (@${h("pause")})`, posts: [post(6, 4, h("newe"))] },
   };
   type Key = keyof typeof all;
   const id = (k: Key) => `test-xr-${k}-${T}`;
@@ -144,13 +146,14 @@ test("a quiet account under a new handle is followed, and its posts since the ne
 test("accounts that still post, keep their handle in another case, lost their posts or are paused stay as they are", async () => {
   const { all, tid, source, newest } = await accounts();
   await followXRenames({ pauseMs: 0 });
-  for (const k of ["recased", "active", "deleted", "paused"] as const) {
+  for (const k of ["recased", "active", "recent", "deleted", "paused"] as const) {
     const s = await source(k);
     assert.deepEqual([s.config.query, s.name], [all[k].query, all[k].name], k);
   }
   assert.ok(lookups.includes(newest("recased")), "quiet accounts are looked up");
   assert.deepEqual(all.deleted.posts.map((p) => lookups.filter((l) => l === tid(p.n)).length), [1, 1, 1, 0], "the three newest stored posts at most");
   assert.ok(!lookups.includes(newest("active")), "an account with a post in the last day proves its handle");
+  assert.ok(!lookups.includes(newest("recent")), "an account quiet under three days is not looked up yet");
   assert.ok(!lookups.includes(newest("paused")), "paused accounts are not looked up");
 });
 

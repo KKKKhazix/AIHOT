@@ -57,8 +57,8 @@ const ENGINE_SCHEDULES: Scheduled[] = [
   { name: "reports.source-health", cron: "0 9 * * 1", missed: "once", run: () => sourceHealthWeekly() },
   { name: "sources.schedule", cron: "* * * * *", run: () => scheduleDueSources(), when: collectionEnabled },
   { name: "sources.adapt-intervals", cron: "20 4 * * *", missed: "once", run: adaptIntervals, when: collectionEnabled },
-  // X accounts quiet for a day: a renamed one is followed to its new handle (SocialData, paid per lookup).
-  { name: "sources.x-renames", cron: "50 4 * * *", missed: "once", run: () => followXRenames(), when: collectionEnabled },
+  // X accounts quiet for three days: checked weekly so a renamed one is followed to its new handle (SocialData, paid per lookup).
+  { name: "sources.x-renames", cron: "50 4 * * 1", missed: "once", run: () => followXRenames(), when: collectionEnabled },
   // Icons are read from the sources' own sites, so they stop with collection.
   { name: "sources.icons", cron: "40 4 * * *", missed: "once", run: () => refreshSourceIcons(), when: collectionEnabled },
   // WeChat official accounts through Dajiala (paid), each once per its interval; only with its key.

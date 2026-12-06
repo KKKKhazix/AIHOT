@@ -46,7 +46,7 @@ function sources(dir: string, kind = /\.tsx?$/): Array<{ file: string; text: str
 /** Module specifiers a file imports (static, dynamic and type imports). */
 const specifiers = (text: string) => [...text.matchAll(/\b(?:from|import)\s*\(?\s*["']([^"']+)["']/g)].map((m) => m[1]!);
 
-test("browser suites run in the web checks before the parallel backend tests", () => {
+test("browser suites run in the web checks, isolated from the backend tests", () => {
   const misplaced = sourceFiles("*.test.ts").filter(file =>
     /^(?:modules\/[^/]+\/)?tests\//.test(file)
     && /\b(?:chromium|firefox|webkit)\.launch\s*\(/.test(readFileSync(path.join(ROOT, file), "utf8")));

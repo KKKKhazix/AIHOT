@@ -82,7 +82,7 @@ export function registerSite(app: FastifyInstance) {
     return reply
       .header("Content-Type", "text/markdown; charset=utf-8")
       .header("Content-Disposition", `attachment; filename="${md.filename}"`)
-      .header("Cache-Control", "public, max-age=300, s-maxage=300")
+      .header("Cache-Control", "public, max-age=300, s-maxage=3600, must-revalidate")
       .header("X-Robots-Tag", "noindex")
       .header("Link", `<${itemUrl(id)}>; rel="canonical"`)
       .send(md.body);
@@ -128,7 +128,11 @@ function registerReading(app: FastifyInstance, lang: Locale, base: string) {
     if (!ARTICLE_ID_PATTERN.test(id)) return sendProblem(req, reply, { status: 404, code: "not_found", detail: "item not found" });
     const result = await loadItemDetail(id, en ? "original" : "zh");
     if (result.kind === "not_found") return sendProblem(req, reply, { status: 404, code: "not_found", detail: "item not found", cacheControl: "public, max-age=60" });
-    return send(req, reply, result.item, english.itemDetail, { etagPrefix: "item", cacheControl: "public, max-age=60, s-maxage=60" });
+    const ageMs = Date.now() - Date.parse(result.item.timelineAt ?? result.item.publishedAt ?? "");
+    const cacheControl = Number.isFinite(ageMs) && ageMs >= 24 * 3600_000
+      ? "public, max-age=300, s-maxage=3600, must-revalidate"
+      : "public, max-age=60, s-maxage=300, must-revalidate";
+    return send(req, reply, result.item, english.itemDetail, { etagPrefix: "item", cacheControl });
   }));
 
   if (!en) {
@@ -137,7 +141,11 @@ function registerReading(app: FastifyInstance, lang: Locale, base: string) {
       if (!ARTICLE_ID_PATTERN.test(id)) return sendProblem(req, reply, { status: 404, code: "not_found", detail: "item not found" });
       const result = await loadItemDetail(id, "original");
       if (result.kind === "not_found") return sendProblem(req, reply, { status: 404, code: "not_found", detail: "item not found", cacheControl: "public, max-age=60" });
-      return sendJsonWithEtag(req, reply, result.item, { etagPrefix: "item-original", cacheControl: "public, max-age=60, s-maxage=60" });
+      const ageMs = Date.now() - Date.parse(result.item.timelineAt ?? result.item.publishedAt ?? "");
+      const cacheControl = Number.isFinite(ageMs) && ageMs >= 24 * 3600_000
+        ? "public, max-age=300, s-maxage=3600, must-revalidate"
+        : "public, max-age=60, s-maxage=300, must-revalidate";
+      return sendJsonWithEtag(req, reply, result.item, { etagPrefix: "item-original", cacheControl });
     }));
   }
 
@@ -235,6 +243,10 @@ function registerReading(app: FastifyInstance, lang: Locale, base: string) {
     }
     const data = await loadReport(kind, key);
     if (!data) return sendProblem(req, reply, { status: 404, code: "not_found", detail: "report not found", cacheControl: "public, max-age=60" });
-    return send(req, reply, data, english.report, { etagPrefix: "report", cacheControl: "public, max-age=120, s-maxage=120" });
+    const ageMs = Date.now() - Date.parse(data.generatedAt ?? "");
+    const cacheControl = Number.isFinite(ageMs) && ageMs >= 24 * 3600_000
+      ? "public, max-age=300, s-maxage=3600, must-revalidate"
+      : "public, max-age=120, s-maxage=300, must-revalidate";
+    return send(req, reply, data, english.report, { etagPrefix: "report", cacheControl });
   }));
 }

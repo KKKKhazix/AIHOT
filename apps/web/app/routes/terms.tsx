@@ -12,7 +12,7 @@ export const handle: Screen = { tab: "me" };
 const TERMS = prepareCopy(copy);
 
 export function headers() {
-  return edgeTtl(300);
+  return edgeTtl(1800);
 }
 
 export function meta() {

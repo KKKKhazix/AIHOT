@@ -63,7 +63,7 @@ const useTag = TAG?.useValue ?? (() => null);
 export async function loader({ request }: Route.LoaderArgs) {
   // Only whether the api answers, within three seconds.
   const healthy = await apiGet("/api/health", { signal: AbortSignal.any([request.signal, AbortSignal.timeout(3000)]) }).then(() => true, () => false);
-  return cachedPage(300, {
+  return cachedPage(healthy ? 1800 : 60, {
     healthy,
     // The examples show the configured public address, the same on the server and in the browser.
     base: siteUrl(),

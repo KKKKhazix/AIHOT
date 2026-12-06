@@ -29,6 +29,7 @@ export const { clientLoader, shouldRevalidate } = pageReuse<typeof loader>();
 const ALL_TITLE = L(subjectAfter("全部", "动态"), `All ${SITE.subject} News`);
 
 export async function loader({ request }: Route.LoaderArgs) {
+  const upstream = new Headers();
   const url = new URL(request.url);
   const locale = localeOf(pagePathname(request));
   const q = url.searchParams.get("q")?.trim().slice(0, 200) || null;
@@ -38,11 +39,11 @@ export async function loader({ request }: Route.LoaderArgs) {
   const data = await loadOr404<PoolResponse>(
     listPath(apiIn("/pool", locale), { ...filterParams(readFilters(url.searchParams)), q, tab, page: page > 1 ? page : null }),
     // The busy page keeps the search, so it can be tried again as it was.
-    { signal: request.signal, busyRedirect: localizePath(`/all/search-busy${url.search}`, locale) },
+    { responseHeaders: upstream, signal: request.signal, busyRedirect: localizePath(`/all/search-busy${url.search}`, locale) },
   );
   // Past the last page of what there is: the last page, with the same search and filters.
   if (data.total > 0 && data.page > data.pageCount) throw redirect(localizePath(pageHref(url.searchParams, data.pageCount), locale));
-  return cachedPage(60, { data });
+  return cachedPage(60, { data }, upstream);
 }
 
 export function meta({ loaderData, location }: Route.MetaArgs) {

@@ -11,6 +11,7 @@ export function selectContentEncoding(header: string | string[] | undefined): Pr
   if (!raw) return null;
   let brQ = -1;
   let gzipQ = -1;
+  let identityQ = -1;
   let starQ = -1;
   for (const part of raw.split(",")) {
     const trimmed = part.trim();
@@ -27,10 +28,12 @@ export function selectContentEncoding(header: string | string[] | undefined): Pr
     }
     if (token === "br") brQ = q;
     else if (token === "gzip") gzipQ = q;
+    else if (token === "identity") identityQ = q;
     else if (token === "*") starQ = q;
   }
   const br = brQ >= 0 ? brQ : starQ > 0 ? starQ : 0;
   const gzip = gzipQ >= 0 ? gzipQ : starQ > 0 ? starQ : 0;
+  if (identityQ > Math.max(br, gzip)) return null;
   if (br > 0 && br >= gzip) return "br";
   if (gzip > 0) return "gzip";
   return null;
@@ -127,11 +130,11 @@ export function rewriteCacheControl(lifetime: ParsedCacheLifetime, nowMs: number
   return out;
 }
 
-const LIST_AND_STORY_PATH = /^\/(?:en\/)?(?:$|_\.data$|en\.data$|all(?:\/|\.data|$)|hot(?:\/|\.data|$)|story\/|topics(?:\/|\.data|$)|feed|sitemap)/;
-const LIST_AND_STORY_API = /^\/api\/(?:v1|site)\/(?:en\/)?(?:items|timeline|pool|hot|stories|topics|selected|search-suggestions|stats|agent)(?:\/|$)/;
+const LIST_AND_STORY_PATH = /^\/(?:en(?:\.data)?$|_\.data$|(?:en\/)?(?:$|all(?:\/|\.data|$)|hot(?:\/|\.data|$)|story\/|topics(?:\/|\.data|$)|feed|sitemap))/;
+const LIST_AND_STORY_API = /^\/api\/(?:v1|site)\/(?:en\/)?(?:items|timeline|pool|hot(?:-topics)?|stories|groups|topics|selected|search[-/]suggestions|stats|agent\/(?:latest|search|hot|stories))(?:\/|$)/;
 const REPORT_PATH = /^\/(?:en\/)?(?:daily|weekly|monthly|feed\/(?:daily|weekly|monthly)|sitemap)(?:\/|\.data|\.xml|$)/;
-const REPORT_API = /^\/api\/(?:v1|site)\/(?:en\/)?(?:dailies|weeklies|monthlies|reports)(?:\/|$)/;
-const STORY_OR_FULL_FEED = /^\/(?:en\/)?(?:story\/|feed\/full|sitemap)|^\/api\/(?:v1|site)\/(?:en\/)?stories(?:\/|$)/;
+const REPORT_API = /^\/api\/(?:v1|site)\/(?:en\/)?(?:dailies|weeklies|monthlies|reports|agent\/(?:daily|weekly|monthly))(?:\/|$)/;
+const STORY_OR_FULL_FEED = /^\/(?:en\/)?(?:story\/|feed\/full|sitemap)|^\/api\/(?:v1|site)\/(?:en\/)?(?:agent\/)?stories(?:\/|$)/;
 
 /**
  * Decides whether a cached response at `pathname` (without query string) must be evicted for `scope`.
@@ -163,6 +166,7 @@ export function shouldEvictPath(pathname: string, scope: string): boolean {
     return REPORT_PATH.test(path) || REPORT_API.test(path);
   }
   if (scope.startsWith("reset:")) {
+    if (/^\/(?:en\/)?resets(?:\.data)?$/.test(path)) return true;
     const product = scope.slice("reset:".length);
     if (!product || product === "all") return path.includes("-reset") || path.startsWith("/sitemap");
     return path.includes(`${product}-reset`) || path.startsWith("/sitemap");
@@ -174,4 +178,48 @@ export function shouldEvictPath(pathname: string, scope: string): boolean {
     return path.includes("leaderboard") || path.startsWith("/sitemap");
   }
   return true;
+}
+
+const QUERYLESS_FILES = /^\/(?:robots\.txt|manifest\.webmanifest|openapi-v1\.json|openapi\.yaml|llms\.txt|sitemap\.xml|favicon\.ico|icon\.png|apple-icon\.png|aihot-logo\.svg|\.well-known\/(?:security\.txt|ai-plugin\.json|skills\/index\.json)|(?:en\/)?feed\.xml|(?:en\/)?feed\/.*|(?:aihot-skill|sitemaps|contact)\/.*)$/;
+const SITE_QUERYLESS = /^\/(?:meta|contact|stats|changelog|topics|hot|search\/suggestions|items\/(?!availability$)[^/]+(?:\/original)?|stories\/[^/]+(?:\/followups)?|reports\/.+)$/;
+const HOME_PARAMS = new Set(["channel", "category", "tag", "q"]);
+const POOL_PARAMS = new Set([...HOME_PARAMS, "tab", "page"]);
+const TIMELINE_PARAMS = new Set(["channel", "category", "tag", "limit", "cursor"]);
+const PAGE_PARAM = new Set(["page"]);
+const TRACKING_PARAM = /^(?:utm_.*|fbclid|gclid|spm|from|ref|_routes)$/i;
+
+function sortedKey(path: string, params: URLSearchParams, allow?: Set<string>, dropTracking = false): string {
+  const kept = new URLSearchParams();
+  for (const [name, value] of params) {
+    if ((!allow || allow.has(name)) && !(dropTracking && TRACKING_PARAM.test(name))) kept.append(name, value);
+  }
+  kept.sort();
+  return kept.size ? path + "?" + kept : path;
+}
+
+/** Keep the wire path. Different spellings need not reach the same router endpoint. */
+export function originCacheKey(path: string, search: string): string | null {
+  if (!search || QUERYLESS_FILES.test(path)) return path;
+  if (!path.startsWith("/api/v1/") && !path.startsWith("/api/site/")) return path + search;
+  const params = new URLSearchParams(search);
+  if (path === "/api/v1/selected/snapshot" && params.has("page")) return null;
+  if (path.startsWith("/api/site/")) {
+    // Let the route handle NULs before dropping any parameters from the cache key.
+    for (const [key, value] of params) if (key.includes("\0") || value.includes("\0")) return null;
+    const route = path.replace(/^\/api\/site(?:\/en)?\//, "/");
+    if (SITE_QUERYLESS.test(route)) return path;
+    if (route === "/timeline") return sortedKey(path, params, TIMELINE_PARAMS);
+    if (route === "/pool") return sortedKey(path, params, POOL_PARAMS);
+    if (/^\/topics\/[^/]+$/.test(route)) return sortedKey(path, params, PAGE_PARAM);
+  }
+  if (new Set(params.keys()).size !== params.size) return path + search;
+  return sortedKey(path, params);
+}
+
+export function pageCacheKey(path: string, search: string): string {
+  if (!search) return path;
+  const route = path.replace(/\.data$/, "").replace(/^\/en(?=\/|$)/, "") || "/";
+  if (/^\/(?:hot|about|changelog|privacy|terms|more|starred|feedback|(?:items|story)\/.+|(?:daily|weekly|monthly|topics)(?:\/.*)?)$/.test(route)) return path;
+  const allow = route === "/" || route === "/_" ? HOME_PARAMS : route === "/all" ? POOL_PARAMS : undefined;
+  return sortedKey(path, new URLSearchParams(search), allow, true);
 }

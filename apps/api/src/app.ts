@@ -17,8 +17,26 @@ import { registerMedia } from "./routes/media.ts";
 import { registerFeeds } from "./routes/feeds.ts";
 import { registerStatic } from "./routes/static.ts";
 import { registerMcp } from "./routes/mcp.ts";
-import { attachOriginCache, type OriginCacheOptions } from "./http/origin-cache.ts";
+import { attachOriginCache, isInternalPrefresh, isLoopbackDirect, type OriginCacheOptions } from "./http/origin-cache.ts";
 import { sendProblem } from "./http/respond.ts";
+
+const oauthProbes = new Set(OAUTH_PROBE_PATHS);
+const BOT_READS_PATH = "/api/internal/bot-reads";
+
+interface BotRead {
+  headers: Record<string, string>;
+  status: number;
+  count: number;
+}
+
+function validBotRead(item: unknown): item is BotRead {
+  if (!item || typeof item !== "object") return false;
+  const { headers, status, count } = item as Partial<BotRead>;
+  return typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599
+    && typeof count === "number" && Number.isInteger(count) && count >= 1 && count <= 100_000
+    && !!headers && typeof headers === "object" && !Array.isArray(headers)
+    && Object.values(headers).every((value) => typeof value === "string");
+}
 
 /** Quiet ordinary access logs, while keeping errors that happen after the route has returned. */
 class RequestLogs extends LogController {
@@ -40,10 +58,14 @@ export async function buildApp(options: { originCache?: boolean | OriginCacheOpt
     },
     logController: logs,
     trustProxy: true,
+    keepAliveTimeout: 65_000,
+    requestTimeout: 65_000,
     genReqId: () => randomUUID(),
     bodyLimit: 10 * 1024 * 1024,
     routerOptions: { ignoreTrailingSlash: false, maxParamLength: 300 },
   });
+
+  app.server.headersTimeout = 66_000;
 
   app.setChildLoggerFactory((logger, bindings, options, request) => {
     const child = logger.child({ ...bindings, method: request.method, path: (request.url ?? "/").split("?")[0] }, options);
@@ -65,6 +87,7 @@ export async function buildApp(options: { originCache?: boolean | OriginCacheOpt
     if (!logs.failures.has(req.raw) && (reply.statusCode >= 500 || (ms >= 1000 && path !== "/api/mcp" && !path.startsWith("/api/img-proxy")))) {
       req.log.warn({ method: req.method, path, status: reply.statusCode, ms }, "request");
     }
+    if (path === BOT_READS_PATH || isInternalPrefresh(req)) return;
     for (const m of serverModules()) {
       try {
         m.on?.requestAnswered?.(req, reply, path);
@@ -80,7 +103,7 @@ export async function buildApp(options: { originCache?: boolean | OriginCacheOpt
     const qi = raw.indexOf("?");
     const pathname = qi >= 0 ? raw.slice(0, qi) : raw;
     const search = qi >= 0 ? raw.slice(qi) : "";
-    if (OAUTH_PROBE_PATHS.includes(pathname)) {
+    if (oauthProbes.has(pathname)) {
       return reply.code(404).header("Cache-Control", "public, max-age=3600").type("application/json").send('{"error":"not_found"}');
     }
     const decision = resolveRedirect(pathname, search);
@@ -95,6 +118,28 @@ export async function buildApp(options: { originCache?: boolean | OriginCacheOpt
     const started = performance.now();
     await sql`SELECT 1`;
     return reply.header("Cache-Control", "no-store").send({ ok: true, db: "ok", ms: Math.round(performance.now() - started), release: process.env.AIHOT_RELEASE ?? "dev" });
+  });
+
+  app.post<{ Body: { items?: unknown } }>(BOT_READS_PATH, {
+    onRequest: async (req, reply) => {
+      reply.header("Cache-Control", "no-store");
+      if (!isLoopbackDirect(req)) return reply.code(404).send();
+    },
+  }, async (req, reply) => {
+    const items = req.body?.items;
+    if (!Array.isArray(items) || items.length > 500 || !items.every(validBotRead)) return reply.code(400).send();
+    const answered = serverModules().flatMap((m) => m.on?.requestAnswered ? [m.on.requestAnswered] : []);
+    const result = { statusCode: 200 } as FastifyReply;
+    for (const item of items) {
+      const read = {
+        method: "GET", socket: { remoteAddress: "127.0.0.1" },
+        headers: { "user-agent": "node", "x-aihot-ssr": "1", ...item.headers, "x-aihot-ssr-status": String(item.status) },
+      } as unknown as FastifyRequest;
+      for (const hook of answered) {
+        for (let i = 0; i < item.count; i++) hook(read, result, "/api/site/meta");
+      }
+    }
+    return reply.code(204).send();
   });
 
   registerSite(app);

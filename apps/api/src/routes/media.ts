@@ -35,7 +35,7 @@ export function registerMedia(app: FastifyInstance) {
     if (!verdict.ok) {
       const malformed = verdict.reason === "missing" || verdict.reason === "bad-url";
       return reply.code(malformed ? 400 : 403)
-        .header("Cache-Control", "no-store")
+        .header("Cache-Control", verdict.reason === "expired" ? "public, max-age=86400" : "no-store")
         .header("X-Img-Proxy-Sig", verdict.reason === "expired" ? "expired" : "invalid")
         .type("text/plain; charset=utf-8").send(malformed ? "invalid query\n" : "forbidden\n");
     }

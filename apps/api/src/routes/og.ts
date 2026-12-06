@@ -38,6 +38,52 @@ const CONTENT_IMAGE_CACHE = "public, max-age=300, s-maxage=3600, must-revalidate
 /** An English card whose words are not all in English yet: kept a minute, so it turns English soon after they are. */
 const WAITING_IMAGE_CACHE = `public, max-age=${WAITING_ENGLISH_SECONDS}, s-maxage=${WAITING_ENGLISH_SECONDS}, must-revalidate`;
 
+const images = new Map<string, Buffer>();
+const rendering = new Map<string, Promise<Buffer>>();
+const waiting: Array<() => void> = [];
+let bytes = 0;
+let active = 0;
+
+async function renderImage(tag: string, render: () => Promise<{ png: Buffer }>) {
+  if (active < 3) active++;
+  else await new Promise<void>((resolve) => waiting.push(resolve));
+  try {
+    const { png } = await render();
+    const previous = images.get(tag);
+    if (previous) {
+      bytes -= previous.length;
+      images.delete(tag);
+    }
+    images.set(tag, png);
+    bytes += png.length;
+    while (images.size > 400 || bytes > 32 * 1024 * 1024) {
+      const [oldest, body] = images.entries().next().value!;
+      images.delete(oldest);
+      bytes -= body.length;
+    }
+    return png;
+  } finally {
+    const next = waiting.shift();
+    if (next) next();
+    else active--;
+  }
+}
+
+function pngFor(tag: string, render: () => Promise<{ png: Buffer }>) {
+  const hit = images.get(tag);
+  if (hit) {
+    images.delete(tag);
+    images.set(tag, hit);
+    return hit;
+  }
+  let pending = rendering.get(tag);
+  if (!pending) {
+    pending = renderImage(tag, render).finally(() => rendering.delete(tag));
+    rendering.set(tag, pending);
+  }
+  return pending;
+}
+
 async function sendPng(
   req: FastifyRequest,
   reply: FastifyReply,
@@ -45,7 +91,7 @@ async function sendPng(
 ) {
   reply.header("ETag", opts.tag).header("Cache-Control", opts.waiting ? WAITING_IMAGE_CACHE : opts.cacheControl);
   if (etagMatches(req.headers["if-none-match"], opts.tag)) return reply.code(304).send();
-  return reply.type("image/png").send((await opts.render()).png);
+  return reply.type("image/png").send(await pngFor(opts.tag, opts.render));
 }
 
 async function send(req: FastifyRequest, reply: FastifyReply, card: OgCard, maxAge: number, cacheControl = `public, max-age=${maxAge}, s-maxage=${maxAge * 7}, stale-while-revalidate=86400`) {

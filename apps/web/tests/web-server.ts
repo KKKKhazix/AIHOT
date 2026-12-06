@@ -47,7 +47,7 @@ export function fakeApi(route: (url: URL, res: ServerResponse, req: IncomingMess
     if (res.writableEnded) return;
     if (body !== undefined) return res.end(JSON.stringify(body));
     if (url.pathname === "/api/site/meta") return res.end(JSON.stringify({ changelogVersion: "fixture" }));
-    if (url.pathname === "/api/site/track") { res.statusCode = 204; return res.end(); }
+    if (url.pathname === "/api/site/track" || url.pathname === "/api/internal/bot-reads") { res.statusCode = 204; return res.end(); }
     if (url.pathname === "/api/health") return res.end("{}");
     res.statusCode = 404;
     res.end(JSON.stringify({ code: "not_found" }));
@@ -72,14 +72,17 @@ export async function startWebServer(api: Server, env: NodeJS.ProcessEnv = {}): 
     env: { ...process.env, WEB_PORT: "0", SITE_URL: "http://127.0.0.1:0", TRUST_PROXY: "false", API_BASE_URL: `http://127.0.0.1:${(api.address() as AddressInfo).port}`, ...env },
     stdio: ["ignore", "pipe", "pipe"],
   });
-  const stop = async () => {
-    if (web.exitCode === null) {
+  let stopping: Promise<void> | undefined;
+  const stop = () => stopping ??= shutdown();
+  async function shutdown() {
+    if (web.exitCode === null && web.signalCode === null) {
+      const exited = once(web, "exit");
       web.kill("SIGTERM");
-      await once(web, "exit");
+      await exited;
     }
     api.closeAllConnections();
     await new Promise<void>((resolve) => api.close(() => resolve()));
-  };
+  }
   let port: number;
   try {
     port = await new Promise<number>((resolve, reject) => {

@@ -22,12 +22,17 @@ export function proxyToApi(req: IncomingMessage, res: ServerResponse, set: Outgo
   if (req.headers["transfer-encoding"] && req.headers["content-length"] === undefined) headers["transfer-encoding"] = "chunked";
   const upstream = httpRequest({ hostname: API.hostname, port: API.port, path: req.url, method: req.method, headers }, (up) => {
     res.writeHead(up.statusCode ?? 502, endToEnd(up.headers));
+    up.on("error", () => res.destroy());
     up.pipe(res);
   });
   upstream.on("error", (error) => {
     logError(error, { msg: "api proxy request failed", method: req.method, path: req.url });
+    if (res.headersSent) { res.destroy(); return; }
     res.statusCode = 502;
     res.end("api unavailable");
   });
+  upstream.setTimeout(65_000, () => upstream.destroy(new Error("api proxy timeout")));
+  req.on("close", () => { if (!req.complete) upstream.destroy(); });
+  res.on("close", () => { if (!res.writableEnded) upstream.destroy(); });
   req.pipe(upstream);
 }

@@ -29,7 +29,8 @@ export { pageHeaders as headers } from "../lib/api.server";
 export const { clientLoader, shouldRevalidate } = pageReuse<typeof loader>();
 
 export async function loader({ request }: { request: Request }) {
-  return cachedPage(120, { hot: await loadOr404<HotResponse>(apiIn("/hot", localeOf(pagePathname(request))), { signal: request.signal }) });
+  const upstream = new Headers();
+  return cachedPage(120, { hot: await loadOr404<HotResponse>(apiIn("/hot", localeOf(pagePathname(request))), { responseHeaders: upstream, signal: request.signal }) }, upstream);
 }
 
 export function meta({ loaderData, location }: Route.MetaArgs) {

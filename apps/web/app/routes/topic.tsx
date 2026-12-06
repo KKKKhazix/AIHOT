@@ -29,14 +29,15 @@ export const { clientLoader, shouldRevalidate } = pageReuse<typeof loader>();
 
 /** Selected items of a topic: shared caches keep the page as long as its api answer (one minute). */
 export async function loader({ params, request }: Route.LoaderArgs) {
+  const upstream = new Headers();
   if (/[\u0000-\u001f\u007f]/.test(params.slug)) throw data({ message: "not_found" }, { status: 404 });
   const page = params.page ? Number(params.page) : 1;
   if (params.page !== undefined && (!/^\d+$/.test(params.page) || page < 1)) throw data({ message: "not_found" }, { status: 404 });
   // Page 1 lives at the topic's own address (308), in the reader's language.
   if (params.page === "1") throw redirect(localizePath(`/topics/${encodeURIComponent(params.slug)}`, localeOf(pagePathname(request))), 308);
-  const pageData = await loadOr404<TopicPage>(apiIn(`/topics/${encodeURIComponent(params.slug)}?page=${page}`, localeOf(pagePathname(request))), { signal: request.signal });
+  const pageData = await loadOr404<TopicPage>(apiIn(`/topics/${encodeURIComponent(params.slug)}?page=${page}`, localeOf(pagePathname(request))), { responseHeaders: upstream, signal: request.signal });
   // Page 1 is explicitly purged by ops.purge on withdrawals; page 2+ stays at 60 s.
-  return cachedPage(page === 1 ? 300 : 60, { data: pageData });
+  return cachedPage(page === 1 ? 300 : 60, { data: pageData }, upstream);
 }
 
 const PARTS = await loadParts((m) => m.topicPage);

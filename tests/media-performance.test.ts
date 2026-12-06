@@ -380,7 +380,7 @@ test("image validators save unchanged bytes only after signature verification", 
     for (const query of [bad, expired]) {
       const denied = await app.inject({ url: `/api/img-proxy?${query}`, headers: { "if-none-match": etag } });
       assert.equal(denied.statusCode, 403);
-      assert.equal(denied.headers["cache-control"], "no-store");
+      assert.equal(denied.headers["cache-control"], query === expired ? "public, max-age=86400" : "no-store");
       assert.equal(denied.headers.etag, undefined);
       assert.equal(denied.headers["x-img-proxy-sig"], query === expired ? "expired" : "invalid");
     }

@@ -7,7 +7,7 @@ import type { IncomingMessage } from "node:http";
 import { resolveRedirect } from "@aihot/contracts/http-policy";
 import { DEPLOYMENT } from "@aihot/site";
 import { assertProductionSecrets, config } from "@aihot/backend/config";
-import { closeDb, sql } from "@aihot/backend/db";
+import { closeDb, setDbSessionTimeouts, sql } from "@aihot/backend/db";
 import { stopBoss } from "@aihot/backend/jobs/queue";
 import { logError } from "@aihot/backend/lib/log-error";
 import { installModules, serverModules } from "@aihot/backend/modules";
@@ -35,9 +35,13 @@ export async function buildMediaApp(): Promise<FastifyInstance> {
     },
     logController: logs,
     trustProxy: true,
+    keepAliveTimeout: 65_000,
+    requestTimeout: 65_000,
     genReqId: () => randomUUID(),
     routerOptions: { ignoreTrailingSlash: false, maxParamLength: 300 },
   });
+
+  app.server.headersTimeout = 66_000;
 
   app.setChildLoggerFactory((logger, bindings, options, request) => {
     const child = logger.child({ ...bindings, method: request.method, path: (request.url ?? "/").split("?")[0] }, options);
@@ -114,6 +118,7 @@ export async function buildMediaApp(): Promise<FastifyInstance> {
 }
 
 if (import.meta.main) {
+  setDbSessionTimeouts({ statementTimeoutMs: 15_000, idleInTransactionTimeoutMs: 30_000 });
   installModules(SERVER_MODULES);
   assertProductionSecrets([
     ["auth", "SESSION_SECRET"],
@@ -123,10 +128,15 @@ if (import.meta.main) {
   const app = await buildMediaApp();
   await app.listen({ port: config.apiPort, host: process.env.API_HOST || "127.0.0.1" });
 
+  process.on("unhandledRejection", (reason) => {
+    console.error(JSON.stringify({ level: "error", msg: "unhandled rejection", err: logError(reason) }));
+  });
+
   let stopping = false;
   const shutdown = async () => {
     if (stopping) return;
     stopping = true;
+    setTimeout(() => process.exit(1), 10_000).unref();
     await app.close();
     await stopBoss();
     await closeDb();

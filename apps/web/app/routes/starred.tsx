@@ -76,23 +76,33 @@ export default function StarredPage() {
   };
 
   const starredIds = starred.map((s) => s.id).join(",");
+  const checked = useRef(new Set<string>());
+  const localeRequest = useRef<AbortController | null>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    localeRequest.current = controller;
+    checked.current = new Set();
+    setAvailability({});
+    return () => controller.abort();
+  }, [locale]);
+
   useEffect(() => {
     if (!mounted || !starredIds) return;
-    const controller = new AbortController();
-    // Batches of 100: a request line with all 500 ids is longer than the front servers accept.
-    const ids = starredIds.split(",");
-    const batches: string[][] = [];
-    for (let i = 0; i < ids.length; i += 100) batches.push(ids.slice(i, i + 100));
-    Promise.all(
-      batches.map((batch) =>
-        fetch(apiIn(`/items/availability?ids=${encodeURIComponent(batch.join(","))}`, locale), { signal: controller.signal })
-          .then((r) => (r.ok ? (r.json() as Promise<Record<string, ItemAvailability>>) : {}))
-          .catch(() => ({})),
-      ),
-    ).then((parts) => {
-      if (!controller.signal.aborted) setAvailability(Object.assign({}, ...parts));
-    });
-    return () => controller.abort();
+    const signal = localeRequest.current!.signal;
+    const fetched = checked.current;
+    const ids = starredIds.split(",").filter((id) => !fetched.has(id));
+    for (let i = 0; i < ids.length; i += 100) {
+      const batch = ids.slice(i, i + 100);
+      for (const id of batch) fetched.add(id);
+      void fetch(apiIn(`/items/availability?ids=${encodeURIComponent(batch.join(","))}`, locale), { signal })
+        .then(async (res) => {
+          if (!res.ok) throw new Error(String(res.status));
+          const part = await res.json() as Record<string, ItemAvailability>;
+          if (!signal.aborted) setAvailability((old) => ({ ...old, ...part }));
+        }).catch(() => {
+          for (const id of batch) fetched.delete(id);
+        });
+    }
   }, [mounted, starredIds, locale]);
 
   // Back from an item: the list renders only after mounting (it lives in this browser), so the

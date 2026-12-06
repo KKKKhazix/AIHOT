@@ -106,6 +106,9 @@ test("a use's pace speeds its sources up, never slows the news pipeline's pace a
   await x("isolated-alone", "isolated", []);
   await x("editorial-watch", "editorial", ["watch"]);
   await x("editorial-slow", "editorial", ["slow"]);
+  await x("hot-alone", "hot_signal", []);
+  await x("hot-watch", "hot_signal", ["watch"]);
+  await x("hot-slow", "hot_signal", ["slow"]);
   await sql`
     INSERT INTO sources (id, name, kind, config, participation_mode, uses, interval_minutes)
     VALUES (${`uses-jina-${T}`}, 'jina', 'web_list', ${sql.json({ url: `https://r.jina.ai/https://example.com/list-${T}` })}, 'isolated', ${["watch"]}, 45)`;
@@ -117,6 +120,9 @@ test("a use's pace speeds its sources up, never slows the news pipeline's pace a
   assert.equal(minutes["isolated-alone"], 60, "nothing asks: the shard's own pace");
   assert.equal(minutes["editorial-watch"], 20, "faster than the news pipeline's half hour");
   assert.equal(minutes["editorial-slow"], 30, "a slower use leaves the news pipeline's pace alone");
+  assert.equal(minutes["hot-alone"], 120, "pure hot-signal shards read every two hours");
+  assert.equal(minutes["hot-watch"], 20, "a faster use speeds up a hot-signal shard");
+  assert.equal(minutes["hot-slow"], 60, "module-used hot-signal shards stay hourly even when the use accepts slower");
   assert.equal(minutes["jina"], 60, "listings paid per read stay hourly");
 });
 

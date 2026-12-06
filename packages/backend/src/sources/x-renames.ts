@@ -1,8 +1,8 @@
 // X accounts renamed under us. A search by the old handle finds nothing and still succeeds, so a
-// renamed account only looks quiet. Every account quiet for a day is looked up by a stored post, whose
-// author is the same account under its current handle (the newest post that still exists, of the last
-// three: authors delete posts); a new handle replaces the old one in the source, and the account is read
-// again from its newest stored post, so nothing posted since is missed.
+// renamed account only looks quiet. Every account quiet for three days is looked up weekly by a stored
+// post, whose author is the same account under its current handle (the newest post that still exists,
+// of the last three: authors delete posts); a new handle replaces the old one in the source, and the
+// account is read again from its newest stored post, so nothing posted since is missed.
 import { sql } from "../db.ts";
 import { audit } from "../audit.ts";
 import { requestRepublish } from "../jobs/publication.ts";
@@ -13,6 +13,13 @@ import { collectSource } from "./collect.ts";
 import { X_HANDLE, xHandle } from "./account.ts";
 
 const DAY_MS = 86400_000;
+/**
+ * How long an account must go without a new post before rename lookup checks it. Production 60 days
+ * to 2026-12-06: daily checks at 1 day spent ~14,900 paid lookups and found 6 renames; raising the
+ * quiet floor to 3 days and running weekly cuts lookup spend over 90% while catching and backfilling
+ * renamed accounts within 3–10 days.
+ */
+export const QUIET_AFTER_MS = 3 * DAY_MS;
 
 export interface XRename {
   sourceId: string;
@@ -37,7 +44,7 @@ export async function followXRenames(opts: { now?: number; pauseMs?: number } = 
       SELECT array_agg(tweet_id ORDER BY discovered_at DESC, published_at DESC NULLS LAST) AS tweet_ids, max(discovered_at) AS discovered_at FROM (
         SELECT x_post->>'tweetId' AS tweet_id, discovered_at, published_at FROM articles WHERE source_id = s.id AND x_post ? 'tweetId'
         ORDER BY discovered_at DESC, published_at DESC NULLS LAST LIMIT 3) newest) a
-    WHERE s.enabled AND s.kind = 'x_search' AND s.config->>'query' ~* ${X_HANDLE.source} AND a.discovered_at < ${new Date(now - DAY_MS)}
+    WHERE s.enabled AND s.kind = 'x_search' AND s.config->>'query' ~* ${X_HANDLE.source} AND a.discovered_at < ${new Date(now - QUIET_AFTER_MS)}
     ORDER BY s.id`;
   const pause = () => opts.pauseMs === 0 ? null : new Promise((r) => setTimeout(r, opts.pauseMs ?? 4000));
   const renamed: XRename[] = [];

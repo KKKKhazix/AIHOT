@@ -11,7 +11,7 @@ import { shutdownSignal } from "@aihot/backend/lib/shutdown";
 import { upsertMaterial } from "@aihot/backend/content/materials";
 import { collectSource, collectXShard, scheduleDueSources } from "@aihot/backend/sources/collect";
 import { refreshSourceIcons } from "@aihot/backend/sources/icons";
-import { planXShards, shardQuery, selfThreadHandle, fetchXSearch } from "@aihot/backend/sources/x";
+import { fetchXSearch, HOT_SIGNAL_DELAY_MS, HOT_SIGNAL_MIN_FAVES, planXShards, receiptWindowStart, selfThreadHandle, shardQuery, signalFilteredX, xIdAt } from "@aihot/backend/sources/x";
 import { serverErrorRetryDelaysMs, socialdataServerError } from "@aihot/backend/providers/socialdata";
 import { ProviderRejectedError, ReceiptUnknownError } from "@aihot/backend/providers/receipts";
 
@@ -21,15 +21,15 @@ const IDS = HANDLES.map((h) => `test-xs-${h}`);
 const BASE = BigInt(Date.now()) * 1000n;
 const WATERMARK = BASE + 100n;
 // Newer than the watermark: three posts by the first account, one by the second, none by the third.
-const POSTS: Array<{ id: bigint; handle: string; replyTo?: string }> = [
+const POSTS: Array<{ id: bigint; handle: string; replyTo?: string; favorite?: number }> = [
   { id: BASE + 104n, handle: HANDLES[0]! },
   { id: BASE + 103n, handle: HANDLES[1]! },
   { id: BASE + 102n, handle: HANDLES[0]! },
   { id: BASE + 101n, handle: HANDLES[0]! },
 ];
-const tweet = (p: { id: bigint; handle: string; replyTo?: string }) => ({
+const tweet = (p: { id: bigint; handle: string; replyTo?: string; favorite?: number }) => ({
   id_str: String(p.id), tweet_created_at: new Date().toISOString(), full_text: `Post ${p.id} ${T}`, lang: "en",
-  in_reply_to_status_id_str: p.replyTo ?? null, user: { name: p.handle, screen_name: p.handle },
+  in_reply_to_status_id_str: p.replyTo ?? null, favorite_count: p.favorite ?? 20, user: { name: p.handle, screen_name: p.handle },
 });
 
 /** Searches still to answer with a server error, and with a refusal (400). */
@@ -50,13 +50,15 @@ const socialdata = await stub((_hit, req) => {
   }
   const handles = new Set([...q.matchAll(/from:(\w+)/g)].map((m) => m[1]!.toLowerCase()));
   const since = BigInt(/since_id:(\d+)/.exec(q)?.[1] ?? "0");
+  const max = /max_id:(\d+)/.exec(q)?.[1];
+  const minFaves = Number(/min_faves:(\d+)/.exec(q)?.[1] ?? "0");
   // Two posts a page; `cursor` is the page number.
   const page = Number(new URL(req.url, "http://stub").searchParams.get("cursor") ?? 0);
   if (page === 1 && failPage2 > 0) {
     failPage2 -= 1;
     return new Reply(500, { error: "slow" });
   }
-  const ids = POSTS.filter((p) => handles.has(p.handle.toLowerCase()) && p.id > since);
+  const ids = POSTS.filter((p) => handles.has(p.handle.toLowerCase()) && p.id > since && (!max || p.id <= BigInt(max)) && (p.favorite ?? 20) >= minFaves);
   return { tweets: ids.slice(page * 2, page * 2 + 2).map(tweet), next_cursor: (page + 1) * 2 < ids.length ? String(page + 1) : null };
 });
 process.env.SOCIALDATA_BASE_URL = socialdata.url;
@@ -84,19 +86,24 @@ after(async () => {
 test("shards keep to the query length and account limits, per participation mode", () => {
   const long = Array.from({ length: 60 }, (_, i) => ({
     id: `s${String(i).padStart(2, "0")}`, kind: "x_search" as const, participation_mode: (i % 2 ? "hot_signal" : "editorial") as "hot_signal" | "editorial",
+    uses: i % 2 === 1 && i % 5 === 0 ? ["free-tokens"] : [],
     config: { query: `from:handle_${String(i).padStart(8, "0")} -filter:replies`, ...(i % 3 === 0 ? { publisherRole: "organization" } : {}) }, cursor: { lastTweetId: "1" },
   }));
-  const own = { id: "s99", kind: "x_search" as const, participation_mode: "editorial" as const, config: { query: "from:elonmusk -filter:replies (Grok OR xAI)" }, cursor: { lastTweetId: "1" } };
-  const fresh = { id: "s98", kind: "x_search" as const, participation_mode: "editorial" as const, config: { query: "from:newaccount -filter:replies" }, cursor: null };
+  const own = { id: "s99", kind: "x_search" as const, participation_mode: "editorial" as const, uses: [], config: { query: "from:elonmusk -filter:replies (Grok OR xAI)" }, cursor: { lastTweetId: "1" } };
+  const fresh = { id: "s98", kind: "x_search" as const, participation_mode: "editorial" as const, uses: [], config: { query: "from:newaccount -filter:replies" }, cursor: null };
   const shards = planXShards([...long, own, fresh]);
   assert.deepEqual(shards.flatMap((s) => s.sourceIds).sort(), long.map((s) => s.id).sort(), "a query of its own and a first fetch stay out");
+  const sampleId = "2129317661616337322";
   for (const s of shards) {
     const members = s.sourceIds.map((id) => long.find((l) => l.id === id)!);
     const handles = members.map((m) => /handle_\d+/.exec(m.config.query)![0]);
     const selfThread = !!selfThreadHandle(members[0]!);
+    const filtered = signalFilteredX(members[0]!);
     assert.ok(members.every((m) => !!selfThreadHandle(m) === selfThread), "plain and self-thread accounts are kept in separate shards");
-    const q = shardQuery(handles, selfThread);
-    assert.ok(q.length <= 470, "room is left for the since_id watermark under 512 characters");
+    assert.ok(members.every((m) => signalFilteredX(m) === filtered), "pure hot-signal accounts are sharded apart from accounts used by modules");
+    const q = shardQuery(handles, selfThread, filtered ? HOT_SIGNAL_MIN_FAVES : 0);
+    const full = filtered ? `${q} since_id:${sampleId} max_id:${sampleId}` : `${q} since_id:${sampleId}`;
+    assert.ok(full.length <= 512, `query with watermarks stays within 512 chars (got ${full.length})`);
     assert.equal([...q.matchAll(/from:/g)].length, handles.length, "each handle appears once (no nested OR branches)");
     assert.ok(s.sourceIds.length <= 24);
     assert.ok(members.every((m) => m.participation_mode === s.mode), "modes are not mixed");
@@ -259,6 +266,8 @@ test("verified publishers include self-thread announcements without nested OR fi
   assert.equal(shardQuery(["a", "b"]), "(from:a OR from:b) -filter:replies");
   assert.equal(shardQuery(["a"], true), "from:a (-filter:replies OR filter:self_threads)");
   assert.equal(shardQuery(["a", "b"], true), "(from:a OR from:b) (-filter:replies OR filter:self_threads)");
+  assert.equal(shardQuery(["a", "b"], false, 5), "(from:a OR from:b) -filter:replies min_faves:5");
+  assert.equal(shardQuery(["a", "b"], true, 5), "(from:a OR from:b) (-filter:replies OR filter:self_threads) min_faves:5");
 
   await sql`UPDATE sources SET config = config || '{"publisherRole":"organization"}'::jsonb,
     cursor = (cursor - 'lastOkAt') || ${sql.json({ lastTweetId: String(WATERMARK - 8n) })} WHERE id = ${IDS[0]!}`;
@@ -422,4 +431,114 @@ test("an account takes the avatar on its own latest post, whatever its name show
   await refreshSourceIcons();
   const [source] = await sql<{ icon_url: string | null }[]>`SELECT icon_url FROM sources WHERE id = ${id}`;
   assert.equal(source!.icon_url, "https://pbs.twimg.com/profile_images/1/own.jpg", "its own post's avatar, not a later post by someone else");
+});
+
+test("pure hot-signal shards read a mature delayed window with min_faves, recover real-time transition lag, reuse receipts on retry, and keep module-used accounts unfiltered", async () => {
+  const hsHandles = [`ha${T}`, `hb${T}`, `hc${T}`];
+  const hsIds = hsHandles.map((h) => `test-xs-${h}`);
+  const windowEnd = receiptWindowStart() - HOT_SIGNAL_DELAY_MS;
+  const oldChecked = windowEnd - 2 * 3600_000;
+  const oldWatermark = xIdAt(oldChecked - 20 * 60_000);
+  // A post already caught 2m before the previous real-time check must NOT truncate the 10-minute lookback
+  // and skip a late-indexed post published 5m before that check (even when shard peers are already mature).
+  const recentCaughtWatermark = xIdAt(oldChecked - 2 * 60_000);
+  const transitionLate = { id: xIdAt(oldChecked - 5 * 60_000) + 5n, handle: hsHandles[1]!, favorite: HOT_SIGNAL_MIN_FAVES };
+  const matureHigh = { id: xIdAt(windowEnd - 30 * 60_000) + 1n, handle: hsHandles[0]!, favorite: HOT_SIGNAL_MIN_FAVES };
+  const matureLow = { id: xIdAt(windowEnd - 25 * 60_000) + 2n, handle: hsHandles[0]!, favorite: HOT_SIGNAL_MIN_FAVES - 1 };
+  const tooFresh = { id: xIdAt(windowEnd + 20 * 60_000) + 3n, handle: hsHandles[1]!, favorite: 500 };
+  const usedLow = { id: xIdAt(windowEnd + 15 * 60_000) + 4n, handle: hsHandles[2]!, favorite: 0 };
+  POSTS.unshift(tooFresh, usedLow, matureLow, matureHigh, transitionLate);
+  try {
+    for (let i = 0; i < hsIds.length; i++) {
+      // hsIds[0] is already mature (covered up to oldChecked - 1s); hsIds[1] transitions from a real-time
+      // check that already caught a post at oldChecked - 2m (newer than transitionLate at oldChecked - 5m).
+      const cursor = i === 0
+        ? { initializedAt: new Date(oldChecked - 86_400_000).toISOString(), lastTweetId: String(oldWatermark), lastOkAt: new Date(oldChecked).toISOString(), lastOkMature: true }
+        : { initializedAt: new Date(oldChecked - 86_400_000).toISOString(), lastTweetId: String(i === 1 ? recentCaughtWatermark : oldWatermark), lastOkAt: new Date(oldChecked).toISOString() };
+      await sql`INSERT INTO sources (id, name, kind, config, tier, participation_mode, uses, interval_minutes, cursor, next_fetch_at)
+                VALUES (${hsIds[i]!}, ${hsHandles[i]!}, 'x_search', ${sql.json({ query: `from:${hsHandles[i]!} -filter:replies`, searchType: "Latest" })},
+                        'T2', 'hot_signal', ${i === 2 ? ["free-tokens"] : []}, 120,
+                        ${sql.json(cursor)},
+                        '2100-01-01')`;
+    }
+    const purePair = [hsIds[0]!, hsIds[1]!];
+
+    // 1. Real-time -> delayed transition: without lastOkMature, the shard steps back 10 minutes to recover late-indexed
+    //    posts from before the previous real-time check, and storage failure retry in the same receipt window reuses it.
+    const beforeTransition = queries.length;
+    await sql.unsafe(`CREATE FUNCTION fail_hs_write() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+      IF NEW.source_id = '${hsIds[0]!}' THEN RAISE EXCEPTION 'injected hot_signal write failure'; END IF;
+      RETURN NEW; END $$`);
+    await sql`CREATE TRIGGER fail_hs_write BEFORE INSERT ON articles FOR EACH ROW EXECUTE FUNCTION fail_hs_write()`;
+    try {
+      const failed = await collectXShard(`hot_signal:pure-${T}`, purePair);
+      assert.equal(failed.status, "failed");
+    } finally {
+      await sql`DROP TRIGGER fail_hs_write ON articles`;
+      await sql`DROP FUNCTION fail_hs_write()`;
+    }
+    assert.equal(queries.length - beforeTransition, 1);
+    assert.equal(
+      queries[beforeTransition]!,
+      `(from:${hsHandles[0]} OR from:${hsHandles[1]}) -filter:replies min_faves:${HOT_SIGNAL_MIN_FAVES} since_id:${xIdAt(oldChecked - 10 * 60_000)} max_id:${xIdAt(windowEnd)}`,
+      "first delayed read after real-time coverage keeps the 10-minute lookback and aligns max_id to the receipt window",
+    );
+
+    const ok = await collectXShard(`hot_signal:pure-${T}`, purePair);
+    assert.equal(ok.status, "ok");
+    assert.equal(queries.length - beforeTransition, 1, "retry in the same receipt window reuses the paid response instead of paying twice");
+    assert.equal(ok.found, 2, "recovers both the late-indexed transition post and the mature post meeting min_faves");
+    const storedPure = await sql<{ identity_key: string }[]>`SELECT identity_key FROM articles WHERE source_id IN ${sql(purePair)} ORDER BY identity_key`;
+    assert.deepEqual(storedPure.map((r) => r.identity_key), [`x:${transitionLate.id}`, `x:${matureHigh.id}`].sort(), "low-like and immature posts are excluded");
+    const cursors = await Promise.all(purePair.map(async (id) => (await cursorOf(id)) as { lastTweetId: string; lastOkAt: string; lastOkMature?: boolean }));
+    assert.equal(cursors[0]!.lastOkAt, new Date(windowEnd).toISOString(), "coverage advances to the mature window ceiling, not now");
+    assert.equal(cursors[0]!.lastOkMature, true, "mature window marks coverage as mature for subsequent narrow lookback");
+    assert.equal(cursors[1]!.lastOkMature, true);
+
+    // 2. Subsequent steady-state delayed run (both members already have lastOkMature = true): narrows lookback to 1 second.
+    const steadyChecked = windowEnd - 2 * 3600_000;
+    await sql`UPDATE sources SET cursor = cursor || ${sql.json({ lastTweetId: String(oldWatermark), lastOkAt: new Date(steadyChecked).toISOString(), lastOkMature: true })} WHERE id IN ${sql(purePair)}`;
+    const beforeSteady = queries.length;
+    const steady = await collectXShard(`hot_signal:steady-${T}`, purePair);
+    assert.equal(steady.status, "ok");
+    assert.equal(
+      queries[beforeSteady]!,
+      `(from:${hsHandles[0]} OR from:${hsHandles[1]}) -filter:replies min_faves:${HOT_SIGNAL_MIN_FAVES} since_id:${xIdAt(steadyChecked - 1_000)} max_id:${xIdAt(windowEnd)}`,
+      "steady-state delayed shard uses the 1-second boundary cushion instead of 10-minute overlap",
+    );
+
+    // 3. Immature real-time transition (lastOkAt > windowEnd, without lastOkMature): skips search without moving lastOkAt
+    //    backwards or falsely setting lastOkMature, so the next run after windowEnd overtakes it still looks back 10 minutes.
+    const newerOk = new Date(windowEnd + 30 * 60_000).toISOString();
+    await sql`UPDATE sources SET cursor = (cursor - 'lastOkMature') || ${sql.json({ lastOkAt: newerOk })} WHERE id IN ${sql(purePair)}`;
+    const beforeSkip = queries.length;
+    const skipped = await collectXShard(`hot_signal:pure-${T}`, purePair);
+    assert.equal(skipped.status, "ok");
+    assert.equal(queries.length, beforeSkip, "no provider call when coverage is already ahead of the mature ceiling");
+    const afterSkip = await Promise.all(purePair.map(async (id) => (await cursorOf(id)) as { lastTweetId: string; lastOkAt: string; lastOkMature?: boolean }));
+    assert.deepEqual(afterSkip.map((c) => [c.lastOkAt, c.lastOkMature]), [[newerOk, undefined], [newerOk, undefined]],
+      "lastOkAt never moves backwards and stays non-mature until a delayed window actually covers past it");
+
+    // 4. Hot-signal account with module uses (or mixed transition shard): unfiltered, real-time, 10-minute lookback, and clears lastOkMature.
+    await sql`UPDATE sources SET cursor = cursor || ${sql.json({ lastTweetId: String(oldWatermark), lastOkAt: new Date(oldChecked).toISOString(), lastOkMature: true })} WHERE id IN ${sql(hsIds)}`;
+    const beforeUsed = queries.length;
+    const mixed = await collectXShard(`hot_signal:mixed-${T}`, [hsIds[0]!, hsIds[2]!]);
+    assert.equal(mixed.status, "ok");
+    const qMixed = queries[beforeUsed]!;
+    assert.ok(!qMixed.includes("min_faves:") && !qMixed.includes("max_id:"), "module-used hot-signal accounts stay unfiltered and undelayed");
+    assert.equal(BigInt(/since_id:(\d+)/.exec(qMixed)![1]!), xIdAt(oldChecked - 10 * 60_000), "unfiltered shards keep the 10-minute lookback");
+    const storedUsed = await sql<{ identity_key: string }[]>`SELECT identity_key FROM articles WHERE source_id = ${hsIds[2]!}`;
+    assert.deepEqual(storedUsed.map((r) => r.identity_key), [`x:${usedLow.id}`], "0-like fresh post still reaches the module-used account");
+    const afterMixed = (await cursorOf(hsIds[0]!)) as { lastTweetId: string; lastOkMature?: boolean };
+    assert.equal(afterMixed.lastOkMature, undefined, "a real-time shard run clears lastOkMature so a later delayed run steps back 10 minutes");
+    await sql`UPDATE sources SET cursor = cursor || '{"lastOkMature":true}'::jsonb WHERE id = ${hsIds[0]!}`;
+    assert.equal((await collectSource(hsIds[0]!, { force: true })).status, "ok");
+    const afterSingle = (await cursorOf(hsIds[0]!)) as { lastTweetId: string; lastOkMature?: boolean };
+    assert.equal(afterSingle.lastOkMature, undefined, "a real-time single-source run also clears lastOkMature");
+  } finally {
+    POSTS.splice(0, 5);
+    await sql`DELETE FROM articles WHERE source_id IN ${sql(hsIds)}`;
+    await sql`DELETE FROM fetch_runs WHERE source_id IN ${sql(hsIds)}`;
+    await sql`DELETE FROM sources WHERE id IN ${sql(hsIds)}`;
+  }
 });

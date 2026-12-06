@@ -1,4 +1,4 @@
-import { API_BASE_URL } from "./api.server.ts";
+import { isConnectRefused, markApiUnhealthy, orderedApiUpstreams } from "./api.server.ts";
 import { logError } from "./errors.server.ts";
 
 interface ReadCount {
@@ -45,11 +45,23 @@ async function drain() {
       if (items.length === 500) break;
     }
     // Once dispatched, a lost acknowledgement cannot safely be replayed as new reads.
-    const result = await fetch(API_BASE_URL + "/api/internal/bot-reads", {
-      method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ items }), signal: AbortSignal.timeout(8_000),
-    });
-    await result.body?.cancel();
-    if (!result.ok) throw new Error(`bot read batch returned ${result.status}`);
+    const body = JSON.stringify({ items });
+    const upstreams = orderedApiUpstreams();
+    for (const [index, upstream] of upstreams.entries()) {
+      let result: Response;
+      try {
+        result = await fetch(upstream + "/api/internal/bot-reads", {
+          method: "POST", redirect: "manual", headers: { "content-type": "application/json" }, body, signal: AbortSignal.timeout(8_000),
+        });
+      } catch (error) {
+        if (!isConnectRefused(error)) throw error;
+        markApiUnhealthy(upstream);
+        if (index === upstreams.length - 1) throw error;
+        continue;
+      }
+      await result.body?.cancel();
+      if (!result.ok) throw new Error(`bot read batch returned ${result.status}`);
+      break;
+    }
   }
 }

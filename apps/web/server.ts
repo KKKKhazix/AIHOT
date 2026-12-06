@@ -11,8 +11,7 @@ import { createHeaders, createRequest, sendResponse } from "@remix-run/node-fetc
 import { createRequestHandler, type ServerBuild } from "react-router";
 import { pageCacheKey } from "@aihot/contracts/http-cache";
 import { isApiOwned, isPrivatePage, resolveRedirect } from "@aihot/contracts/http-policy";
-import { API_BASE_URL, BROWSER_MAX_SECONDS } from "./app/lib/api.server.ts";
-import { proxyToApi } from "./app/lib/api-proxy.server.ts";
+import { API_UPSTREAMS, BROWSER_MAX_SECONDS } from "./app/lib/api.server.ts";
 import { logError } from "./app/lib/errors.server.ts";
 import { SsrCache, writeSsrEntry, type SsrCacheEntry } from "./app/lib/ssr-cache.server.ts";
 
@@ -50,7 +49,8 @@ const routes = Object.fromEntries(Object.entries(build.routes).map(([id, route])
   route?.module.default && !route.module.loader ? { ...route, module: { ...route.module, loader: () => null } } : route,
 ]));
 const render = createRequestHandler({ ...build, routes }, "production");
-const { reportDocumentRead, prefreshRequest, flushDocumentReads } = build.entry.module as typeof build.entry.module & {
+const { reportDocumentRead, prefreshRequest, flushDocumentReads, proxyToApi } = build.entry.module as typeof build.entry.module & {
+  proxyToApi: typeof import("./app/lib/api-proxy.server.ts").proxyToApi;
   reportDocumentRead(pathname: string, userAgent: string | undefined, status: number): void;
   prefreshRequest(url: string, signal: AbortSignal): Request;
   flushDocumentReads(): Promise<void>;
@@ -97,7 +97,7 @@ async function serveStatic(pathname: string, res: import("node:http").ServerResp
 
 // One bad request must never take the process down: answer it and keep serving.
 export function createWebServer() {
-  const cache = new SsrCache(API_BASE_URL, { refresh: refreshPage });
+  const cache = new SsrCache(API_UPSTREAMS, { refresh: refreshPage });
   const server = createServer((req, res) => {
     if (!/^[A-Za-z0-9_-]{8,64}$/.test(String(req.headers["x-request-id"] ?? ""))) {
       req.headers["x-request-id"] = randomUUID();

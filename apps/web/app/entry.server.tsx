@@ -12,6 +12,8 @@ import { handleError } from "./lib/errors.server.ts";
 import { webModules } from "./site-modules.ts";
 
 export { flushDocumentReads } from "./lib/bot-reads.server.ts";
+// The HTTP proxy shares the built loaders' upstream cooldowns, including for non-replayable writes.
+export { proxyToApi } from "./lib/api-proxy.server.ts";
 const PREFRESH_TOKEN = randomUUID();
 export function prefreshRequest(url: string, signal: AbortSignal) {
   return new Request(url, { signal, headers: { "accept-encoding": "identity", "x-aihot-internal-prefresh": PREFRESH_TOKEN } });

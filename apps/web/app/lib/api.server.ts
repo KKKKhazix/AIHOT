@@ -6,6 +6,50 @@ import { logError } from "./errors.server.ts";
 
 /** Where the api listens (API_BASE_URL, set by the deployment); development uses the default. */
 export const API_BASE_URL = process.env.API_BASE_URL || "http://127.0.0.1:3001";
+const fallback = process.env.API_FALLBACK_URL?.trim();
+export const API_UPSTREAMS: readonly string[] = fallback && fallback !== API_BASE_URL ? [API_BASE_URL, fallback] : [API_BASE_URL];
+const unhealthyUntil = new Map<string, number>();
+
+export function markApiUnhealthy(url: string) {
+  unhealthyUntil.set(url, Date.now() + 5_000);
+}
+
+export function orderedApiUpstreams(now = Date.now()): readonly string[] {
+  const cooling = (url: string) => Number((unhealthyUntil.get(url) ?? 0) > now);
+  return API_UPSTREAMS.toSorted((a, b) => cooling(a) - cooling(b));
+}
+
+export function preferredApiBaseUrl(): string {
+  return orderedApiUpstreams()[0]!;
+}
+
+/** A write is safe to send elsewhere only if every attempted connection was refused. */
+export function isConnectRefused(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  if ("errors" in error && Array.isArray(error.errors)) return error.errors.length > 0 && error.errors.every(isConnectRefused);
+  if ("cause" in error && error.cause) return isConnectRefused(error.cause);
+  return "code" in error && error.code === "ECONNREFUSED";
+}
+
+export async function fetchApi(path: string, { timeoutMs, signal, ...init }: RequestInit & { timeoutMs: number }): Promise<Response> {
+  const method = init.method?.toUpperCase() ?? "GET";
+  const upstreams = method === "GET" || method === "HEAD" ? orderedApiUpstreams() : [preferredApiBaseUrl()];
+  let lastError: unknown;
+  for (const url of upstreams) {
+    signal?.throwIfAborted();
+    const timeout = AbortSignal.timeout(timeoutMs);
+    try {
+      const response = await fetch(url + path, { ...init, signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
+      signal?.throwIfAborted();
+      return response;
+    } catch (error) {
+      signal?.throwIfAborted();
+      markApiUnhealthy(url);
+      lastError = error;
+    }
+  }
+  throw lastError;
+}
 
 /** Set only by the root loader for a page a module counts. Static files, unmatched routes and proxy answers never set it. */
 export const documentRead = createContext<Record<string, string> | null>(null);
@@ -31,10 +75,10 @@ class ApiError extends Error {
 
 export async function apiGet<T>(path: string, init?: { signal?: AbortSignal; headers?: Record<string, string>; responseHeaders?: Headers }): Promise<T> {
   try {
-    const res = await fetch(`${API_BASE_URL}${path}`, {
+    const res = await fetchApi(path, {
       headers: { accept: "application/json", "accept-encoding": "identity", "x-aihot-ssr": "1", ...init?.headers },
       redirect: "manual",
-      signal: init?.signal ? AbortSignal.any([init.signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000),
+      signal: init?.signal, timeoutMs: 15_000,
     });
     if (!res.ok) {
       const body = (await res.json().catch(() => null)) as { mergedInto?: string } | null;

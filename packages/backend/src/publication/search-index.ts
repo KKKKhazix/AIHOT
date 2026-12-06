@@ -912,7 +912,7 @@ function usableEnglish(c: Corpus, zh: string | null): EnglishEntry | null {
 }
 
 function compileTerms(c: Corpus, rawTerms: readonly string[]): TermCheck[] {
-  return unescapeLikeTerms(rawTerms).map((rawTerm) => {
+  return rawTerms.map((rawTerm) => {
     const buf = Buffer.from(rawTerm, "utf8");
     return {
       buf,
@@ -1003,11 +1003,6 @@ function isListedAt(pub: PubMeta, nowMs: number): boolean {
 
 function isSeatedAt(pub: PubMeta, nowMs: number): boolean {
   return pub.visibility === "public" && pub.selected && pub.seat && pub.visibleAfterMs <= nowMs;
-}
-
-/** Reverse SQL LIKE escaping applied by `searchTerms` so in-memory byte matching checks literal `%`, `_`, `\`. */
-export function unescapeLikeTerms(terms: readonly string[]): string[] {
-  return terms.map((t) => t.replace(/\\([\\%_])/g, "$1"));
 }
 
 export async function searchPoolIds(

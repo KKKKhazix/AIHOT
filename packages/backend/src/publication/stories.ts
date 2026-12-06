@@ -4,7 +4,8 @@ import type { HeatPoint, HotResponse, StoryDetail, StoryReportView } from "@aiho
 import { SITE } from "@aihot/site";
 import { sql } from "../db.ts";
 import { survivingStory } from "../events/identity.ts";
-import { shared } from "../lib/cache.ts";
+import { isCacheNotifyConnected, matchesCacheScope, registerLocalCacheInvalidator } from "../lib/cache-notify.ts";
+import { cached, cachedByKey } from "../lib/cache.ts";
 import { proxiedImage, proxiedImageSet } from "../media/imgproxy.ts";
 import { behindSources, currentSignals, heatSeries, sourceClocks, type HotRanking } from "../events/hot.ts";
 import { relatedEvidence, RELATED_MIN_REPORTS } from "../events/related.ts";
@@ -13,7 +14,7 @@ import { compositeCondition, evidenceCondition, listedCondition, storyReportCond
 import { publicSourceName } from "./rules.ts";
 import { latestHotRanking, rankingParticipants } from "./hot.ts";
 import { storyTexts } from "./story-text.ts";
-import { topicsOfStory } from "./topics.ts";
+import { topicsOfStoryFromReports } from "./topics.ts";
 import { mentionsIn } from "./mentions.ts";
 import { itemUrl, storyUrl, v1StoryApiUrl } from "./links.ts";
 
@@ -45,6 +46,8 @@ export async function resolveStory(publicId: string): Promise<StoryLookup> {
 
 interface ReportRow extends RepresentativeIdentity {
   role: string;
+  originalTitle: string | null;
+  tags: string[];
   body_mode: "full" | "summary";
   score: number | null;
   timeline_at: Date;
@@ -68,7 +71,7 @@ interface ReportRow extends RepresentativeIdentity {
  */
 async function storyReports(storyId: number, now: Date): Promise<ReportRow[]> {
   return sql<ReportRow[]>`
-    SELECT DISTINCT ON (p.article_id) p.article_id AS id, p.title, p.summary, p.url, p.selected,
+    SELECT DISTINCT ON (p.article_id) p.article_id AS id, p.title, p.original_title AS "originalTitle", p.tags, p.summary, p.url, p.selected,
       coalesce(p.published_at, p.discovered_at) AS at, s.id AS source_id, s.name AS source_name,
       (s.tier = 'T1') AS first_party, f.id AS fact_id,
       CASE WHEN ${compositeCondition()} THEN 'mention' ELSE fa.role END AS role, p.body_mode, p.score, p.timeline_at, ${REPRESENTATIVE_COLUMNS}
@@ -90,21 +93,20 @@ function reportView(r: ReportRow): StoryReportView {
 }
 
 /** The story's public heading, its reports newest first, and its developments. */
-async function storyContent(storyId: number, now: Date) {
-  const [s] = await sql<{ public_id: string; title: string }[]>`SELECT public_id::text, title FROM stories WHERE id = ${storyId}`;
-  if (!s) return null;
-  const reports = await storyReports(storyId, now);
-  if (reports.length === 0) return null;
+async function storyContent(storyId: number, now: Date, textClock?: Date) {
+  const [[s], reports, facts, texts] = await Promise.all([
+    sql<{ public_id: string; title: string }[]>`SELECT public_id::text, title FROM stories WHERE id = ${storyId}`,
+    storyReports(storyId, now),
+    sql<{ id: number; public_id: string; title: string }[]>`SELECT id, public_id, title FROM facts WHERE story_id = ${storyId}`,
+    storyTexts([storyId], textClock),
+  ]);
+  if (!s || !reports.length) return null;
   reports.sort((a, b) => b.at.getTime() - a.at.getTime() || a.id.localeCompare(b.id));
 
   const primaryReports = reports.filter((r) => r.role !== "mention");
   const latestReport = primaryReports[0];
   if (!latestReport) return null;
   const byFact = Map.groupBy(primaryReports, (report) => report.fact_id);
-  const [facts, texts] = await Promise.all([
-    sql<{ id: number; public_id: string; title: string }[]>`SELECT id, public_id, title FROM facts WHERE story_id = ${storyId}`,
-    storyTexts([storyId], now),
-  ]);
   const developments = facts
     .filter((f) => byFact.has(f.id))
     .map((f) => {
@@ -139,7 +141,7 @@ async function storyContent(storyId: number, now: Date) {
     latest: latest.title,
     latestReport: { id: latest.id },
   };
-  return { head, reports, developments };
+  return { head, reports, primaryReports, developments };
 }
 
 async function relatedStories(storyId: number, now: Date) {
@@ -164,39 +166,41 @@ async function storyRank(storyId: number): Promise<number | null> {
 }
 
 /** The public fields the share image draws, from the same reports and ranking as the story page. */
-export async function loadStoryShare(storyId: number, now = new Date()) {
-  const content = await storyContent(storyId, now);
+export async function loadStoryShare(storyId: number, now?: Date) {
+  const content = await storyContent(storyId, now ?? new Date(), now);
   return content && { ...content.head, rank: await storyRank(storyId) };
 }
 
-export async function loadStoryDetail(storyId: number, now = new Date(), knownRank?: number): Promise<StoryDetail | null> {
-  const content = await storyContent(storyId, now);
-  if (!content) return null;
-  const { head, reports, developments } = content;
-  const [why] = await sql<{ p48: number; p6: number; r24: number }[]>`
+const clocks = cached(sourceClocks, { freshMs: 30_000, maxStaleMs: 30_000, listenHealthy: isCacheNotifyConnected, requireListen: true });
+
+async function whyAndPartial(storyId: number, now: Date) {
+  const behind = behindSources(await clocks.get(), now.getTime(), true);
+  return sql<{ p48: number; p6: number; r24: number; partial: number }[]>`
     WITH cs AS (SELECT * FROM ${currentSignals()} c WHERE story_id = ${storyId} AND observed_at <= ${now})
     SELECT count(DISTINCT participant_key) FILTER (WHERE observed_at > ${now}::timestamptz - interval '48 hours') AS p48,
            count(DISTINCT participant_key) FILTER (WHERE observed_at > ${now}::timestamptz - interval '6 hours'
              AND participant_key NOT IN (SELECT participant_key FROM cs x WHERE x.observed_at <= ${now}::timestamptz - interval '6 hours')) AS p6,
-           count(*) FILTER (WHERE kind = 'editorial' AND observed_at > ${now}::timestamptz - interval '24 hours') AS r24
+           count(*) FILTER (WHERE kind = 'editorial' AND observed_at > ${now}::timestamptz - interval '24 hours') AS r24,
+           count(*) FILTER (WHERE source_id = ANY(${behind}::text[]) AND observed_at > ${now}::timestamptz - interval '48 hours') AS partial
     FROM cs`;
-  const rank = knownRank ?? await storyRank(storyId);
-  // Only hours observed in full are drawn (the chart leaves a gap otherwise), over one comparable group.
-  const heat = await heatSeries(storyId, now);
-  // Complete when none of the sources behind the last 48 hours' participants is behind on collection.
-  const behind = behindSources(await sourceClocks(), now.getTime(), true);
-  const [partial] = behind.length
-    ? await sql<{ n: number }[]>`SELECT count(*)::int AS n FROM ${currentSignals()} cs WHERE story_id = ${storyId} AND source_id = ANY(${behind}::text[])
-                                  AND observed_at > ${now}::timestamptz - interval '48 hours' AND observed_at <= ${now}`
-    : [{ n: 0 }];
-  const [related, topics] = await Promise.all([relatedStories(storyId, now), topicsOfStory(storyId, now)]);
+}
+
+export async function loadStoryDetail(storyId: number, clock?: Date, knownRank?: number): Promise<StoryDetail | null> {
+  const now = clock ?? new Date();
+  const content = await storyContent(storyId, now, clock);
+  if (!content) return null;
+  const { head, reports, primaryReports, developments } = content;
+  const [[why], rank, heat, related, mentions] = await Promise.all([
+    whyAndPartial(storyId, now), knownRank ?? storyRank(storyId), heatSeries(storyId, now),
+    relatedStories(storyId, now), mentionsIn([head.digest ?? head.summary ?? head.excerpt?.text]),
+  ]);
   return {
     ...head,
     whyHot: {
       participants48h: Number(why?.p48 ?? 0),
       newParticipants6h: Number(why?.p6 ?? 0),
       recentReports24h: Number(why?.r24 ?? 0),
-      observationComplete: !partial?.n,
+      observationComplete: !why?.partial,
       rank,
     },
     developments: developments.map((d) => ({ ...d, representative: reportView(d.representative) })),
@@ -204,8 +208,8 @@ export async function loadStoryDetail(storyId: number, now = new Date(), knownRa
     timeline: reports.slice(0, 100).map(reportView),
     heat: heat.map((h): HeatPoint => ({ hour: h.hour.toISOString(), heat: Number(h.heat), participants: h.participants })),
     related: related.map((r) => ({ publicId: r.public_id, title: r.title, relation: r.relation })),
-    topics,
-    mentions: await mentionsIn([head.digest ?? head.summary ?? head.excerpt?.text]),
+    topics: topicsOfStoryFromReports(primaryReports),
+    mentions,
   };
 }
 
@@ -229,9 +233,8 @@ async function sparklines(storyIds: number[], at: Date): Promise<Map<number, Arr
   return out;
 }
 
-// Shared by concurrent readers of a ranking, but read again each time: a cover's visibility and licence
-// follow publication changes.
-const hotCovers = shared((ranking: HotRanking) => String(ranking.id), queryHotCovers);
+const hotOptions = { freshMs: 60_000, maxStaleMs: 120_000, maxKeys: 16, listenHealthy: isCacheNotifyConnected, requireListen: true };
+const hotCovers = cachedByKey((ranking: HotRanking) => String(ranking.id), queryHotCovers, hotOptions);
 
 /** A picture per story from its public full-text reports, the representative first, wide enough for a card. */
 async function queryHotCovers({ entries }: HotRanking) {
@@ -257,7 +260,15 @@ export function cardText(text: string | null, max = 480): string | null {
   return chars && chars.length > max ? chars.slice(0, max).join("") + "…" : text;
 }
 
-const hotTexts = shared((ranking: HotRanking) => String(ranking.id), (ranking) => storyTexts(ranking.entries.map((e) => e.storyId)));
+const hotTexts = cachedByKey((ranking: HotRanking) => String(ranking.id), (ranking) => storyTexts(ranking.entries.map((e) => e.storyId)), hotOptions);
+
+registerLocalCacheInvalidator(scope => {
+  if (matchesCacheScope(scope, ["lists", "hot"])) {
+    hotCovers.clear();
+    hotTexts.clear();
+  }
+  if (matchesCacheScope(scope, [], false)) clocks.clear();
+});
 
 /** `clip`: English pages clip after translating (publication/english.ts hot). */
 export async function loadHot(clip: (text: string | null) => string | null = cardText, knownRanking?: HotRanking): Promise<HotResponse> {

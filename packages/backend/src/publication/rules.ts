@@ -1,24 +1,52 @@
 // Publication rules. Each rule is defined once here and used by every exit.
 import { sql } from '../db.ts';
-import { editorialPolicy, serverModules } from '../modules.ts';
+import { editorialPolicy, serverModules, type ServerModule } from '../modules.ts';
+
+interface IndependentSources {
+  ids: string[];
+  set: Set<string>;
+  originals: Map<string, string>;
+  echoes: Map<string, string[]>;
+}
+
+const independent = new WeakMap<readonly ServerModule[], IndependentSources>();
+const noEchoes: string[] = [];
+
+function independentSources(): IndependentSources {
+  const modules = serverModules();
+  const cached = independent.get(modules);
+  if (cached) return cached;
+  const set = new Set(modules.flatMap(m => m.independentSelectedSources ?? []));
+  const originals = new Map<string, string>();
+  const echoes = new Map<string, string[]>();
+  for (const m of modules) {
+    for (const [echo, source] of Object.entries(m.independentSelectedEchoes ?? {})) {
+      if (!originals.has(echo) && source) originals.set(echo, source);
+      const list = echoes.get(source);
+      if (list) list.push(echo);
+      else echoes.set(source, [echo]);
+    }
+  }
+  const result = { ids: [...set], set, originals, echoes };
+  independent.set(modules, result);
+  return result;
+}
 
 /** Presentation exceptions never alter scoring, selection eligibility or fact membership. */
 export function independentSelectedSources(): string[] {
-  return [...new Set(serverModules().flatMap(m => m.independentSelectedSources ?? []))];
+  return independentSources().ids;
 }
 
 export function isIndependentSelectedSource(sourceId: string): boolean {
-  return independentSelectedSources().includes(sourceId);
+  return independentSources().set.has(sourceId);
 }
 
-/** The independent source a source echoes: the same author, whose post on the same news gives way to the article. */
 export function independentOfEcho(sourceId: string): string | null {
-  for (const m of serverModules()) if (m.independentSelectedEchoes?.[sourceId]) return m.independentSelectedEchoes[sourceId]!;
-  return null;
+  return independentSources().originals.get(sourceId) ?? null;
 }
 
 export function echoesOfIndependent(sourceId: string): string[] {
-  return serverModules().flatMap((m) => Object.entries(m.independentSelectedEchoes ?? {}).filter(([, of]) => of === sourceId).map(([echo]) => echo));
+  return independentSources().echoes.get(sourceId) ?? noEchoes;
 }
 
 export interface SourceFacts {

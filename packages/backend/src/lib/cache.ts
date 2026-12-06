@@ -4,6 +4,8 @@
 // Past `maxStaleMs` (or before the first read) callers wait for the read. Concurrent readers always
 // share one read, made with the argument of the reader that starts it.
 
+import { isCacheNotifyConnected } from "./cache-notify.ts";
+
 /**
  * Callers with the same key that arrive while its read is running wait for that read; nothing is kept
  * once it settles, so a finished or failed read is never reused.
@@ -26,17 +28,33 @@ export interface Cached<T, A = void> {
   clear(): void;
 }
 
-export function cached<T, A = void>(load: (arg: A) => Promise<T>, opts: { freshMs: number; maxStaleMs: number }): Cached<T, A> {
+interface CacheOptions {
+  freshMs: number;
+  maxStaleMs: number;
+  listenHealthy?: () => boolean;
+  requireListen?: boolean;
+  connectedFreshMs?: number;
+}
+
+export function cached<T, A = void>(load: (arg: A) => Promise<T>, opts: CacheOptions): Cached<T, A> {
   let value: { at: number; data: T } | null = null;
   let pending: Promise<T> | null = null;
   let generation = 0;
+
+  const healthy = opts.listenHealthy ?? (opts.requireListen || opts.connectedFreshMs !== undefined ? isCacheNotifyConnected : () => true);
+  let storing = true;
+  const clear = () => {
+    generation++;
+    value = null;
+    pending = null;
+  };
 
   const refresh = (arg: A): Promise<T> => {
     if (pending) return pending;
     const gen = generation;
     pending = load(arg)
       .then((data) => {
-        if (generation === gen) value = { at: Date.now(), data };
+        if (generation === gen && storing && (!opts.requireListen || healthy())) value = { at: Date.now(), data };
         return data;
       })
       .finally(() => {
@@ -47,20 +65,25 @@ export function cached<T, A = void>(load: (arg: A) => Promise<T>, opts: { freshM
 
   return {
     get(arg) {
+      const connected = healthy();
+      const store = !opts.requireListen || connected;
+      if (storing !== store) {
+        clear();
+        storing = store;
+      }
+      if (!store) return refresh(arg);
+      const freshMs = connected ? opts.connectedFreshMs ?? opts.freshMs : opts.freshMs;
+      const maxStaleMs = connected ? opts.maxStaleMs : opts.freshMs;
       const age = value ? Date.now() - value.at : Infinity;
-      if (value && age < opts.freshMs) return Promise.resolve(value.data);
-      if (value && age < opts.maxStaleMs) {
+      if (value && age < freshMs) return Promise.resolve(value.data);
+      if (value && age < maxStaleMs) {
         // A failed background read keeps the old value; the next reader tries again.
         refresh(arg).catch(() => {});
         return Promise.resolve(value.data);
       }
       return refresh(arg);
     },
-    clear() {
-      generation++;
-      value = null;
-      pending = null;
-    },
+    clear,
   };
 }
 
@@ -69,19 +92,33 @@ export interface KeyedCache<K, T> {
   clear(): void;
 }
 
-/** One `cached` value per key, for at most `maxKeys` keys: the first key read is dropped first. */
-export function cachedByKey<K, T>(name: (key: K) => string, load: (key: K) => Promise<T>, opts: { freshMs: number; maxStaleMs: number; maxKeys: number }): KeyedCache<K, T> {
+/** One `cached` value per key, for at most `maxKeys` keys: the least recently used key is dropped first. */
+export function cachedByKey<K, T>(name: (key: K) => string, load: (key: K) => Promise<T>, opts: CacheOptions & { maxKeys: number }): KeyedCache<K, T> {
   const entries = new Map<string, Cached<T, K>>();
+  // Active reads survive LRU eviction; invalidation starts a new set of reads.
+  let loadOnce = shared(name, load);
+  const healthy = opts.listenHealthy ?? isCacheNotifyConnected;
+  let storing = true;
   const lookup = ((key: K) => {
+    const store = !opts.requireListen || healthy();
+    if (store !== storing) {
+      lookup.clear();
+      storing = store;
+    }
+    if (!store) return loadOnce(key);
     const id = name(key);
     let entry = entries.get(id);
-    if (!entry) {
+    if (entry) {
+      entries.delete(id);
+    } else {
       if (entries.size >= opts.maxKeys) entries.delete(entries.keys().next().value!);
-      entries.set(id, (entry = cached(load, opts)));
+      entry = cached(loadOnce, opts);
     }
+    entries.set(id, entry);
     return entry.get(key);
   }) as KeyedCache<K, T>;
   lookup.clear = () => {
+    loadOnce = shared(name, load);
     for (const entry of entries.values()) entry.clear();
     entries.clear();
   };

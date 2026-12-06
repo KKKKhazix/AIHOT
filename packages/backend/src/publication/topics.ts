@@ -1,6 +1,6 @@
 // Topics: stable slugs in three groups (companies, directions, content forms), defined by the industry
 // pack (industry/topics.json) and read from there when the process starts. Which reports a topic takes
-// is one SQL predicate, `membership`: a direction or a form takes its tags; a company takes the reports
+// follows the same tag and title rule: a direction or a form takes its tags; a company takes the reports
 // it is a subject of, but not those that only mention it — among several subject companies, its name must
 // appear in the Chinese or the original title. Lists and counts read the selected set one report per
 // fact, as v1 and RSS do.
@@ -13,6 +13,7 @@ import path from "node:path";
 import { REPO_ROOT } from "../config.ts";
 import { sql } from "../db.ts";
 import { ENTITIES, entityNames } from "../editorial/vocabulary.ts";
+import { isCacheNotifyConnected, matchesCacheScope, registerLocalCacheInvalidator } from "../lib/cache-notify.ts";
 import { cached, type Cached } from "../lib/cache.ts";
 import { sha256, stableJson } from "../lib/ids.ts";
 import { serverModules, type ServerModule } from "../modules.ts";
@@ -115,6 +116,22 @@ export function topicMembership(topics: Topic[] = TOPICS) {
     ORDER BY t.position)`;
 }
 
+type TopicText = { title: string; originalTitle: string | null; tags: string[] };
+const patterns = new WeakMap(TOPICS.flatMap(t => t.pattern === null ? [] : [[t, new RegExp(t.pattern, "i")] as const]));
+
+export function matchTopicSlugs(row: TopicText, topics: Topic[] = TOPICS): string[] {
+  const singleEntity = row.tags.filter(tag => tag.startsWith("entity:")).length === 1;
+  const matched = topics.filter(t => {
+    if (!t.tags.some(tag => row.tags.includes(tag))) return false;
+    if (singleEntity || t.pattern === null) return true;
+    let re = patterns.get(t);
+    if (!re) patterns.set(t, re = new RegExp(t.pattern, "i"));
+    return re.test(row.title) || re.test(row.originalTitle ?? "");
+  });
+  if (topics !== TOPICS) matched.sort((a, b) => position(a.slug) - position(b.slug));
+  return matched.map(t => t.slug);
+}
+
 /** Report `p` is in topic `t`; the tag overlap comes first, for the tags index. */
 function inTopic(t: Topic) {
   const pattern: ReturnType<typeof sql> = t.pattern === null ? sql`NULL::text` : sql`${t.pattern}::text`;
@@ -122,8 +139,7 @@ function inTopic(t: Topic) {
 }
 
 // ---------------------------------------------------------------------------------------------------
-// The selected set by topic, read in one pass and kept a minute (counts may lag by that much; the
-// rows of a page are checked again when read).
+// The selected set by topic, shared until a publication changes or the freshness window expires.
 
 /** A selected report in the topic index: the facts about it that the topic pages and their modules' parts read. */
 export interface TopicMember {
@@ -175,13 +191,15 @@ interface SeatRow {
   fact_occurred_at: Date | null;
   scope: string | null;
   story: string | null;
-  topics: string[];
 }
 
 interface TopicIndex {
   at: Date;
   /** Each topic's reports, newest first. */
   bySlug: Map<string, TopicMember[]>;
+  byId: Map<string, TopicMember>;
+  connected: boolean;
+  generation: number;
   /** What each module's part of the topic pages computed with the index, by the module's name. */
   modules: Map<string, unknown>;
 }
@@ -193,7 +211,7 @@ async function readSeats(now: Date, ids?: string[], topics: Topic[] = TOPICS): P
       SELECT p.article_id AS id, p.revision, p.timeline_at AS at, p.visible_after AS released, p.title, p.score, (s.tier = 'T1') AS first_party,
         p.category, p.original_title, p.published_at, p.tags, p.fact_id,
         f.subject AS fact_subject, f.action AS fact_action, f.occurred_at AS fact_occurred_at, a.output->>'scope' AS scope,
-        st.public_id::text AS story, ${topicMembership(topics)} AS topics
+        st.public_id::text AS story
       FROM publications p JOIN sources s ON s.id = p.source_id
       LEFT JOIN facts f ON f.id = p.fact_id
       LEFT JOIN analyses a ON a.id = p.analysis_id
@@ -209,7 +227,7 @@ async function readSeats(now: Date, ids?: string[], topics: Topic[] = TOPICS): P
     SELECT seats.*, dates.fact_published_at FROM seats LEFT JOIN dates ON dates.fact_id = seats.fact_id
     ORDER BY seats.at DESC, seats.id DESC`;
   return rows.map((r) => ({
-    id: r.id, revision: r.revision, at: r.at, released: r.released, title: r.title, topics: r.topics,
+    id: r.id, revision: r.revision, at: r.at, released: r.released, title: r.title, topics: matchTopicSlugs({ title: r.title, originalTitle: r.original_title, tags: r.tags }, topics),
     score: r.score, firstParty: r.first_party, category: r.category, factId: r.fact_id, story: r.story,
     originalTitle: r.original_title, publishedAt: r.published_at, factPublishedAt: r.fact_published_at, tags: r.tags,
     factSubject: r.fact_subject, factAction: r.fact_action, factOccurredAt: r.fact_occurred_at, scope: r.scope,
@@ -217,20 +235,25 @@ async function readSeats(now: Date, ids?: string[], topics: Topic[] = TOPICS): P
 }
 
 async function readIndex(now: Date): Promise<TopicIndex> {
-  const members = (await readSeats(now)).filter((seat) => seat.topics.length > 0);
+  const connected = isCacheNotifyConnected();
+  const generation = indexGeneration;
+  const seats = await readSeats(now);
+  const byId = new Map(seats.map(s => [s.id, s]));
+  const members = seats.filter((seat) => seat.topics.length > 0);
   const bySlug = new Map(TOPICS.map((t) => [t.slug, [] as TopicMember[]]));
   for (const seat of members) for (const slug of seat.topics) bySlug.get(slug)?.push(seat);
   const parts = serverModules().flatMap((m) => (m.topics?.page?.index ? [{ name: m.name, index: m.topics.page.index }] : []));
-  return { at: now, bySlug, modules: new Map(await Promise.all(parts.map(async (p) => [p.name, await p.index(members, now)] as const))) };
+  return { at: now, bySlug, byId, connected, generation, modules: new Map(await Promise.all(parts.map(async (p) => [p.name, await p.index(members, now)] as const))) };
 }
 
-const indexCaches = new WeakMap<readonly ServerModule[], Cached<TopicIndex>>();
+let indexGeneration = 0;
+let indexCaches = new WeakMap<readonly ServerModule[], Cached<TopicIndex>>();
 
 function topicIndexCache(): Cached<TopicIndex> {
   const modules = serverModules();
   let c = indexCaches.get(modules);
   if (!c) {
-    c = cached(() => readIndex(new Date()), { freshMs: 60_000, maxStaleMs: 60_000 });
+    c = cached(() => readIndex(new Date()), { freshMs: 60_000, maxStaleMs: 180_000, listenHealthy: isCacheNotifyConnected });
     indexCaches.set(modules, c);
   }
   return c;
@@ -249,11 +272,23 @@ export const monogramOf = (name: string) => name.replace(/[^\p{L}\p{N}]/gu, "").
 const monogram = (t: Topic): Brand => ({ src: null, monogram: monogramOf(t.name), raster: false });
 
 /** Every company's mark, by its topic's slug. */
-async function companyBrands(): Promise<Map<string, Brand>> {
+let brandCaches = new WeakMap<readonly ServerModule[], Cached<Map<string, Brand>>>();
+
+function companyBrands(): Promise<Map<string, Brand>> {
+  const modules = serverModules();
+  let entry = brandCaches.get(modules);
+  if (!entry) {
+    entry = cached(() => readBrands(modules), { freshMs: 5 * 60_000, maxStaleMs: 10 * 60_000, listenHealthy: isCacheNotifyConnected, requireListen: true });
+    brandCaches.set(modules, entry);
+  }
+  return entry.get();
+}
+
+async function readBrands(modules: readonly ServerModule[]): Promise<Map<string, Brand>> {
   const companies = TOPICS.filter((t) => t.group === "company");
   const brands = new Map<string, Brand>(companies.map((t) => [t.slug, monogram(t)]));
   // The modules' marks over the monograms.
-  for (const m of serverModules()) {
+  for (const m of modules) {
     if (!m.topics?.marks) continue;
     for (const [slug, mark] of Object.entries(await m.topics.marks())) if (brands.has(slug)) brands.set(slug, mark);
   }
@@ -272,8 +307,14 @@ const LATEST_CANDIDATES = 3;
  * Recheck only the reports a page may name: withdrawals and corrections, including the title and
  * membership, take effect even while counts are cached.
  */
-async function currentSeats(ids: string[], now: Date, topics: Topic[] = TOPICS): Promise<Map<string, TopicMember>> {
+async function currentSeats(ids: string[], now: Date, topics: Topic[] = TOPICS, index?: TopicIndex): Promise<Map<string, TopicMember>> {
   if (ids.length === 0) return new Map();
+  if (index?.connected && isCacheNotifyConnected() && index.generation === indexGeneration && ids.every(id => index.byId.has(id))) {
+    return new Map(ids.map(id => {
+      const seat = index.byId.get(id)!;
+      return [id, topics === TOPICS ? seat : { ...seat, topics: seat.topics.filter(slug => topics.some(t => t.slug === slug)) }];
+    }));
+  }
   return new Map((await readSeats(now, ids, topics)).map((s) => [s.id, s]));
 }
 
@@ -295,7 +336,7 @@ function summarize(t: Topic, seats: TopicMember[], now: Date, brands: Map<string
 
 export async function listTopicSummaries(): Promise<TopicsResponse> {
   const [index, brands] = await Promise.all([topicIndex(), companyBrands()]);
-  const live = await currentSeats(TOPICS.flatMap((t) => index.bySlug.get(t.slug)!.slice(0, LATEST_CANDIDATES).map((s) => s.id)), new Date());
+  const live = await currentSeats(TOPICS.flatMap((t) => index.bySlug.get(t.slug)!.slice(0, LATEST_CANDIDATES).map((s) => s.id)), new Date(), TOPICS, index);
   return { groups: TOPIC_GROUPS, topics: TOPICS.map((t) => summarize(t, index.bySlug.get(t.slug)!, index.at, brands, live)) };
 }
 
@@ -333,12 +374,23 @@ export async function topicPageCounts(now?: Date, revisions = false): Promise<To
 
 const poolCounts = new Map<string, Cached<number>>();
 
+registerLocalCacheInvalidator(scope => {
+  const contentChanged = matchesCacheScope(scope, ["lists"]);
+  const leaderboardChanged = matchesCacheScope(scope, ["leaderboard"], false);
+  if (contentChanged || leaderboardChanged) {
+    indexGeneration++;
+    indexCaches = new WeakMap();
+  }
+  if (contentChanged) for (const count of poolCounts.values()) count.clear();
+  if (leaderboardChanged) brandCaches = new WeakMap();
+});
+
 /** Every listed report of the topic, selected or not (收录). */
 function poolTotal(t: Topic, now?: Date): Promise<number> {
   const read = async (at: Date) => (await sql<{ n: number }[]>`SELECT count(*)::int AS n FROM publications p WHERE ${listedCondition(at)} AND ${inTopic(t)}`)[0]?.n ?? 0;
   if (now) return read(now);
   let count = poolCounts.get(t.slug);
-  if (!count) poolCounts.set(t.slug, (count = cached(() => read(new Date()), { freshMs: 60_000, maxStaleMs: 60_000 })));
+  if (!count) poolCounts.set(t.slug, (count = cached(() => read(new Date()), { freshMs: 60_000, maxStaleMs: 180_000, listenHealthy: isCacheNotifyConnected })));
   return count.get();
 }
 
@@ -366,7 +418,7 @@ export async function loadTopicPage(slug: string, page: number, now?: Date): Pro
       : [],
     poolTotal(topic, now),
     companyBrands(),
-    currentSeats(recheck, at, [topic]),
+    currentSeats(recheck, at, [topic], now ? undefined : index),
   ]);
   const groupName = TOPIC_GROUPS.find((g) => g.key === topic.group)?.name ?? "";
   const items = rows.map(toFeedItemSummary);
@@ -385,14 +437,18 @@ const STORY_TOPICS = 6;
 
 /** The topics of a story's reports, most reports first. */
 export async function topicsOfStory(storyId: number, now = new Date()): Promise<TopicLink[]> {
-  const rows = await sql<{ topics: string[] }[]>`
-    SELECT DISTINCT ON (p.article_id) ${topicMembership()} AS topics
+  const rows = await sql<TopicText[]>`
+    SELECT DISTINCT ON (p.article_id) p.title, p.original_title AS "originalTitle", p.tags
     FROM facts f JOIN fact_articles fa ON fa.fact_id = f.id JOIN publications p ON p.article_id = fa.article_id
     JOIN sources s ON s.id = p.source_id
     WHERE f.story_id = ${storyId} AND ${evidenceCondition()} AND ${storyReportCondition(now)}
     ORDER BY p.article_id`;
+  return topicsOfStoryFromReports(rows);
+}
+
+export function topicsOfStoryFromReports(rows: TopicText[]): TopicLink[] {
   const reports = new Map<string, number>();
-  for (const r of rows) for (const slug of r.topics) reports.set(slug, (reports.get(slug) ?? 0) + 1);
+  for (const r of rows) for (const slug of matchTopicSlugs(r)) reports.set(slug, (reports.get(slug) ?? 0) + 1);
   const slugs = [...reports].sort(([a, x], [b, y]) => y - x || position(a) - position(b)).map(([slug]) => slug);
   return topicLinks(slugs.slice(0, STORY_TOPICS));
 }

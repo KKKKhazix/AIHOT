@@ -7,6 +7,37 @@ import { sql, type Db } from "../db.ts";
 
 export const PUBLIC_CACHE_CHANNEL = "aihot_public_cache";
 
+let connectedListeners = 0;
+let connectedForTest: boolean | null = null;
+let listenEpoch = 0;
+
+/** Changes even if a listener drops and reconnects between two reads. */
+export function cacheNotifyEpoch(): number {
+  return listenEpoch;
+}
+
+export function isCacheNotifyConnected(): boolean {
+  return connectedForTest ?? connectedListeners > 0;
+}
+
+export function setCacheNotifyConnectedForTest(state: boolean | null): void {
+  if (state !== connectedForTest) {
+    connectedForTest = state;
+    listenEpoch++;
+  }
+}
+
+const namedScopes = new Set(["lists", "hot", "reports", "leaderboard", "free-tokens"]);
+
+export function matchesCacheScope(scope: string, interested: ReadonlySet<string> | readonly string[], matchArticle = true): boolean {
+  if ("has" in interested ? interested.has(scope) : interested.includes(scope)) return true;
+  if (scope.startsWith("article:")) return matchArticle || scope === "article:";
+  if (scope.startsWith("content-wide:")) return matchArticle || scope === "content-wide:";
+  if (scope.startsWith("reset:")) return scope === "reset:";
+  // Empty, "all", and future scopes evict every read model.
+  return !namedScopes.has(scope);
+}
+
 const localInvalidators = new Set<(scope: string) => void>();
 
 /** Register an in-process cache invalidator notified alongside HTTP origin caches. */
@@ -74,6 +105,8 @@ export async function listenPublicCache(
       if (stopped) return;
       if (connected) {
         connected = false;
+        connectedListeners--;
+        listenEpoch++;
         callbacks?.onDisconnect?.();
       }
       scheduleReconnect();
@@ -89,8 +122,12 @@ export async function listenPublicCache(
       await listenSql.unsafe(`LISTEN "${PUBLIC_CACHE_CHANNEL}"`);
       if (stopped) return;
       backoffMs = 200;
-      connected = true;
-      callbacks?.onConnect?.();
+      if (!connected) {
+        connected = true;
+        connectedListeners++;
+        listenEpoch++;
+        callbacks?.onConnect?.();
+      }
     } catch (err) {
       if (!stopped) scheduleReconnect();
       throw err;
@@ -103,7 +140,12 @@ export async function listenPublicCache(
 
   return async () => {
     stopped = true;
-    connected = false;
+    if (connected) {
+      connected = false;
+      connectedListeners--;
+      listenEpoch++;
+      callbacks?.onDisconnect?.();
+    }
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;

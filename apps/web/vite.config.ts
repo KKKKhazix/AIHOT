@@ -1,3 +1,4 @@
+import { mkdir, readdir, rename } from "node:fs/promises";
 import path from "node:path";
 import { reactRouter } from "@react-router/dev/vite";
 import tailwindcss from "@tailwindcss/vite";
@@ -33,8 +34,36 @@ function devEdge(): Plugin {
   };
 }
 
+/** Generate hidden client SourceMaps and move them out of `client/assets` into private `build/maps`. */
+function privateClientSourcemaps(): Plugin {
+  return {
+    name: "aihot-private-sourcemaps",
+    apply: "build",
+    configEnvironment(name, config) {
+      if (name === "client") return { build: { ...config.build, sourcemap: "hidden" } };
+      return undefined;
+    },
+    async closeBundle() {
+      const env = (this as { environment?: { name?: string; config?: { build?: { outDir?: string; ssr?: unknown } } } }).environment;
+      const outDir = env ? (env.name === "client" ? env.config?.build?.outDir : undefined) : undefined;
+      if (!outDir) return;
+      const assetsDir = path.join(outDir, "assets");
+      const mapsDir = path.resolve(outDir, "../maps");
+      const entries = await readdir(assetsDir, { recursive: true, withFileTypes: true }).catch(() => []);
+      for (const entry of entries) {
+        if (!entry.isFile() || !entry.name.endsWith(".js.map")) continue;
+        const from = path.join(entry.parentPath, entry.name);
+        const rel = path.relative(assetsDir, from);
+        const to = path.join(mapsDir, rel);
+        await mkdir(path.dirname(to), { recursive: true });
+        await rename(from, to);
+      }
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [devEdge(), tailwindcss(), reactRouter()],
+  plugins: [devEdge(), tailwindcss(), reactRouter(), privateClientSourcemaps()],
   // The modules' pages import the engine's web code by this name (tsconfig.json paths).
   resolve: { alias: { "@aihot/web/": `${path.resolve(import.meta.dirname, "app")}/` } },
   server: { port: 3000, strictPort: true },

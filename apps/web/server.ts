@@ -1,7 +1,7 @@
 // Production web server: built client assets, the shared redirect table and SSR. Api-owned paths are
 // proxied to the api process, so one port serves the whole site; a reverse proxy in front may also send
 // them to the api directly.
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { readdir, stat } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -37,7 +37,6 @@ const TYPES: Record<string, string> = {
   ".json": "application/json",
   ".txt": "text/plain; charset=utf-8",
   ".ico": "image/x-icon",
-  ".map": "application/json",
 };
 
 // A file URL, not a path: on Windows import() reads "C:\..." as a URL with the scheme "c:".
@@ -75,7 +74,7 @@ class BadRequest extends Error {}
 
 /** Hashed build assets are immutable; anything else from the client build gets a short cache. */
 async function serveStatic(pathname: string, res: import("node:http").ServerResponse): Promise<boolean> {
-  if (pathname.includes("..") || pathname.endsWith("/")) return false;
+  if (pathname.includes("..") || pathname.endsWith("/") || pathname.endsWith(".map")) return false;
   let decoded: string;
   try {
     decoded = decodeURIComponent(pathname);
@@ -100,9 +99,13 @@ async function serveStatic(pathname: string, res: import("node:http").ServerResp
 export function createWebServer() {
   const cache = new SsrCache(API_BASE_URL, { refresh: refreshPage });
   const server = createServer((req, res) => {
+    if (!/^[A-Za-z0-9_-]{8,64}$/.test(String(req.headers["x-request-id"] ?? ""))) {
+      req.headers["x-request-id"] = randomUUID();
+    }
+    const reqId = String(req.headers["x-request-id"]);
     handle(req, res, cache).catch((error: unknown) => {
       const bad = error instanceof BadRequest || error instanceof URIError;
-      if (!bad) logError(error, { msg: "web request failed", method: req.method, path: (req.url ?? "").split("?")[0]!.slice(0, 200) });
+      if (!bad) logError(error, { msg: "web request failed", reqId, method: req.method, path: (req.url ?? "").split("?")[0]!.slice(0, 200) });
       if (res.headersSent) return res.destroy();
       res.writeHead(bad ? 400 : 500, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
       res.end(bad ? "Bad request" : "Internal error");

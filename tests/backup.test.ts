@@ -136,10 +136,14 @@ test("raw analytics events stay out of the dump, every other table's rows go in"
   await writeFile(dumpPath, dump);
   const { stdout } = await run("pg_restore", ["--list", dumpPath], { maxBuffer: 64 * 1024 * 1024 });
   // Both analytics tables come from this edition's own migrations; an edition without them has neither to check.
-  const [{ events, visitors }] = await sql<{ events: string | null; visitors: string | null }[]>`
-    SELECT to_regclass('public.analytics_events')::text AS events, to_regclass('public.visitor_states')::text AS visitors`;
+  const [{ events, errors, visitors }] = await sql<{ events: string | null; errors: string | null; visitors: string | null }[]>`
+    SELECT to_regclass('public.analytics_events')::text AS events,
+           to_regclass('public.ops_error_signatures')::text AS errors,
+           to_regclass('public.visitor_states')::text AS visitors`;
   if (events) assert.match(stdout, / TABLE public analytics_events /);
   assert.doesNotMatch(stdout, / TABLE DATA public analytics_events /);
+  if (errors) assert.match(stdout, / TABLE public ops_error_signatures /);
+  assert.doesNotMatch(stdout, / TABLE DATA public ops_error_signatures /);
   assert.match(stdout, / TABLE DATA public feedback /);
   if (visitors) assert.match(stdout, / TABLE DATA public visitor_states /);
 });

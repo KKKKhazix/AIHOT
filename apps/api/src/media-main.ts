@@ -9,8 +9,8 @@ import { DEPLOYMENT } from "@aihot/site";
 import { assertProductionSecrets, config } from "@aihot/backend/config";
 import { closeDb, setDbSessionTimeouts, sql } from "@aihot/backend/db";
 import { stopBoss } from "@aihot/backend/jobs/queue";
-import { logError } from "@aihot/backend/lib/log-error";
-import { installModules, serverModules } from "@aihot/backend/modules";
+import { errorSignature, logError } from "@aihot/backend/lib/log-error";
+import { installModules, notifyServerError, serverModules, stopModules } from "@aihot/backend/modules";
 import { SERVER_MODULES } from "@aihot/site/modules/server";
 import { registerMedia } from "./routes/media.ts";
 import { registerOg } from "./routes/og.ts";
@@ -30,6 +30,7 @@ export async function buildMediaApp(): Promise<FastifyInstance> {
   const app = Fastify({
     logger: {
       level: process.env.LOG_LEVEL || "info",
+      base: { svc: "media", release: process.env.AIHOT_RELEASE ?? "dev" },
       redact: ["req.headers.authorization", "req.headers.cookie"],
       serializers: { err: logError, req: (req) => ({ method: req.method, path: req.url.split("?")[0] }) },
     },
@@ -37,7 +38,10 @@ export async function buildMediaApp(): Promise<FastifyInstance> {
     trustProxy: true,
     keepAliveTimeout: 65_000,
     requestTimeout: 65_000,
-    genReqId: () => randomUUID(),
+    genReqId: (req) => {
+      const incoming = req.headers["x-request-id"];
+      return typeof incoming === "string" && /^[A-Za-z0-9._-]{8,64}$/.test(incoming) ? incoming : randomUUID();
+    },
     routerOptions: { ignoreTrailingSlash: false, maxParamLength: 300 },
   });
 
@@ -59,7 +63,7 @@ export async function buildMediaApp(): Promise<FastifyInstance> {
     const path = (req.raw.url ?? "").split("?")[0] ?? "/";
     const ms = Math.round(reply.elapsedTime);
     if (!logs.failures.has(req.raw) && (reply.statusCode >= 500 || (ms >= 1000 && !path.startsWith("/api/img-proxy")))) {
-      req.log.warn({ method: req.method, path, status: reply.statusCode, ms }, "media request");
+      req.log.warn({ reqId: req.id, route: req.routeOptions.url, method: req.method, path, status: reply.statusCode, ms }, "media request");
     }
     for (const m of serverModules()) {
       try {
@@ -110,7 +114,25 @@ export async function buildMediaApp(): Promise<FastifyInstance> {
     if (status === 400 || status === 413 || status === 415) {
       return sendProblem(req, reply, { status, code: "invalid_request", detail: "The request could not be processed." });
     }
-    req.log.error({ err: error }, "media unhandled");
+    const path = (req.raw.url ?? "").split("?")[0] ?? "/";
+    const ms = Math.round(reply.elapsedTime);
+    const logged = logError(error);
+    const sig = errorSignature({ scope: "media", type: logged.type, message: logged.message, top: logged.top });
+    logs.failures.add(req.raw);
+    req.log.error({ route: req.routeOptions.url, status: 503, ms, sig, err: error }, "media unhandled");
+    notifyServerError({
+      source: "media",
+      phase: "request",
+      msg: "media unhandled",
+      error,
+      reqId: req.id,
+      method: req.method,
+      path,
+      route: req.routeOptions.url,
+      status: 503,
+      ms,
+      ua: String(req.headers["user-agent"] ?? ""),
+    });
     return sendProblem(req, reply, { status: 503, code: "temporarily_unavailable", detail: "Temporarily unavailable.", retryAfter: 30 });
   });
 
@@ -138,6 +160,7 @@ if (import.meta.main) {
     stopping = true;
     setTimeout(() => process.exit(1), 10_000).unref();
     await app.close();
+    await stopModules();
     await stopBoss();
     await closeDb();
     process.exit(0);

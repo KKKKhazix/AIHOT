@@ -4,8 +4,8 @@ import type { IncomingMessage } from "node:http";
 import { OAUTH_PROBE_PATHS, resolveRedirect } from "@aihot/contracts/http-policy";
 import { ADMIN } from "@aihot/site";
 import { sql } from "@aihot/backend/db";
-import { logError } from "@aihot/backend/lib/log-error";
-import { serverModules } from "@aihot/backend/modules";
+import { errorSignature, logError } from "@aihot/backend/lib/log-error";
+import { notifyServerError, serverModules } from "@aihot/backend/modules";
 import { registerSite } from "./routes/site.ts";
 import { registerOg } from "./routes/og.ts";
 import { registerAdminAuth } from "./routes/admin-auth.ts";
@@ -53,14 +53,19 @@ export async function buildApp(options: { originCache?: boolean | OriginCacheOpt
   const app = Fastify({
     // Access logs never record query strings (tokens).
     logger: {
-      level: process.env.LOG_LEVEL || "info", redact: ["req.headers.authorization", "req.headers.cookie"],
+      level: process.env.LOG_LEVEL || "info",
+      base: { svc: "api", release: process.env.AIHOT_RELEASE ?? "dev" },
+      redact: ["req.headers.authorization", "req.headers.cookie"],
       serializers: { err: logError, req: (req) => ({ method: req.method, path: req.url.split("?")[0] }) },
     },
     logController: logs,
     trustProxy: true,
     keepAliveTimeout: 65_000,
     requestTimeout: 65_000,
-    genReqId: () => randomUUID(),
+    genReqId: (req) => {
+      const incoming = req.headers["x-request-id"];
+      return typeof incoming === "string" && /^[A-Za-z0-9._-]{8,64}$/.test(incoming) ? incoming : randomUUID();
+    },
     bodyLimit: 10 * 1024 * 1024,
     routerOptions: { ignoreTrailingSlash: false, maxParamLength: 300 },
   });
@@ -85,7 +90,7 @@ export async function buildApp(options: { originCache?: boolean | OriginCacheOpt
     // The reverse proxy logs every request; the process only notes the slow and the failed.
     const ms = Math.round(reply.elapsedTime);
     if (!logs.failures.has(req.raw) && (reply.statusCode >= 500 || (ms >= 1000 && path !== "/api/mcp" && !path.startsWith("/api/img-proxy")))) {
-      req.log.warn({ method: req.method, path, status: reply.statusCode, ms }, "request");
+      req.log.warn({ reqId: req.id, route: req.routeOptions.url, method: req.method, path, status: reply.statusCode, ms }, "request");
     }
     if (path === BOT_READS_PATH || isInternalPrefresh(req)) return;
     for (const m of serverModules()) {
@@ -174,7 +179,25 @@ export async function buildApp(options: { originCache?: boolean | OriginCacheOpt
       req.log.info({ status, code: (error as { code?: string }).code }, "request refused");
       return sendProblem(req, reply, { status: status === 400 ? 400 : status, code: "invalid_request", detail: "The request could not be processed." });
     }
-    req.log.error({ err: error }, "unhandled");
+    const path = (req.raw.url ?? "").split("?")[0] ?? "/";
+    const ms = Math.round(reply.elapsedTime);
+    const logged = logError(error);
+    const sig = errorSignature({ scope: "api", type: logged.type, message: logged.message, top: logged.top });
+    logs.failures.add(req.raw);
+    req.log.error({ route: req.routeOptions.url, status: 503, ms, sig, err: error }, "unhandled");
+    notifyServerError({
+      source: "api",
+      phase: "request",
+      msg: "unhandled",
+      error,
+      reqId: req.id,
+      method: req.method,
+      path,
+      route: req.routeOptions.url,
+      status: 503,
+      ms,
+      ua: String(req.headers["user-agent"] ?? ""),
+    });
     return sendProblem(req, reply, { status: 503, code: "temporarily_unavailable", detail: "Temporarily unavailable.", retryAfter: 30 });
   });
 

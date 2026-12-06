@@ -9,7 +9,9 @@ export function createRenderErrorHandler(documentRelease: string | null) {
   return async (error: unknown, info: Parameters<NonNullable<HydrationOptions["onCaughtError"]>>[1]) => {
     console.error(error, info);
     const failedUrl = window.location.href;
-    if (isRouteErrorResponse(error) || /^\/admin(?:\/|$)/.test(new URL(failedUrl).pathname)
+    if (isRouteErrorResponse(error)) return;
+    (window as Window & { __aihotReportError?: (err: unknown, phase: string) => void }).__aihotReportError?.(error, "render");
+    if (/^\/admin(?:\/|$)/.test(new URL(failedUrl).pathname)
       || !documentRelease || documentRelease === "dev" || checking) return;
     checking = true;
     try {

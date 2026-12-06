@@ -66,6 +66,12 @@ export function pruneGroupingDecisions(before: Date): Promise<number> {
   return inBatches(5000, limit => sql`DELETE FROM grouping_decisions WHERE ctid IN (
     SELECT d.ctid FROM grouping_decisions d WHERE d.created_at < ${before}
       AND NOT (${hasBridge(sql`d`)})
+      -- Kept for good: the newest decision placing a report in each story (redirectEmptiedStories
+      -- finds a regrouped report's old stories here, so their addresses keep redirecting) and roundup
+      -- marks (consolidate.ts never roots or fuses on a roundup).
+      AND d.verdict <> 'roundup'
+      AND (d.story_id IS NULL OR EXISTS (SELECT 1 FROM grouping_decisions s
+        WHERE s.article_id = d.article_id AND s.story_id = d.story_id AND s.id > d.id))
       AND (d.verdict = 'kept'
         OR EXISTS (SELECT 1 FROM grouping_decisions n WHERE n.article_id = d.article_id AND n.id > d.id AND n.verdict <> 'kept')
         OR NOT EXISTS (SELECT 1 FROM grouping_decisions b WHERE b.article_id = d.article_id AND b.id < d.id AND ${hasBridge(sql`b`)}))

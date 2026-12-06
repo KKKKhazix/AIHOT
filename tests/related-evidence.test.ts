@@ -201,3 +201,21 @@ test('retention preserves both bridge formats and a later revocation across publ
   await advertised(a, b, false);
   assert.equal(await pruneGroupingDecisions(cutoff), 0);
 });
+
+test('retention keeps the stories a report sat in and its roundup mark, dropping only repeats', async () => {
+  const first = await story(), second = await story();
+  const moved = await report();
+  const old = new Date('2001-01-01Z'), cutoff = new Date('2001-02-01Z');
+  const insert = async (storyId: number | null, verdict: string, at: Date) => (await sql<{id:string}[]>`
+    INSERT INTO grouping_decisions (article_id, story_id, verdict, candidates, created_at)
+    VALUES (${moved}, ${storyId}, ${verdict}, '[]', ${at}) RETURNING id`)[0]!.id;
+  const repeat = await insert(first.id, 'new-story', old);
+  const lastInFirst = await insert(first.id, 'same-fact', old);
+  const roundup = await insert(null, 'roundup', old);
+  const unmatched = await insert(null, 'signal-unmatched', old);
+  const current = await insert(second.id, 'new-story', old);
+  assert.equal(await pruneGroupingDecisions(cutoff), 2);
+  const left = (await sql<{id:string}[]>`SELECT id FROM grouping_decisions WHERE article_id = ${moved} ORDER BY id`).map(r => r.id);
+  assert.deepEqual(left, [lastInFirst, roundup, current]);
+  assert.ok(!left.includes(repeat) && !left.includes(unmatched));
+});

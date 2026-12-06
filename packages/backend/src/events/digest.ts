@@ -1,7 +1,8 @@
 // Story digest: rewritten incrementally as reports arrive; contradictions with earlier reporting are
 // stated explicitly. Latest progress is bound to a current public report, not generated independently.
 import { z } from "zod";
-import { modelFor } from "../editorial/models.ts";
+import { modelRoute } from "../editorial/models.ts";
+import { invalidateEnglishIdleMark } from "../editorial/english.ts";
 import { beijingDate, beijingTime } from "@aihot/contracts/time";
 import { sql } from "../db.ts";
 import { editorialPolicy } from "../modules.ts";
@@ -51,6 +52,7 @@ export async function composeStoryDigest(storyId: number, opts: { rewrite?: bool
   if (reports.length === 0) {
     const cleared = await sql`UPDATE stories SET digest = NULL, digest_updated_at = NULL, digest_version = NULL, updated_at = now()
       WHERE id = ${storyId} AND version = ${story.version} AND merged_into IS NULL AND digest IS NOT NULL`;
+    if (cleared.count) invalidateEnglishIdleMark();
     return { updated: cleared.count > 0 };
   }
   reports.sort(byReportTime);
@@ -78,7 +80,7 @@ export async function composeStoryDigest(storyId: number, opts: { rewrite?: bool
   // A withdrawal clears the public projection but retains its history. Restoring exactly the same
   // evidence reuses that digest through the normal version/input checks, without another model call.
   const res = !opts.rewrite && sameInputs ? { data: { title: "", digest: last!.digest }, receiptId: last!.receipt_id } : await chatJson({
-    model: await modelFor("digest"), purpose: "story_digest", subject: `story:${storyId}@${ids.length}`, promptVersion: DIGEST_PROMPT_VERSION,
+    ...(await modelRoute("digest")), purpose: "story_digest", subject: `story:${storyId}@${ids.length}`, promptVersion: DIGEST_PROMPT_VERSION,
     system: DIGEST_SYSTEM, user, schema: DigestSchema, ...DIGEST_SAMPLING,
   });
   const reviewed = editorialPolicy().reviewStoryDigest
@@ -116,5 +118,6 @@ export async function composeStoryDigest(storyId: number, opts: { rewrite?: bool
     for (const rid of new Set(allReceipts)) await completeReceipt(tx, rid);
     return true;
   });
+  if (updated) invalidateEnglishIdleMark();
   return updated ? { updated: true, version } : { updated: false };
 }

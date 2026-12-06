@@ -17,10 +17,12 @@ const hooked: string[] = [];
 const hookedAt: number[] = [];
 // Milliseconds the next webhook request takes to reach Feishu.
 let hookDelay = 0;
+let duringSend: (() => Promise<void>) | undefined;
 const hookedBytes: number[] = [];
 let failing = false;
 const provider = await stub(async (_hit, req) => {
   if (req.url.endsWith("/auth/v3/tenant_access_token/internal")) return { code: 0, tenant_access_token: "fictional-token", expire: 7200 };
+  await duringSend?.();
   const body = JSON.parse(req.body);
   if (req.url.endsWith(`/bot/v2/hook/test-${T}`)) {
     assert.equal(body.msg_type, "text");
@@ -60,6 +62,7 @@ beforeEach(async () => {
   hooked.length = 0;
   hookedAt.length = 0;
   hookDelay = 0;
+  duringSend = undefined;
   hookedBytes.length = 0;
   failing = false;
   process.env.FEISHU_APP_ID = "test-app";
@@ -144,3 +147,17 @@ test("a request that reaches Feishu late still leaves 600 ms before the next one
 function gaps() {
   return hookedAt.slice(1).map((t, i) => Math.round(t - hookedAt[i]!)).join(", ");
 }
+
+test("overlapping checks release the advisory lock before notifying and send just one alert", async () => {
+  await heartbeat(true);
+  let sends = 0;
+  duringSend = async () => {
+    sends++;
+    const [row] = await sql`SELECT pg_try_advisory_xact_lock(hashtext('watchdog.worker')) AS acquired`;
+    assert.equal(row!.acquired, true);
+    await checkWorkerHeartbeat();
+  };
+  await checkWorkerHeartbeat();
+  assert.equal(sends, 1);
+  assert.equal(attempts.length, 1);
+});

@@ -1,9 +1,9 @@
 // Collection run for one source: fetch listing → filter → store material → enqueue processing.
 // A failed fetch never advances the success cursor; the source's health reflects consecutive failures.
+import { forEachConcurrent, HttpStatusError } from "../lib/http-fetch.ts";
 import { sql, type Db } from "../db.ts";
 import { fillScheduledPublications, FUTURE_TOLERANCE_MS, resolveMaterialIdentity, reuseExternalMaterialIdentities, STALE_ON_DISCOVERY_MS, upsertMaterial } from "../content/materials.ts";
 import { PresentationMismatch } from "../content/presentation.ts";
-import { HttpStatusError } from "../lib/http-fetch.ts";
 import { identityKeyForUrl } from "../lib/url.ts";
 import { sha256 } from "../lib/ids.ts";
 import { enqueue, QUEUES } from "../jobs/queue.ts";
@@ -14,7 +14,7 @@ import { JINA_URL_PATTERN } from "../providers/jina.ts";
 import { BudgetExceededError, completeReceipt } from "../providers/receipts.ts";
 import { socialdataServerError } from "../providers/socialdata.ts";
 import { fetchRss } from "./rss.ts";
-import { fetchDetail, isCallToActionTitle, needsTitle, readWebList, type DetailNeed } from "./web-list.ts";
+import { fetchDetail, isCallToActionTitle, jinaDetailFields, needsTitle, readWebList, type DetailNeed } from "./web-list.ts";
 import { unsupportedConfig } from "./config-keys.ts";
 import { admitListing, filterPublicationWindow } from "./filters.ts";
 import { readJsonList } from "./json-list.ts";
@@ -206,13 +206,15 @@ export async function enrichDetails(candidates: CollectionCandidate[], source: S
   let providerBudgetSpent = false;
   const start = candidates.findIndex(c => c.identityKey === opts.after) + 1;
   const ordered = [...candidates.slice(start), ...candidates.slice(0, start)];
-  for (const c of ordered) {
+  // The first refusal exhausts this run's paid detail budget before another attempt starts.
+  const jina = jinaDetailFields(source);
+  await forEachConcurrent(ordered, jina.date || jina.title ? 1 : 4, async c => {
     const stored = known.get(c.identityKey!);
-    if (stored && stored.source_id !== source.id) continue;
+    if (stored && stored.source_id !== source.id) return;
     const listingTitle = c.title;
-    if (stored && fromStored(c, stored, source, rules)) continue;
+    if (stored && fromStored(c, stored, source, rules)) return;
     const need = rules === null ? null : detailNeed(c, stored, source, listingTitle);
-    if (!need) continue;
+    if (!need) return;
     const listed = c.publishedAt?.toISOString() ?? null;
     const seen = opts.datedOut[c.identityKey!];
     const remembered = seen?.[1] ? new Date(seen[1]) : null;
@@ -220,7 +222,7 @@ export async function enrichDetails(candidates: CollectionCandidate[], source: S
     if (seen && seen[0] === listed && !opts.admits({ ...c, publishedAt: remembered })) {
       c.publishedAt = remembered;
       reads.listed.set(c.identityKey!, seen);
-      if (currentDateRead(seen)) continue;
+      if (currentDateRead(seen)) return;
     }
     if (providerBudgetSpent || reads.attempts >= opts.budget || retry && Date.now() < Date.parse(retry[1]) + retryWait(retry[0])) {
       reads.pending += 1;
@@ -253,7 +255,7 @@ export async function enrichDetails(candidates: CollectionCandidate[], source: S
         }
       }
     }
-  }
+  });
   return reads;
 }
 
@@ -617,15 +619,18 @@ async function scheduleXShards(): Promise<number> {
 
 /** Every minute: enqueue due sources (enabled, not WeChat/external), oldest due first; X accounts by shard. */
 export async function scheduleDueSources(): Promise<{ enqueued: number; shards: number }> {
-  const rows = await sql<{ id: string }[]>`
-    SELECT id FROM sources
-    WHERE enabled AND kind IN ('rss', 'web_list', 'json_list', 'x_search') AND (next_fetch_at IS NULL OR next_fetch_at <= now()) AND NOT (${sharded()})
-    ORDER BY next_fetch_at NULLS FIRST LIMIT 80`;
-  let enqueued = 0;
-  for (const r of rows) {
-    if (await enqueue(QUEUES.fetchSource, { sourceId: r.id }, { singletonKey: r.id })) enqueued += 1;
-    await sql`UPDATE sources SET next_fetch_at = now() + interval '10 minutes' WHERE id = ${r.id}`;
-  }
+  const enqueued = await sql.begin(async tx => {
+    const rows = await tx<{ id: string }[]>`
+      SELECT id FROM sources
+      WHERE enabled AND kind IN ('rss', 'web_list', 'json_list', 'x_search') AND (next_fetch_at IS NULL OR next_fetch_at <= now()) AND NOT (${sharded()})
+      ORDER BY next_fetch_at NULLS FIRST LIMIT 80 FOR UPDATE SKIP LOCKED`;
+    let enqueued = 0;
+    for (const r of rows) {
+      if (await enqueue(QUEUES.fetchSource, { sourceId: r.id }, { singletonKey: r.id }, tx)) enqueued += 1;
+    }
+    if (rows.length) await tx`UPDATE sources SET next_fetch_at = now() + interval '10 minutes' WHERE id = ANY(${rows.map(r => r.id)}::text[])`;
+    return enqueued;
+  });
   return { enqueued, shards: await scheduleXShards() };
 }
 

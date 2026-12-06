@@ -62,25 +62,34 @@ export function publisherOwnsUrl(source: Publisher, rawUrl: string): boolean {
   });
 }
 
-/** The caller holds the article row lock. Only "promoted" resets processing for a first editorial judgement. */
-export async function reconcileMaterialSource(db: Db, articleId: string, observed?: { sourceId: string; author?: string | null }): Promise<"unchanged" | "reattributed" | "promoted"> {
-  const [article] = await db<{ source_id: string; url: string; author: string | null; participation_mode: string; analyzed: boolean }[]>`
-    SELECT a.source_id, a.url, a.author, s.participation_mode,
-      EXISTS (SELECT 1 FROM analyses an WHERE an.article_id = a.id AND an.input_revision = a.revision AND an.relevance IS NOT NULL) AS analyzed
-    FROM articles a JOIN sources s ON s.id = a.source_id WHERE a.id = ${articleId} FOR UPDATE OF a`;
-  if (!article) return "unchanged";
-  const candidates = await db<Publisher[]>`
-    SELECT s.id, s.kind, s.config, s.participation_mode FROM sources s
-    WHERE s.tier = 'T1'
-      AND (s.config->'publisherRequiresDiscovery' IS DISTINCT FROM 'true'::jsonb
-        OR EXISTS (SELECT 1 FROM article_discoveries d WHERE d.article_id = ${articleId} AND d.source_id = s.id))
-      AND (jsonb_typeof(s.config->'publisherUrlPrefixes') = 'array'
-      OR (s.kind = 'web_list' AND NOT (s.config ? 'publisherUrlPrefixes')
-        AND EXISTS (SELECT 1 FROM article_discoveries d WHERE d.article_id = ${articleId} AND d.source_id = s.id)))`;
-  const owned = candidates.filter((s) => publisherOwnsUrl(s, article.url));
+/** The caller already holds the article lock or just inserted the article. */
+export async function reconcileMaterialSource(db: Db, articleId: string, observed?: { sourceId: string; author?: string | null },
+  locked?: { source_id: string; url: string }): Promise<"unchanged" | "reattributed" | "promoted"> {
+  const identity = locked ?? (await db<{ source_id: string; url: string }[]>`
+    SELECT source_id, url FROM articles WHERE id = ${articleId} FOR UPDATE`)[0];
+  if (!identity) return "unchanged";
+  const rules = await db<Publisher[]>`
+    SELECT id, kind, config, participation_mode FROM sources WHERE tier = 'T1'
+      AND (jsonb_typeof(config->'publisherUrlPrefixes') = 'array'
+        OR (kind = 'web_list' AND NOT (config ? 'publisherUrlPrefixes')))`;
+  let owned = rules.filter(s => publisherOwnsUrl(s, identity.url));
+  if (!owned.some(s => s.id !== identity.source_id)) return "unchanged";
+  const requiresDiscovery = (s: Publisher) => s.config.publisherRequiresDiscovery === true || !Array.isArray(s.config.publisherUrlPrefixes);
+  const required = owned.filter(requiresDiscovery).map(s => s.id);
+  if (required.length) {
+    const discoveries = await db<{ source_id: string }[]>`SELECT source_id FROM article_discoveries
+      WHERE article_id = ${articleId} AND source_id = ANY(${required}::text[])`;
+    const seen = new Set(discoveries.map(d => d.source_id));
+    owned = owned.filter(s => !requiresDiscovery(s) || seen.has(s.id));
+  }
   if (owned.length !== 1) return "unchanged";
   const publisher = owned[0]!;
-  if (publisher.id === article.source_id) return "unchanged";
+  if (publisher.id === identity.source_id) return "unchanged";
+  const [article] = await db<{ author: string | null; participation_mode: string; analyzed: boolean }[]>`
+    SELECT a.author, s.participation_mode, EXISTS (SELECT 1 FROM analyses an WHERE an.article_id = a.id
+      AND an.input_revision = a.revision AND an.relevance IS NOT NULL) AS analyzed
+    FROM articles a JOIN sources s ON s.id = a.source_id WHERE a.id = ${articleId}`;
+  if (!article) return "unchanged";
   const [previous] = await db<{ visibility: string }[]>`SELECT visibility FROM publications WHERE article_id = ${articleId}`;
   const wasReadable = !!previous && hasItemPage({ visibility: previous.visibility, sourceMode: article.participation_mode });
   // Aggregator submitters are not article authors. Keep a name only from the publisher discovery.
@@ -92,7 +101,7 @@ export async function reconcileMaterialSource(db: Db, articleId: string, observe
     ${needsProcessing ? sql`, processing_state = 'new', processing_queued_at = NULL, ${groupingReset()}` : sql``}
     WHERE id = ${articleId}`;
   await audit("system", "article.attribution", `content:${articleId}`, "唯一 T1 原发信源与已验证 URL 范围一致（显式配置或已观察官网列表）",
-    { sourceId: article.source_id, author: article.author }, { sourceId: publisher.id, author }, { db });
+    { sourceId: identity.source_id, author: article.author }, { sourceId: publisher.id, author }, { db });
   // This changes attribution and the public seat, not the judgement or selection threshold.
   const published = await publishArticleTx(db as Parameters<typeof publishArticleTx>[0], articleId);
   if (wasReadable && published?.changed) await emit("articleChanged", { id: articleId, kind: "content", reduced: published.reduced, reason: "publisher attribution" }, db);

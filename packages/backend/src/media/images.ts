@@ -3,7 +3,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { brotliCompressSync, constants as zlibConstants } from "node:zlib";
+import { brotliCompress, constants as zlibConstants } from "node:zlib";
 import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import sharp, { type Sharp } from "sharp";
@@ -39,7 +39,8 @@ const failures = new Map<string, { until: number; error: unknown }>();
 
 // Bounded hot memory LRU for small finalized renditions (avatars, icons, thumbnails).
 // Validated by file mtime + size so cross-process replacements (e.g. worker GIF->WebP) stay coherent.
-const HOT_IMAGE_MAX_BYTES = 48 * 1024 * 1024;
+const compressSvg = promisify(brotliCompress);
+let hotImageLimit = 48 * 1024 * 1024;
 const HOT_IMAGE_MAX_ITEM_BYTES = 192 * 1024;
 interface HotImageEntry { body: Buffer; type: string; mtimeMs: number; etag: string }
 const hotImages = new Map<string, HotImageEntry>();
@@ -67,14 +68,23 @@ function parseEtagSidecar(raw: string | null, bytes: number, type: string): stri
   return parts[2];
 }
 
+export function setHotImageCacheLimit(maxBytes: number): void {
+  hotImageLimit = maxBytes;
+  for (const [key, entry] of hotImages) {
+    if (hotImageBytes <= maxBytes) break;
+    hotImages.delete(key);
+    hotImageBytes -= entry.body.length;
+  }
+}
+
 function rememberHotImage(key: string, entry: HotImageEntry): void {
-  if (entry.body.length > HOT_IMAGE_MAX_ITEM_BYTES) return;
+  if (!hotImageLimit || entry.body.length > Math.min(HOT_IMAGE_MAX_ITEM_BYTES, hotImageLimit)) return;
   const prev = hotImages.get(key);
   if (prev) {
     hotImageBytes -= prev.body.length;
     hotImages.delete(key);
   }
-  while (hotImageBytes + entry.body.length > HOT_IMAGE_MAX_BYTES) {
+  while (hotImageBytes + entry.body.length > hotImageLimit) {
     const oldest = hotImages.keys().next().value;
     if (oldest === undefined) break;
     hotImageBytes -= hotImages.get(oldest)!.body.length;
@@ -529,9 +539,9 @@ async function encodeImage(body: Buffer, upstreamType: string, mode: string, vec
     const webp = await image.webp({ quality: 88, alphaQuality: 100, smartSubsample: true, effort: 4 }).toBuffer();
     // SVG is compressed as text in transit. Rasterizing a compact transfer would add bytes even
     // when its uncompressed file is larger; retain its sharp vector representation in that case.
-    if (vectors && type === "image/svg+xml" && !avatar && webp.length >= brotliCompressSync(body, {
+    if (vectors && type === "image/svg+xml" && !avatar && webp.length >= (await compressSvg(body, {
       params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 5 },
-    }).length) return { body, type };
+    })).length) return { body, type };
     return { body: webp, type: "image/webp" };
   }
   if (type === "image/webp") return { body: await image.webp({ quality: 82 }).toBuffer(), type };

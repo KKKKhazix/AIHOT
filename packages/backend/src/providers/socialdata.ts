@@ -1,4 +1,5 @@
 // SocialData (X search). Paid per request: every call goes through receipts and the budget.
+import { rejectConnectFailure } from "./llm.ts";
 import { setTimeout as sleep } from "node:timers/promises";
 import { credential } from "../config.ts";
 import { guardedFetch } from "../lib/http-fetch.ts";
@@ -108,6 +109,7 @@ async function getOnce<T>(path: string, request: Omit<ReceiptRequest, "service">
       // Direct search worked while the proxy returned timeouts and upstream errors; the proxy
       // remains useful when the direct connection itself times out before a request is sent.
       route: "direct-first",
+      beforeSendError: rejectConnectFailure,
     });
     if (res.status === 404 && read.missing) return { response: null, usage: read.missing, cost: objectsCost(0) };
     const text = res.text();

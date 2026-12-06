@@ -9,7 +9,6 @@ const MAX_RETRIES = 6;
 
 export async function registerNotifyJobs(boss: PgBoss) {
   await work(boss, QUEUES.notifySelected, { localConcurrency: 1, pollingIntervalSeconds: 5 }, async ({ articleId, attempt = 0 }) => {
-    // The push makes chat apps unfurl the link: have its share image ready (first attempt only).
     if (!attempt) await warmShareImage(articleId);
     const outcome = await pushSelected(articleId);
     if (outcome.status === "retry" && attempt < MAX_RETRIES) {

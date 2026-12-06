@@ -2,6 +2,7 @@
 // operations alert delivery (Agent hub /tell, alert webhook, fallback ops chat) and content webhooks.
 // Alert domain types/formatters live in lib/alerts.ts; feedback forwarding lives in operations/feedback.ts.
 // Everything outward is off unless explicitly enabled (development and tests stay silent).
+import { shared } from "../lib/cache.ts";
 import { createHash } from "node:crypto";
 import { config, credential, feishuInternalEnabled } from "../config.ts";
 
@@ -9,7 +10,7 @@ const API = "https://open.feishu.cn/open-apis";
 
 let tokenCache: { token: string; expires: number } | null = null;
 
-async function tenantToken(): Promise<string> {
+const tenantToken = shared<void, string>(() => "tenant", async () => {
   if (tokenCache && tokenCache.expires > Date.now() + 60_000) return tokenCache.token;
   const appId = credential("integrations", "FEISHU_APP_ID");
   const appSecret = credential("integrations", "FEISHU_APP_SECRET");
@@ -20,11 +21,15 @@ async function tenantToken(): Promise<string> {
     body: JSON.stringify({ app_id: appId, app_secret: appSecret }),
     signal: AbortSignal.timeout(15_000),
   });
+  if (!res.ok) {
+    await res.body?.cancel();
+    throw new Error(`feishu token: HTTP ${res.status}`);
+  }
   const json = (await res.json()) as { code: number; tenant_access_token?: string; expire?: number; msg?: string };
   if (json.code !== 0 || !json.tenant_access_token) throw new Error(`feishu token: ${json.msg}`);
   tokenCache = { token: json.tenant_access_token, expires: Date.now() + (json.expire ?? 3600) * 1000 };
   return tokenCache.token;
-}
+});
 
 /** Feishu's answers that the picture itself is unacceptable (bad image, too large, empty): trying again cannot help. */
 const IMAGE_REFUSED = new Set([234001, 234006, 234010, 234011]);

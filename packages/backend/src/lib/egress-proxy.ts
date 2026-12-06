@@ -2,18 +2,18 @@
 // can spend 20 s on a blocked name and occupy the lookup pool for unrelated images. Letting the proxy
 // resolve an unchecked name instead would allow DNS rebinding into this host or its private network.
 import net from "node:net";
-import { Client, ProxyAgent, request, type Agent, type Dispatcher } from "undici";
+import { Pool, ProxyAgent, request, type Agent, type Dispatcher } from "undici";
 import { isBlockedAddress } from "./url.ts";
 
 // HTTP/2 idle-socket cleanup can emit an unhandled stream error after a request has finished.
 // Apply the same protocol restriction to destinations, DNS-over-HTTPS and TLS proxy connections.
-export const OUTBOUND_HTTP_OPTIONS = { allowH2: false } as const;
+export const OUTBOUND_HTTP_OPTIONS = { allowH2: false, connectTimeout: 8_000 } as const;
 
 type Resolve = (hostname: string) => Promise<string[]>;
-type ConnectOptions<T> = Omit<Dispatcher.ConnectOptions<T>, "origin">;
-type ConnectCallback<T> = (error: Error | null, data: Dispatcher.ConnectData<T>) => void;
+type ConnectOptions = Omit<Dispatcher.ConnectOptions, "origin">;
+type ConnectCallback = (error: Error | null, data: Dispatcher.ConnectData) => void;
 
-class PinnedProxyClient extends Client {
+class PinnedProxyPool extends Pool {
   private readonly resolve: Resolve;
   private readonly pin: boolean;
   constructor(origin: URL, options: object, resolve: Resolve, pin: boolean) {
@@ -22,15 +22,15 @@ class PinnedProxyClient extends Client {
     this.pin = pin;
   }
 
-  override connect<T = null>(options: ConnectOptions<T>): Promise<Dispatcher.ConnectData<T>>;
-  override connect<T = null>(options: ConnectOptions<T>, callback: ConnectCallback<T>): void;
-  override connect<T = null>(options: ConnectOptions<T>, callback?: ConnectCallback<T>): Promise<Dispatcher.ConnectData<T>> | void {
+  override connect(options: ConnectOptions): Promise<Dispatcher.ConnectData>;
+  override connect(options: ConnectOptions, callback: ConnectCallback): void;
+  override connect(options: ConnectOptions, callback?: ConnectCallback): Promise<Dispatcher.ConnectData> | void {
     const work = this.connectPublic(options);
     if (!callback) return work;
     void work.then((data) => callback(null, data), (error: Error) => callback(error, undefined as never));
   }
 
-  private async connectPublic<T>(options: ConnectOptions<T>): Promise<Dispatcher.ConnectData<T>> {
+  private async connectPublic(options: ConnectOptions): Promise<Dispatcher.ConnectData> {
     const target = new URL(`http://${options.path}`);
     const host = target.hostname.replace(/^\[|\]$/g, "");
     // The address check always runs (the resolve is the same DoH that guardedFetch's SSRF guard uses).
@@ -52,7 +52,7 @@ class PinnedProxyClient extends Client {
 
 export function createEgressProxy(proxyUrl: string, resolve: Resolve, factory?: Agent.Options["factory"], pinDns = true): ProxyAgent {
   return new ProxyAgent({ uri: proxyUrl, ...OUTBOUND_HTTP_OPTIONS, proxyTls: OUTBOUND_HTTP_OPTIONS,
-    proxyTunnel: true, factory, clientFactory: (origin, options) => new PinnedProxyClient(origin, options, resolve, pinDns) });
+    proxyTunnel: true, factory, clientFactory: (origin, options) => new PinnedProxyPool(origin, { ...options, connections: 64 }, resolve, pinDns) });
 }
 
 /**
@@ -67,7 +67,11 @@ export function createEgressResolver(proxyUrl: string, upstreams: string[] = ["h
   const pending = new Map<string, Promise<string[]>>();
   return (host) => {
     const cached = cache.get(host);
-    if (cached && cached.until > Date.now()) return Promise.resolve(cached.addresses);
+    if (cached && cached.until > Date.now()) {
+      cache.delete(host);
+      cache.set(host, cached);
+      return Promise.resolve(cached.addresses);
+    }
     let work = pending.get(host);
     if (!work) {
       work = (async () => {
@@ -75,28 +79,35 @@ export function createEgressResolver(proxyUrl: string, upstreams: string[] = ["h
         let records: Array<{ type: number; data: string; TTL: number }> | null = null;
         let lastError: unknown;
         for (const upstream of upstreams) {
-          const settled = await Promise.allSettled(types.map(async (type) => {
+          const lookup = async (type: string) => {
             const url = new URL(upstream);
             url.search = new URLSearchParams({ name: host, type }).toString();
             const res = await request(url, { dispatcher: dns, signal: AbortSignal.timeout(5_000), headers: { accept: "application/dns-json" } });
             if (res.statusCode !== 200) { await res.body.dump(); throw new Error(`DNS upstream ${res.statusCode}`); }
             const data = await res.body.json() as { Status?: number; Answer?: Array<{ type: number; data: string; TTL: number }> };
             if (data.Status !== 0) throw new Error(`DNS lookup failed for ${host}`);
-            return (data.Answer ?? []).filter((a) => a.type === 1 || a.type === 28);
-          }));
-          const answered = settled.flatMap((r) => r.status === "fulfilled" ? r.value : []);
-          // An internal answer ends the lookup even when the other query failed: the next upstream never outvotes it.
-          if (answered.some((a) => isBlockedAddress(a.data))) throw new Error(`Blocked proxy address for ${host}`);
-          const failed = settled.find((r): r is PromiseRejectedResult => r.status === "rejected");
-          if (!failed) { records = answered; break; }
-          lastError = failed.reason;
+            return (data.Answer ?? []).filter(a => a.type === 1 || a.type === 28);
+          };
+          const results = await Promise.all(types.map(type => lookup(type).then(answers => {
+            // Reject a private answer immediately, even if the sibling query has stalled.
+            if (answers.some(a => isBlockedAddress(a.data))) throw new Error(`Blocked proxy address for ${host}`);
+            return { answers };
+          }, (error: unknown) => ({ error }))));
+          const failed = results.find(r => "error" in r);
+          const ipv4 = results[0]!;
+          if (!failed || ("answers" in ipv4 && ipv4.answers.some(r => r.type === 1 && net.isIPv4(r.data)))) {
+            records = results.flatMap(r => "answers" in r ? r.answers : []);
+            break;
+          }
+          lastError = failed.error;
         }
         if (!records) throw lastError;
         const addresses = records.map((r) => r.data);
         if (!addresses.length || addresses.some(isBlockedAddress)) throw new Error(`Blocked proxy address for ${host}`);
         cache.delete(host);
-        if (cache.size >= 256) cache.delete(cache.keys().next().value!);
-        cache.set(host, { addresses, until: Date.now() + Math.max(0, Math.min(60, ...records.map((r) => r.TTL || 0))) * 1000 });
+        if (cache.size >= 2048) cache.delete(cache.keys().next().value!);
+        const ttl = Math.min(300, ...records.map(r => r.TTL || 0));
+        if (ttl > 0) cache.set(host, { addresses, until: Date.now() + Math.max(60, ttl) * 1000 });
         return addresses;
       })().finally(() => pending.delete(host));
       pending.set(host, work);

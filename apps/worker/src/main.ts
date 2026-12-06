@@ -1,7 +1,10 @@
 // Worker process: queues and schedules for collection, processing, events, reports and ops, and the site's
 // modules (site/modules/server.ts).
 import { assertProductionSecrets, collectionEnabled } from "@aihot/backend/config";
-import { closeDb } from "@aihot/backend/db";
+import { setHotImageCacheLimit } from "@aihot/backend/media/images";
+import { setOriginConcurrencyLimit } from "@aihot/backend/lib/http-fetch";
+import { dispatchLocalCacheInvalidation, listenPublicCache } from "@aihot/backend/lib/cache-notify";
+import { closeDb, setDbSessionTimeouts } from "@aihot/backend/db";
 import { getBoss, stopBoss, workModuleQueues } from "@aihot/backend/jobs/queue";
 import { installModules } from "@aihot/backend/modules";
 import { SERVER_MODULES } from "@aihot/site/modules/server";
@@ -15,12 +18,17 @@ import { ensureContentTargets } from "@aihot/backend/notify/deliver";
 import { startHeartbeat } from "@aihot/backend/operations/heartbeat";
 import { closeInterruptedRuns } from "@aihot/backend/jobs/runs";
 
+setDbSessionTimeouts({ statementTimeoutMs: 120_000, idleInTransactionTimeoutMs: 60_000 });
+setHotImageCacheLimit(0);
+setOriginConcurrencyLimit(4);
 installModules(SERVER_MODULES);
 assertProductionSecrets([["auth", "IMG_PROXY_SIGN_SECRET"]]);
 
 await ensureContentTargets();
 await closeInterruptedRuns();
 const boss = await getBoss({ supervise: true });
+const clearLocalCaches = () => dispatchLocalCacheInvalidation("all");
+const stopCacheListener = await listenPublicCache(dispatchLocalCacheInvalidation, { onConnect: clearLocalCaches, onDisconnect: clearLocalCaches });
 await registerContentJobs(boss);
 if (collectionEnabled()) await registerSourceJobs(boss);
 await registerEventJobs(boss);
@@ -39,6 +47,7 @@ const shutdown = async () => {
   console.log(JSON.stringify({ level: "info", msg: "worker stopping" }));
   clearInterval(heartbeat);
   await stopBoss();
+  await stopCacheListener();
   const closing = performance.now();
   await closeDb();
   console.log(JSON.stringify({ level: "info", msg: "worker stopped", elapsedMs: Math.round(performance.now() - started),

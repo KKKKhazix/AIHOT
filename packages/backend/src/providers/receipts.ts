@@ -292,6 +292,19 @@ async function checkBudget(tx: Db, service: string, model?: string | null): Prom
 export async function paidRequest(req: ReceiptRequest, call: () => Promise<CallOutcome>, beforeRequest?: (tx: Db) => Promise<void>): Promise<ReceiptResult> {
   const logicalKey = logicalKeyFor(req);
 
+  const [saved] = await sql<Pick<ReceiptRow, "id" | "response">[]>`SELECT id, response FROM receipts
+    WHERE logical_key = ${logicalKey} AND status IN ('received', 'completed')`;
+  if (saved) {
+    const payload = saved.response;
+    const isObject = payload !== null && typeof payload === "object";
+    // completeReceipt removes data after storing the vectors. Coordinate their re-read under the service lock.
+    const missingVectors = req.purpose === "embedding" && !(isObject && "data" in payload);
+    const pruned = isObject && "pruned" in payload;
+    if (!missingVectors && !pruned && !isArchivedReceiptResponse(payload)) {
+      return { receiptId: saved.id, response: payload, reused: true };
+    }
+  }
+
   const claimed = await sql.begin(async (tx) => {
     // Serialise budget checks per service so concurrent workers cannot overshoot.
     await tx`SELECT pg_advisory_xact_lock(hashtext(${"budget:" + req.service}))`;

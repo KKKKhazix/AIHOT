@@ -1,4 +1,3 @@
-import { describePublicationTime } from "../sources/dates.ts";
 // analyzeArticle: the judging and writing steps, each with its own prompt from the industry pack
 // (industry/prompts/):
 // Without material (only a title) or a displayable original post, the item waits for a new material
@@ -7,10 +6,11 @@ import { describePublicationTime } from "../sources/dates.ts";
 //      item; a BLOCK on an original post without text counts as UNKNOWN;
 //   2. score: two independent scores against the source's threshold (tier and class, industry/selection.ts) decide 精选;
 //   3. structure: category, tags, subjects and the current news fact, beside scoring;
-//   4. writing, once the structure is in: the Chinese title, summary and reason by the content
+//   4. writing, once the scores are in: the Chinese title, summary and reason by the content
 //      understanding for selected and near-selected items, by the cheaper title/summary prompts for the rest;
 //      copy that uses a word the site keeps from readers (industry/wording.ts) goes back once to change only those.
 // Material with only a title or a feed summary has its article page fetched before it is judged.
+import { describePublicationTime } from "../sources/dates.ts";
 import { z } from "zod";
 import { CATEGORY_KEYS } from "@aihot/contracts/taxonomy";
 import { CATEGORIES } from "@aihot/industry/taxonomy";
@@ -233,10 +233,10 @@ const subjectOf = (a: AnalyzeInputArticle) => `article:${a.id}@${a.revision}`;
 const tagged = (attemptTag: string | undefined, step: string) => [attemptTag, step].filter(Boolean).join(":") || undefined;
 
 async function runPrefilter(a: AnalyzeInputArticle, opts: StepOpts): Promise<NonNullable<AnalysisRun["prefilter"]>> {
-  const model = await modelFor("prefilter");
+  const route = await modelRoute("prefilter");
   checkAnalysisRunning();
   const res = await chatJson({
-    model,
+    ...route,
     purpose: "prefilter_article",
     subject: subjectOf(a),
     promptVersion: PROMPT_VERSIONS.prefilter,
@@ -275,7 +275,8 @@ async function runScores(
   opts: StepOpts,
   onReceipt?: ReceiptObserver,
 ): Promise<NonNullable<AnalysisRun["scores"]>> {
-  const model = opts.scoreModel ?? (await modelFor("score"));
+  const route = opts.scoreModel ? { model: opts.scoreModel } : await modelRoute("score");
+  const { model } = route;
   const call = scoreCall(model);
   const input = buildScoreInput(a);
   const values: number[] = [];
@@ -286,7 +287,7 @@ async function runScores(
     checkAnalysisRunning();
     try {
       const res = await chatJson({
-        model, purpose: "score_article", subject: subjectOf(a), promptVersion: PROMPT_VERSIONS.score, system: SCORE_SYSTEM, user: input,
+        ...route, purpose: "score_article", subject: subjectOf(a), promptVersion: PROMPT_VERSIONS.score, system: SCORE_SYSTEM, user: input,
         schema: ScoreSchema, temperature: call.temperature, maxTokens: call.maxTokens, timeoutMs: call.timeoutMs,
         // Each call is its own paid request; an explicit re-evaluation gets new ones.
         attemptTag: tagged(opts.attemptTag, `score-${i + 1}`),
@@ -336,18 +337,18 @@ export async function runStructure(a: AnalyzeInputArticle, opts: StepOpts = {}):
 
 /** Content understanding grounded in the original; null on a content-filter refusal. */
 export async function runUnderstand(a: AnalyzeInputArticle, opts: StepOpts = {}): Promise<AnalysisRun["writing"]> {
-  const model = await modelFor("understand");
+  const route = await modelRoute("understand");
   const text = understandUser(a);
   const call = (image: ContentPart | null) => {
     checkAnalysisRunning();
     return chatJson({
-      model, purpose: "understand_article", subject: subjectOf(a), promptVersion: PROMPT_VERSIONS.understand, system: UNDERSTAND_SYSTEM,
+      ...route, purpose: "understand_article", subject: subjectOf(a), promptVersion: PROMPT_VERSIONS.understand, system: UNDERSTAND_SYSTEM,
       user: image ? [{ type: "text", text }, image] : text, schema: UnderstandSchema, temperature: 0.2, maxTokens: 16_384,
       timeoutMs: 180_000, attemptTag: tagged(opts.attemptTag, "understand"),
     });
   };
   // Image input is opt-in: an unspecified capability must not become a paid provider probe.
-  const image = modelSupportsVision(model) ? await firstImagePart(a) : null;
+  const image = modelSupportsVision(route.model) ? await firstImagePart(a) : null;
   let res: Awaited<ReturnType<typeof call>>;
   try {
     res = await call(image);
@@ -488,46 +489,33 @@ export async function runAnalysis(a: AnalyzeInputArticle, opts: StepOpts = {}): 
   const original = originalPostCopy(a.xPost, a.url);
   const failClosedRefusal = Boolean(editorialPolicy().reviewAnalysis);
   // The structure step needs nothing from the scores: it runs beside them.
-  const structure = runStructure(a, opts).then((value) => ({ value }), (error: unknown) => ({ error }));
-  try {
-    let scores: AnalysisRun["scores"];
-    try {
-      scores = await runSelectionScores(a, opts);
-    } catch (scoreError) {
-      if (failClosedRefusal) {
-        const s = await structure;
-        if ("error" in s && providerContentRefused(s.error)) throw s.error;
-      }
-      throw scoreError;
-    }
-    const s = await structure;
-    if (failClosedRefusal && scores?.refused) {
-      return { prefilter, scores, writing: null, structure: "error" in s ? null : s.value };
-    }
-    if ("error" in s) throw s.error;
-    const sum = scoreSum(scores);
-    const near = scoresSelect(scores) || (sum !== null && sum > UNDERSTAND_FLOOR * SCORE_CALLS);
-    // Writing checks the material itself and is never handed the structure's fact: given those
-    // extracted conclusions, it rewrote copy that had been right.
-    const understood = !original && near ? await runUnderstand(a, opts) : undefined;
-    if (failClosedRefusal && understood === null) {
-      return {
-        prefilter,
-        scores,
-        writing: { kind: "none", model: null, titleZh: "", summaryZh: "", reasonZh: null, understandRefused: true, receiptIds: [], reused: false },
-        structure: s.value,
-      };
-    }
-    const baseWriting: NonNullable<AnalysisRun["writing"]> = original
-      ? { kind: "verbatim", model: null, titleZh: original.title, summaryZh: original.summary ?? "", reasonZh: null, receiptIds: [], reused: true }
-      : await mendWording(a, understood ?? (await runSummarize(a, opts)), opts);
-    const writing = understood === null ? { ...baseWriting, understandRefused: true } : baseWriting;
-    return { prefilter, scores, writing, structure: s.value };
-  } finally {
-    // A score/writing error or deploy must not let the job finish while a paid structure request
-    // still owns a response. It settles and stores its receipt before shutdown can close the DB.
-    await structure;
+  const [structure, scoring] = await Promise.allSettled([runStructure(a, opts), runSelectionScores(a, opts)]);
+  if (scoring.status === "rejected") {
+    if (failClosedRefusal && structure.status === "rejected" && providerContentRefused(structure.reason)) throw structure.reason;
+    throw scoring.reason;
   }
+  const scores = scoring.value;
+  if (failClosedRefusal && scores?.refused) {
+    return { prefilter, scores, writing: null, structure: structure.status === "fulfilled" ? structure.value : null };
+  }
+  if (structure.status === "rejected") throw structure.reason;
+  const sum = scoreSum(scores);
+  const near = scoresSelect(scores) || (sum !== null && sum > UNDERSTAND_FLOOR * SCORE_CALLS);
+  // Writing checks the material itself and is never handed the structure's extracted conclusions.
+  const understood = !original && near ? await runUnderstand(a, opts) : undefined;
+  if (failClosedRefusal && understood === null) {
+    return {
+      prefilter,
+      scores,
+      writing: { kind: "none", model: null, titleZh: "", summaryZh: "", reasonZh: null, understandRefused: true, receiptIds: [], reused: false },
+      structure: structure.value,
+    };
+  }
+  const baseWriting: NonNullable<AnalysisRun["writing"]> = original
+    ? { kind: "verbatim", model: null, titleZh: original.title, summaryZh: original.summary ?? "", reasonZh: null, receiptIds: [], reused: true }
+    : await mendWording(a, understood ?? await runSummarize(a, opts), opts);
+  const writing = understood === null ? { ...baseWriting, understandRefused: true } : baseWriting;
+  return { prefilter, scores, writing, structure: structure.value };
 }
 
 /** One judgement from the steps: the selection rule, the reader-facing copy and the structure. */

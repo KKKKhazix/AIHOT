@@ -25,10 +25,12 @@ export function ssim(a: Luma, b: Luma): number | null {
   const C1 = (0.01 * 255) ** 2;
   const C2 = (0.03 * 255) ** 2;
   const w = a.width;
+  // Subsample whole full-resolution windows on large images to preserve fine edge detail.
+  const stride = 4 * Math.ceil(Math.max(w, a.height) / 512);
   let sum = 0;
   let windows = 0;
-  for (let y = 0; y + 8 <= a.height; y += 4) {
-    for (let x = 0; x + 8 <= w; x += 4) {
+  for (let y = 0; y + 8 <= a.height; y += stride) {
+    for (let x = 0; x + 8 <= w; x += stride) {
       let ma = 0;
       let mb = 0;
       for (let j = 0; j < 8; j++) for (let i = 0; i < 8; i++) { ma += a.values[(y + j) * w + x + i]!; mb += b.values[(y + j) * w + x + i]!; }

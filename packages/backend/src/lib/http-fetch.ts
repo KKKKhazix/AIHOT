@@ -1,7 +1,7 @@
 // Outbound HTTP for collectors, the image proxy and the paid APIs: SSRF guard, routing, limits.
 import net from "node:net";
 import { addAbortListener } from "node:events";
-import { Agent, Pool, ProxyAgent, fetch as undiciFetch, getGlobalDispatcher, type Dispatcher } from "undici";
+import { Agent, Pool, ProxyAgent, errors, fetch as undiciFetch, getGlobalDispatcher, type Dispatcher } from "undici";
 import { config } from "../config.ts";
 import { assertPublicUrl, guardedLookup } from "./url.ts";
 import { createEgressProxy, createEgressResolver, OUTBOUND_HTTP_OPTIONS } from "./egress-proxy.ts";
@@ -41,10 +41,12 @@ function proxied(url: URL, route: EgressRoute, privateHosts: readonly string[]):
   return net.isIP(host) === 0 && !privateHosts.includes(host) && !host.endsWith(".cn") && !host.endsWith(".local") && !DEPLOYMENT.directFetchHosts.includes(host);
 }
 
+const DESTINATION_CONNECTIONS = 8;
+
 // Per-edition limits are optional; missing hosts keep the runtime default (normally 16 KiB).
 function destinationPool(origin: string | URL, options: object): Pool {
   const limits = (DEPLOYMENT as { responseHeaderLimits?: Partial<Record<string, number>> }).responseHeaderLimits;
-  return new Pool(origin, { ...options, maxHeaderSize: limits?.[new URL(origin).hostname] });
+  return new Pool(origin, { ...options, connections: DESTINATION_CONNECTIONS, connectTimeout: 8_000, keepAliveTimeout: 30_000, maxHeaderSize: limits?.[new URL(origin).hostname] });
 }
 
 function dispatcherFor(viaProxy: boolean, privateHost: boolean): Dispatcher | undefined {
@@ -109,6 +111,8 @@ export interface GuardedFetchOptions {
   redirectPolicy?: "same-origin";
   /** "egress" by default; see EgressRoute. */
   route?: EgressRoute;
+  /** Paid clients may classify a port/DNS failure only before any request to the provider started. */
+  beforeSendError?: (error: unknown) => never;
   /**
    * The URL is an address the administrator configured (listing-fetch.ts): when its host is listed in
    * PRIVATE_FEED_HOSTS it may be a private service. Redirects to any other host keep the normal rules.
@@ -147,6 +151,70 @@ export const DEFAULT_UA = `Mozilla/5.0 (compatible; ${SITE.crawlerName}; +${conf
 /** The language a source asked for (its config.acceptLanguage), replacing the default preference above. */
 export const languageHeaders = (language: string | undefined): Record<string, string> => language ? { "accept-language": language } : {};
 
+/** On error, drain I/O already started before returning to the caller. */
+export async function forEachConcurrent<T>(items: readonly T[], limit: number, visit: (item: T, index: number) => Promise<void>) {
+  const queue = items.entries();
+  let stopped = false;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (!stopped) {
+      const next = queue.next();
+      if (next.done) return;
+      try {
+        await visit(next.value[1], next.value[0]);
+      } catch (error) {
+        stopped = true;
+        throw error;
+      }
+    }
+  });
+  const results = await Promise.allSettled(workers);
+  const failure = results.find(r => r.status === "rejected");
+  if (failure) throw failure.reason;
+}
+
+type OriginSlots = { active: number; waiting: Set<() => void> };
+const origins = new Map<string, OriginSlots>();
+let originConcurrencyLimit = DESTINATION_CONNECTIONS;
+
+function admitWaiting(slots: OriginSlots) {
+  for (const admit of slots.waiting) {
+    if (slots.active >= originConcurrencyLimit) break;
+    slots.waiting.delete(admit);
+    admit();
+  }
+}
+
+/** Per-process limit on concurrent requests to one origin. A nonpositive limit admits all requests. */
+export function setOriginConcurrencyLimit(limit: number) {
+  originConcurrencyLimit = limit > 0 ? limit : Infinity;
+  for (const slots of origins.values()) admitWaiting(slots);
+}
+
+async function acquireOrigin(origin: string, signal: AbortSignal) {
+  signal.throwIfAborted();
+  const slots = origins.get(origin) ?? { active: 0, waiting: new Set<() => void>() };
+  origins.set(origin, slots);
+  if (slots.active < originConcurrencyLimit) slots.active++;
+  else await new Promise<void>((resolve, reject) => {
+    const admit = () => {
+      slots.active++;
+      signal.removeEventListener("abort", abort);
+      resolve();
+    };
+    const abort = () => {
+      slots.waiting.delete(admit);
+      reject(signal.reason);
+    };
+    slots.waiting.add(admit);
+    signal.addEventListener("abort", abort, { once: true });
+  });
+  return () => {
+    slots.active--;
+    admitWaiting(slots);
+    if (!slots.active) origins.delete(origin);
+  };
+}
+
 export async function guardedFetch(input: string, opts: GuardedFetchOptions = {}): Promise<GuardedResponse> {
   // One budget includes DNS, every redirect and the body. Restarting it at each hop allowed a
   // nominal 20 s image request to occupy the API for minutes.
@@ -156,7 +224,7 @@ export async function guardedFetch(input: string, opts: GuardedFetchOptions = {}
   const privateHosts = opts.privateFeedHost && config.privateFeedHosts.includes(configuredHost) ? [configuredHost] : [];
   const check = (target: string) => withinDeadline(assertPublicUrl(target, config.allowPrivateNetworkFetch,
     proxied(new URL(target), route, privateHosts) ? egressResolver() : undefined, privateHosts), signal);
-  let url = await check(input);
+  let url = new URL(input);
   const maxRedirects = opts.maxRedirects ?? 5;
   const maxBytes = opts.maxBytes ?? 8 * 1024 * 1024;
   const headers = new Headers({ "user-agent": DEFAULT_UA, "accept-language": "zh-CN,zh;q=0.9,en;q=0.8" });
@@ -169,81 +237,98 @@ export async function guardedFetch(input: string, opts: GuardedFetchOptions = {}
   let method = (opts.method ?? "GET").toUpperCase();
   let requestBody = opts.body;
   for (let hop = 0; ; hop++) {
-    const viaProxy = proxied(url, route, privateHosts);
-    const privateHost = privateHosts.includes(hostOf(url));
-    const primary = dispatcherFor(viaProxy, privateHost);
-    const canSwitch = opts.route === "direct-first" && hop === 0 && proxied(url, "egress", privateHosts);
-    let requestStarted = false;
-    const dispatcher = canSwitch ? (primary ?? getGlobalDispatcher()).compose(dispatch => (options, handler) => {
-      const onRequestStart = handler.onRequestStart;
-      handler.onRequestStart = function (controller, context) {
-        requestStarted = true;
-        onRequestStart?.call(this, controller, context);
-      };
-      return dispatch(options, handler);
-    }) : primary;
-    const send = (dispatcher: Dispatcher | undefined) => undiciFetch(url, {
-      method,
-      headers: Object.fromEntries(headers),
-      body: requestBody,
-      redirect: "manual",
-      dispatcher,
-      signal,
-    });
-    const res = await send(dispatcher).catch(async (error: unknown) => {
-      const cause = (error as { cause?: { code?: string } })?.cause;
-      // Fetch itself can try a new connection after a response (421). The dispatcher records
-      // that the first request started, even if the caller only sees the later connection error.
-      if (canSwitch && !requestStarted && !signal.aborted && cause?.code === "UND_ERR_CONNECT_TIMEOUT") {
-        route = "egress";
-        url = await check(url.href);
-        return send(dispatcherFor(true, false));
+    const release = await acquireOrigin(url.origin, signal).catch((error: unknown) => {
+      if (hop === 0 && opts.beforeSendError && signal.aborted) {
+        opts.beforeSendError(new errors.ConnectTimeoutError("Timed out waiting for a local origin request slot"));
       }
-      // Only a direct connection has a curve of its own to change, and only while the budget lasts:
-      // a retry on an aborted signal fails the same way and hides the original error.
-      const pinned = viaProxy || privateHost || signal.aborted || !brokenHandshake(error) ? undefined : pinnedCurveAgent();
-      if (!pinned) throw error;
-      return send(pinned);
+      throw error;
     });
-    if ([301, 302, 303, 307, 308].includes(res.status) && res.headers.get("location")) {
-      // Release the connection even when the next URL is refused or the redirect limit is reached.
-      await res.body?.cancel();
-      if (hop >= maxRedirects) throw new Error("Too many redirects");
-      const next = new URL(res.headers.get("location")!, url);
-      if (originBound && next.origin !== initialOrigin) throw new Error("Blocked cross-origin redirect for a protected request");
-      url = await check(next.toString());
-      if (((res.status === 301 || res.status === 302) && method === "POST") || (res.status === 303 && method !== "GET" && method !== "HEAD")) {
-        method = "GET";
-        requestBody = undefined;
-        for (const name of ["content-encoding", "content-language", "content-location", "content-type", "content-length"]) headers.delete(name);
-      }
-      continue;
-    }
-    const chunks: Buffer[] = [];
-    let size = 0;
-    let truncated = false;
-    if (res.body) {
-      for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
-        if (size + chunk.byteLength > maxBytes) {
-          if (!opts.truncate) throw new Error(`Response too large from ${url.hostname}`);
-          // Leaving the loop cancels the rest of the body.
-          chunks.push(Buffer.from(chunk.subarray(0, maxBytes - size)));
-          truncated = true;
-          break;
+    try {
+      url = await check(url.href).catch((error: unknown) => {
+        if (hop === 0 && opts.beforeSendError) opts.beforeSendError(error);
+        throw error;
+      });
+      const viaProxy = proxied(url, route, privateHosts);
+      const privateHost = privateHosts.includes(hostOf(url));
+      const primary = dispatcherFor(viaProxy, privateHost);
+      const canSwitch = opts.route === "direct-first" && hop === 0 && proxied(url, "egress", privateHosts);
+      let requestStarted = false;
+      const observe = (agent: Dispatcher | undefined) => canSwitch || opts.beforeSendError ? (agent ?? getGlobalDispatcher()).compose(dispatch => (options, handler) => {
+        const onRequestStart = handler.onRequestStart;
+        handler.onRequestStart = function (controller, context) {
+          requestStarted = true;
+          onRequestStart?.call(this, controller, context);
+        };
+        return dispatch(options, handler);
+      }) : agent;
+      const send = (dispatcher: Dispatcher | undefined) => undiciFetch(url, {
+        method,
+        headers: Object.fromEntries(headers),
+        body: requestBody,
+        redirect: "manual",
+        dispatcher: observe(dispatcher),
+        signal,
+      });
+      const res = await send(primary).catch(async (error: unknown) => {
+        const cause = (error as { cause?: { code?: string } })?.cause;
+        // Fetch itself can try a new connection after a response (421). The dispatcher records
+        // that the first request started, even if the caller only sees the later connection error.
+        if (canSwitch && !requestStarted && !signal.aborted && cause?.code === "UND_ERR_CONNECT_TIMEOUT") {
+          route = "egress";
+          url = await check(url.href);
+          return send(dispatcherFor(true, false));
         }
-        size += chunk.byteLength;
-        chunks.push(Buffer.from(chunk));
+        // Only a direct connection has a curve of its own to change, and only while the budget lasts:
+        // a retry on an aborted signal fails the same way and hides the original error.
+        const pinned = viaProxy || privateHost || signal.aborted || !brokenHandshake(error) ? undefined : pinnedCurveAgent();
+        if (!pinned) throw error;
+        return send(pinned);
+      }).catch((error: unknown) => {
+        if (hop === 0 && !requestStarted && opts.beforeSendError) opts.beforeSendError(error);
+        throw error;
+      });
+      if ([301, 302, 303, 307, 308].includes(res.status) && res.headers.get("location")) {
+        // Release the connection even when the next URL is refused or the redirect limit is reached.
+        await res.body?.cancel();
+        if (hop >= maxRedirects) throw new Error("Too many redirects");
+        const next = new URL(res.headers.get("location")!, url);
+        if (originBound && next.origin !== initialOrigin) throw new Error("Blocked cross-origin redirect for a protected request");
+        url = next;
+        if (((res.status === 301 || res.status === 302) && method === "POST") || (res.status === 303 && method !== "GET" && method !== "HEAD")) {
+          method = "GET";
+          requestBody = undefined;
+          for (const name of ["content-encoding", "content-language", "content-location", "content-type", "content-length"]) headers.delete(name);
+        }
+        continue;
       }
+      const chunks: Buffer[] = [];
+      let size = 0;
+      let truncated = false;
+      if (res.body) {
+        for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
+          if (size + chunk.byteLength > maxBytes) {
+            if (!opts.truncate) throw new Error(`Response too large from ${url.hostname}`);
+            // Leaving the loop cancels the rest of the body.
+            chunks.push(Buffer.from(chunk.subarray(0, maxBytes - size)));
+            truncated = true;
+            break;
+          }
+          size += chunk.byteLength;
+          chunks.push(Buffer.from(chunk));
+        }
+      }
+      const body = Buffer.concat(chunks);
+      return {
+        status: res.status,
+        url: url.toString(),
+        headers: res.headers as unknown as Headers,
+        body,
+        truncated,
+        text: () => decodeBody(body, res.headers.get("content-type")),
+      };
+    } finally {
+      release();
     }
-    const body = Buffer.concat(chunks);
-    return {
-      status: res.status,
-      url: url.toString(),
-      headers: res.headers as unknown as Headers,
-      body,
-      truncated,
-      text: () => decodeBody(body, res.headers.get("content-type")),
-    };
   }
 }
 

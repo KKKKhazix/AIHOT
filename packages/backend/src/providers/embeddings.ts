@@ -5,6 +5,7 @@
 // windows: once a batch is stored there, its receipt keeps the answer without them, the bulk of a receipt.
 // Recall asks only for texts the table lacks, so a stored batch comes up again only through a concurrent
 // call or texts replaced or aged out and needed again (fillBatch).
+import { rejectConnectFailure } from "./llm.ts";
 import { credential, modelCallsEnabled } from "../config.ts";
 import { sql } from "../db.ts";
 import { sha256 } from "../lib/ids.ts";
@@ -36,8 +37,8 @@ async function embedBatch(texts: string[], subject: string, attemptTag?: string)
       method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
       body: JSON.stringify({ model: EMBEDDING_MODEL, input: texts, ...(EMBEDDING_DIMS > 0 ? { dimensions: EMBEDDING_DIMS } : {}), encoding_format: "float" }),
-      signal: AbortSignal.timeout(60_000),
-    });
+      redirect: "error", signal: AbortSignal.timeout(60_000),
+    }).catch(rejectConnectFailure);
     const text = await res.text();
     assertAccepted(SERVICE, res.status, text);
     let response: unknown;

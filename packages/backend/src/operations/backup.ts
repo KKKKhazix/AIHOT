@@ -6,7 +6,7 @@
 import { execFile } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { mkdir, readdir, rm, stat } from "node:fs/promises";
+import { mkdir, open, readdir, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { beijingDate, beijingWeekday } from "@aihot/contracts/time";
@@ -72,8 +72,8 @@ async function fileSha256(file: string): Promise<string> {
 }
 
 const EMPTY_SHA = hex("");
-/** One part per request: 64 MB keeps a slow link from holding one open long enough to be cut. */
-const PART_SIZE = 64 * 1024 * 1024;
+/** One part per request: 16 MiB keeps a slow link from holding one open long enough to be cut. */
+const PART_SIZE = 16 * 1024 * 1024;
 /** Below this a single PUT is cheaper than three requests and just as reliable. */
 const MULTIPART_FROM = 100 * 1024 * 1024;
 const ATTEMPTS = 3;
@@ -94,9 +94,18 @@ async function putPart(send: () => Promise<Response>): Promise<Response> {
 
 /** The bytes of one part, buffered so it can be signed and retried. */
 async function readPart(file: string, start: number, length: number): Promise<Buffer> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of createReadStream(file, { start, end: start + length - 1 })) chunks.push(chunk as Buffer);
-  return Buffer.concat(chunks);
+  const handle = await open(file, "r");
+  try {
+    const part = Buffer.allocUnsafe(length);
+    for (let offset = 0; offset < length;) {
+      const { bytesRead } = await handle.read(part, offset, length - offset, start + offset);
+      if (!bytesRead) throw new Error("Backup ended before the expected part length");
+      offset += bytesRead;
+    }
+    return part;
+  } finally {
+    await handle.close();
+  }
 }
 
 /**
@@ -116,7 +125,7 @@ export async function upload(
     return;
   }
 
-  const partSize = limits.partSize ?? PART_SIZE;
+  const partSize = limits.partSize ?? Math.max(PART_SIZE, Math.ceil(size / 10_000));
   const sign = (method: string, target: URL, payloadHash: string, headers: Record<string, string>) =>
     signV4({ method, url: target, region: s.region, accessKey: s.secretId, secretKey: s.secretKey, payloadHash, headers });
 

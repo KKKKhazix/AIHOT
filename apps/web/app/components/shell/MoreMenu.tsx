@@ -89,9 +89,12 @@ export function MoreMenu({ anchor }: { anchor: () => HTMLElement | null }) {
           >
             {Account && (
               <>
-                {/* Its row opens the account panel and the menu steps aside. Focus moves to 更多 first, before the
-                    panel opens, so closing the panel brings it back there rather than to a row that is gone. */}
-                <div onClickCapture={() => { triggerRef.current?.focus(); setOpen(false); }}>
+                {/* Its row opens the account panel and the menu steps aside. Focus moves to 更多 within the same
+                    click, before the panel opens, so closing the panel brings it back there rather than to a row that
+                    is gone. The menu closes as the click bubbles up, after the row's own handler: closed while the
+                    click is still on its way down, a menu without its leaving animation (reduced motion) is gone at
+                    once and the row's click with it (feedback #2936). */}
+                <div onClick={() => { triggerRef.current?.focus(); setOpen(false); }}>
                   <Account place="menu" />
                 </div>
                 <div className="my-1 h-px bg-line-soft" />

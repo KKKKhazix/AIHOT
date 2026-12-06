@@ -2,6 +2,7 @@
 // manual overrides and grouping, then record selected-set changes in the sync ledger.
 // Rebuilding only re-reads stored results; it never calls a model.
 import { one, sql, type Tx } from "../db.ts";
+import { notifyPublicCache } from "../lib/cache-notify.ts";
 import { sha256, stableJson } from "../lib/ids.ts";
 import { collapseWhitespace, isChineseText } from "../lib/text.ts";
 import type { XPostData } from "../content/materials.ts";
@@ -192,9 +193,13 @@ export async function republishTx(tx: Tx, articleId: string, options: PublishOpt
   const [previous] = await tx<{ story_id: number | null }[]>`SELECT story_id FROM publications WHERE article_id = ${articleId}`;
   const result = await publishArticleTx(tx, articleId, options);
   // Body and translation writes announce their own changes; an unchanged projection needs no purge.
-  if (previous && result?.changed) await emit("articleChanged", {
-    id: articleId, reason: "republication", kind: result.changeKind, reduced: result.reduced, previousStoryIds: previous.story_id === null ? [] : [previous.story_id],
-  }, tx);
+  if (previous && result?.changed) {
+    await emit("articleChanged", {
+      id: articleId, reason: "republication", kind: result.changeKind, reduced: result.reduced, previousStoryIds: previous.story_id === null ? [] : [previous.story_id],
+    }, tx);
+  } else if (!previous && result?.changed) {
+    await notifyPublicCache("lists", tx);
+  }
   return result;
 }
 

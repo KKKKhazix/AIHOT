@@ -7,6 +7,21 @@ import { renderToStaticMarkup, renderToPipeableStream, type RenderToPipeableStre
 import { isbot } from "isbot";
 import { apiGet, documentRead } from "./lib/api.server.ts";
 import { handleError } from "./lib/errors.server.ts";
+import { webModules } from "./site-modules.ts";
+
+/** Reports a bot document read on SSR cache hits using the same module hooks as root.tsx. */
+export function reportDocumentRead(pathname: string, userAgent: string | undefined, statusCode: number): void {
+  if (!userAgent) return;
+  const synthetic = new Request(`http://web.local${pathname}`, { headers: { "user-agent": userAgent } });
+  let headers: Record<string, string> | undefined;
+  for (const m of webModules()) {
+    const h = m.root?.documentHeaders?.(synthetic);
+    if (h) headers = { ...headers, ...h };
+  }
+  if (headers) {
+    void apiGet("/api/site/meta", { headers: { ...headers, "x-aihot-ssr-status": String(statusCode) } }).catch(() => {});
+  }
+}
 
 /** Count just the page reads the root loader marked, with the final wire status (including .data redirects). */
 export const instrumentations: ServerInstrumentation[] = [{

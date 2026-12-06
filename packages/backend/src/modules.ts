@@ -8,6 +8,7 @@ import type { z } from "zod";
 import type { MentionTarget } from "@aihot/contracts/mentions";
 import type { Brand } from "@aihot/contracts/site";
 import type { Db } from "./db.ts";
+import { notifyPublicCache } from "./lib/cache-notify.ts";
 import type { EditorialPolicy } from "./editorial/policy.ts";
 import type { QueueOptions } from "./jobs/queue.ts";
 import type { Finding, FollowUp } from "./lib/alerts.ts";
@@ -309,8 +310,18 @@ export function requestJsonNotice(req: FastifyRequest): JsonNotice | null {
   return null;
 }
 
-/** Tells every installed module that handles it, one after another. */
+/** Tells every installed module that handles it, one after another, and notifies origin caches. */
 export async function emit<K extends Exclude<keyof EngineHooks, "requestAnswered" | "exitServed">>(hook: K, ...args: Parameters<EngineHooks[K]>): Promise<void> {
+  if (hook === "articleChanged") {
+    const [change, tx] = args as Parameters<EngineHooks["articleChanged"]>;
+    const scope = change.reduced ? "all" : change.kind === "content" ? `content-wide:${change.id}` : `article:${change.id}`;
+    await notifyPublicCache(scope, tx);
+  } else if (hook === "sourceRepublished") {
+    await notifyPublicCache("all");
+  } else if (hook === "reportsChanged") {
+    const [, tx] = args as Parameters<EngineHooks["reportsChanged"]>;
+    await notifyPublicCache("reports", tx);
+  }
   for (const m of installed) {
     const handler = m.on?.[hook] as ((...a: Parameters<EngineHooks[K]>) => Promise<void>) | undefined;
     if (handler) await handler(...args);

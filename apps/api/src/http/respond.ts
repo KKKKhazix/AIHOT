@@ -8,6 +8,16 @@ import type { JsonNotice } from "@aihot/backend/modules";
 
 export { etagMatches };
 
+const IF_NONE_MATCH = "if-none-match" as const;
+
+/** Captures and clears a request's If-None-Match header, exposing only etagMatches() comparison. */
+export function takeIfNoneMatch(req: FastifyRequest): (etag: string) => boolean {
+  const raw = req.headers[IF_NONE_MATCH];
+  if (raw !== undefined) delete req.headers[IF_NONE_MATCH];
+  const value = Array.isArray(raw) ? raw.join(", ") : raw;
+  return (etag) => etagMatches(value, etag);
+}
+
 const PROBLEM_TITLES: Record<number, string> = {
   400: "Bad request",
   403: "Forbidden",

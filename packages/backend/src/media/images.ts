@@ -37,6 +37,66 @@ const inflight = new Map<string, Promise<PreparedImage>>();
 const originals = new Map<string, Promise<GuardedResponse>>();
 const failures = new Map<string, { until: number; error: unknown }>();
 
+// Bounded hot memory LRU for small finalized renditions (avatars, icons, thumbnails).
+// Validated by file mtime + size so cross-process replacements (e.g. worker GIF->WebP) stay coherent.
+const HOT_IMAGE_MAX_BYTES = 48 * 1024 * 1024;
+const HOT_IMAGE_MAX_ITEM_BYTES = 192 * 1024;
+interface HotImageEntry { body: Buffer; type: string; mtimeMs: number; etag: string }
+const hotImages = new Map<string, HotImageEntry>();
+let hotImageBytes = 0;
+/** Side-channel ETag table keyed by the returned Buffer, preserving PreparedImage's exact object shape. */
+const bufferEtags = new WeakMap<Buffer, string>();
+
+export function computeImageEtag(type: string, body: Buffer): string {
+  return `"${createHash("sha256").update(type).update("\0").update(body).digest("hex")}"`;
+}
+
+export function preparedImageEtag(image: Pick<PreparedImage, "body" | "type">): string {
+  let etag = bufferEtags.get(image.body);
+  if (!etag) {
+    etag = computeImageEtag(image.type, image.body);
+    bufferEtags.set(image.body, etag);
+  }
+  return etag;
+}
+
+function parseEtagSidecar(raw: string | null, bytes: number, type: string): string | null {
+  if (!raw) return null;
+  const parts = raw.split("\t");
+  if (parts.length !== 3 || Number(parts[0]) !== bytes || parts[1] !== type || !parts[2]) return null;
+  return parts[2];
+}
+
+function rememberHotImage(key: string, entry: HotImageEntry): void {
+  if (entry.body.length > HOT_IMAGE_MAX_ITEM_BYTES) return;
+  const prev = hotImages.get(key);
+  if (prev) {
+    hotImageBytes -= prev.body.length;
+    hotImages.delete(key);
+  }
+  while (hotImageBytes + entry.body.length > HOT_IMAGE_MAX_BYTES) {
+    const oldest = hotImages.keys().next().value;
+    if (oldest === undefined) break;
+    hotImageBytes -= hotImages.get(oldest)!.body.length;
+    hotImages.delete(oldest);
+  }
+  hotImages.set(key, entry);
+  hotImageBytes += entry.body.length;
+}
+
+function attachEtag(file: string, key: string, image: PreparedImage, sidecar: string | null, mtimeMs: number | null): PreparedImage {
+  const cached = parseEtagSidecar(sidecar, image.body.length, image.type);
+  const etag = cached ?? computeImageEtag(image.type, image.body);
+  bufferEtags.set(image.body, etag);
+  if (!cached) {
+    void writeFile(`${file}.etag`, `${image.body.length}\t${image.type}\t${etag}`).catch(() => {});
+  }
+  if (mtimeMs !== null && !image.pendingAnimation && !image.pendingAvif && !image.pendingVideo) {
+    rememberHotImage(key, { body: image.body, type: image.type, mtimeMs, etag });
+  }
+  return image;
+}
+
 /**
  * How long a failed image is kept failed, in seconds (here and at the CDN). A server that refuses it or no
  * longer has it keeps doing so: production 10-20..10-28, the same images were refused for days and fetched
@@ -173,12 +233,19 @@ function cacheFile(url: string, mode: string): string {
   return path.join(CACHE_DIR, key.slice(0, 2), key);
 }
 
-async function saveImage(file: string, image: { body: Buffer; type: string }): Promise<void> {
+async function saveImage(file: string, image: { body: Buffer; type: string }): Promise<string> {
   const tmp = `${file}.${randomUUID()}.tmp`;
-  await writeFile(tmp, image.body);
-  await writeFile(`${tmp}.type`, image.type);
+  const etag = computeImageEtag(image.type, image.body);
+  bufferEtags.set(image.body, etag);
+  await Promise.all([
+    writeFile(tmp, image.body),
+    writeFile(`${tmp}.type`, image.type),
+    writeFile(`${tmp}.etag`, `${image.body.length}\t${image.type}\t${etag}`),
+  ]);
   await rename(tmp, file);
   await rename(`${tmp}.type`, `${file}.type`);
+  await rename(`${tmp}.etag`, `${file}.etag`).catch(() => {});
+  return etag;
 }
 
 async function cachedImage(file: string, body: Buffer, type: string, mode: string): Promise<PreparedImage> {
@@ -214,10 +281,29 @@ async function readingSource(url: string): Promise<Buffer> {
 }
 
 async function produce(url: string, mode: string): Promise<PreparedImage> {
+  const key = `${mode}|${url}`;
   const file = cacheFile(url, mode);
+  const hot = hotImages.get(key);
+  if (hot) {
+    const info = await stat(file).catch(() => null);
+    if (info && info.size === hot.body.length && info.mtimeMs === hot.mtimeMs) {
+      hotImages.delete(key);
+      hotImages.set(key, hot);
+      bufferEtags.set(hot.body, hot.etag);
+      return { body: hot.body, type: hot.type };
+    }
+    hotImageBytes -= hot.body.length;
+    hotImages.delete(key);
+  }
   try {
-    const [body, meta] = await Promise.all([readFile(file), readFile(`${file}.type`, "utf8")]);
-    return cachedImage(file, body, meta, mode);
+    const [body, meta, sidecar, info] = await Promise.all([
+      readFile(file),
+      readFile(`${file}.type`, "utf8"),
+      readFile(`${file}.etag`, "utf8").catch(() => null),
+      stat(file),
+    ]);
+    const img = await cachedImage(file, body, meta, mode);
+    return attachEtag(file, key, img, sidecar, info.mtimeMs);
   } catch {
     // not cached
   }
@@ -235,9 +321,11 @@ async function produce(url: string, mode: string): Promise<PreparedImage> {
   }
   const image = mode === X_VIDEO_MODE ? { body: res.body, type: "video/mp4" } : await resizeImage(res.body, suppliedType, mode);
   await mkdir(path.dirname(file), { recursive: true });
-  await saveImage(file, image);
+  const etag = await saveImage(file, image);
   if (image.type === "image/svg+xml" && image.body.length > SVG_PASSTHROUGH_MAX_BYTES) await writeFile(`${file}.prepared`, "original");
-  return cachedImage(file, image.body, image.type, mode);
+  const prepared = await cachedImage(file, image.body, image.type, mode);
+  const info = await stat(file).catch(() => null);
+  return attachEtag(file, key, prepared, `${prepared.body.length}\t${prepared.type}\t${etag}`, info?.mtimeMs ?? null);
 }
 
 /** Only the serial media worker runs the encoder. A cold player can still use the original GIF. */
@@ -316,9 +404,27 @@ const AVIF_QUALITIES = [50, 60, 70];
  * picture, never an error.
  */
 export async function produceAvif(url: string, mode: string): Promise<PreparedImage> {
-  const file = cacheFile(url, `${mode}${AVIF_MODE_SUFFIX}`);
-  const avif = await readFile(file).catch(() => null);
-  if (avif) return { body: avif, type: "image/avif" };
+  const avifMode = `${mode}${AVIF_MODE_SUFFIX}`;
+  const key = `${avifMode}|${url}`;
+  const file = cacheFile(url, avifMode);
+  const hot = hotImages.get(key);
+  if (hot) {
+    const info = await stat(file).catch(() => null);
+    if (info && info.size === hot.body.length && info.mtimeMs === hot.mtimeMs) {
+      hotImages.delete(key);
+      hotImages.set(key, hot);
+      bufferEtags.set(hot.body, hot.etag);
+      return { body: hot.body, type: hot.type };
+    }
+    hotImageBytes -= hot.body.length;
+    hotImages.delete(key);
+  }
+  const [avif, sidecar, info] = await Promise.all([
+    readFile(file).catch(() => null),
+    readFile(`${file}.etag`, "utf8").catch(() => null),
+    stat(file).catch(() => null),
+  ]);
+  if (avif) return attachEtag(file, key, { body: avif, type: "image/avif" }, sidecar, info?.mtimeMs ?? null);
   const image = await produceImage(url, mode);
   if (image.pendingAnimation || (image.type !== "image/jpeg" && image.type !== "image/webp")) return image;
   if (await readFile(`${file}.prepared`).then(() => true, () => false)) return image;

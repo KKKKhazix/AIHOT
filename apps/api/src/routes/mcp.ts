@@ -16,6 +16,7 @@ import { MCP_TOOL_NAMES as T, mcpToolName } from "@aihot/contracts/mcp";
 import { PUBLIC_API_CATEGORY_KEYS } from "@aihot/contracts/taxonomy";
 import { config } from "@aihot/backend/config";
 import { cachedByKey } from "@aihot/backend/lib/cache";
+import { registerLocalCacheInvalidator } from "@aihot/backend/lib/cache-notify";
 import { logError } from "@aihot/backend/lib/log-error";
 import { AGENT_ITEM_LIMIT, dailyAnswer, hotAnswer, latestAnswer, periodAnswer, searchAnswer, searchItems, storyAnswer } from "@aihot/backend/publication/agent";
 import { SELECTION } from "@aihot/industry/selection";
@@ -130,12 +131,13 @@ const MONTHLY_INPUT = input({
 });
 
 // Agents repeat the same calls. Answers are kept 30 s, within the minute the v1 HTTP answers are
-// shared for; a failed read is not kept.
+// shared for; a failed read is not kept, and database NOTIFY invalidations clear it immediately.
 const answers = cachedByKey(
   ({ key }: { key: string; load: () => Promise<unknown> }) => key,
   ({ load }) => load(),
   { freshMs: 30_000, maxStaleMs: 30_000, maxKeys: 500 },
 );
+registerLocalCacheInvalidator(() => answers.clear());
 const recent = <T>(key: string, load: () => Promise<T>) => answers({ key, load }) as Promise<T>;
 
 /** The server and every tool, with the site's usage instructions. */
@@ -163,7 +165,7 @@ function registerTools(server: McpServer) {
     safe(T.latest, async (args) => {
       const lang = langOf(args);
       const query = { mode: args.mode, window: args.window, by: "timeline", category: args.category ?? null, q: null, limit: args.limit, cursor: null } as const;
-      const res = await both(await recent(`items:${JSON.stringify(query)}`, () => v1Items(query)), english.v1Items, lang);
+      const res = await recent(`items:${lang}:${JSON.stringify(query)}`, async () => both(await v1Items(query), english.v1Items, lang));
       return ok(latestAnswer(res.text, { window: args.window, mode: args.mode, category: args.category ?? null, limit: args.limit }, lang), { schemaVersion: 1, query: res.json.query, items: res.json.items });
     }),
   );
@@ -195,7 +197,7 @@ function registerTools(server: McpServer) {
     },
     safe(T.hot, async (args) => {
       const lang = langOf(args);
-      const all = await both(await recent("hot", () => v1HotTopics()), english.v1Hot, lang);
+      const all = await recent(`hot:${lang}`, async () => both(await v1HotTopics(), english.v1Hot, lang));
       const items = all.json.items.slice(0, args.limit);
       return ok(hotAnswer(all.text, args.limit, "mcp", lang), { schemaVersion: 1, count: items.length, items });
     }),
@@ -210,10 +212,13 @@ function registerTools(server: McpServer) {
     },
     safe(T.story, async (args) => {
       const lang = langOf(args);
-      const found = await resolveStory(args.public_id.trim());
-      const read = found.kind !== "not_found" ? await v1Story(found.storyId) : null;
-      if (!read) return fail("not_found", lang === "en" ? `No such public story; only use a public_id ${T.hot} returned.` : `没有这个公开事件；只使用 ${T.hot} 返回的 public_id。`);
-      const body = await both(read, english.v1StoryAnswer, lang);
+      const publicId = args.public_id.trim();
+      const body = await recent(`story:${lang}:${publicId}`, async () => {
+        const found = await resolveStory(publicId);
+        const read = found.kind !== "not_found" ? await v1Story(found.storyId) : null;
+        return read ? both(read, english.v1StoryAnswer, lang) : null;
+      });
+      if (!body) return fail("not_found", lang === "en" ? `No such public story; only use a public_id ${T.hot} returned.` : `没有这个公开事件；只使用 ${T.hot} 返回的 public_id。`);
       const story = { ...body.json.story, reports: body.json.story.reports.slice(0, args.report_limit) };
       return ok(storyAnswer(body.text.story, args.report_limit, "mcp", lang), { schemaVersion: 1, story });
     }),
@@ -230,9 +235,11 @@ function registerTools(server: McpServer) {
       const lang = langOf(args);
       const en = lang === "en";
       if (args.date && !isReportKey("daily", args.date)) return fail("invalid_request", en ? `${args.date} is not a real date.` : `${args.date} 不是有效日期。`);
-      const res = await recent(`daily:${args.date ?? "latest"}`, () => dailyWithNotes(args.date ?? "latest"));
-      if (!res) return fail("not_found", args.date ? (en ? `There is no daily for ${args.date}.` : `没有 ${args.date} 的日报。`) : (en ? "No daily has been published yet." : "还没有发布过日报。"));
-      const daily = await both(res, english.v1DailyWithNotes, lang);
+      const daily = await recent(`daily:${lang}:${args.date ?? "latest"}`, async () => {
+        const res = await dailyWithNotes(args.date ?? "latest");
+        return res ? both(res, english.v1DailyWithNotes, lang) : null;
+      });
+      if (!daily) return fail("not_found", args.date ? (en ? `There is no daily for ${args.date}.` : `没有 ${args.date} 的日报。`) : (en ? "No daily has been published yet." : "还没有发布过日报。"));
       return ok(dailyAnswer(daily.text.body.report, "mcp", daily.text.notes, daily.text.leadItemId, lang), daily.json.body);
     }),
   );
@@ -252,13 +259,15 @@ function registerTools(server: McpServer) {
         const name = REPORT_NAMES_EN[p.kind].toLowerCase();
         const key = p.key(args);
         if (key && !isReportKey(p.kind, key)) return fail("invalid_request", en ? `${key} is not ${p.formEn}.` : `${key} 不是${p.form}。`);
-        const read = await recent(`${p.kind}:${key ?? "latest"}`, () => v1Period(p.kind, key ?? "latest"));
-        if (!read) {
+        const body = await recent(`${p.kind}:${lang}:${key ?? "latest"}`, async () => {
+          const read = await v1Period(p.kind, key ?? "latest");
+          return read ? both(read, (by) => english.v1PeriodAnswer(p.kind, by), lang) : null;
+        });
+        if (!body) {
           return fail("not_found", key
             ? (en ? `There is no ${name} for ${key}; don't pass off another issue.` : `没有 ${key} 的${REPORT_NAMES[p.kind]}；不要换一期冒充。`)
             : (en ? `No ${name} has been published yet.` : `还没有发布过${REPORT_NAMES[p.kind]}。`));
         }
-        const body = await both(read, (by) => english.v1PeriodAnswer(p.kind, by), lang);
         return ok(periodAnswer(body.text.report, p.kind, "mcp", lang), body.json);
       }),
     );

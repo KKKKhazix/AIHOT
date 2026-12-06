@@ -289,9 +289,15 @@ async function build(at: Date): Promise<Record<string, string>> {
 }
 
 const rebuilding = shared<void, SitemapDocument>(() => "sitemap", refreshSitemap);
+/** Refresh proactively in the background before the 5-minute deadline so callers rarely block on rebuilds. */
+const PREFRESH_WINDOW_MS = 60 * 1000;
 
 export function loadSitemap(): Promise<SitemapDocument> {
-  if (lastGood && lastGood.expiresAt > Date.now()) return Promise.resolve(lastGood);
+  const now = Date.now();
+  if (lastGood && lastGood.expiresAt > now) {
+    if (lastGood.expiresAt - now <= PREFRESH_WINDOW_MS) void rebuilding().catch(() => {});
+    return Promise.resolve(lastGood);
+  }
   return rebuilding();
 }
 

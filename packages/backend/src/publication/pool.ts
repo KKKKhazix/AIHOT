@@ -54,7 +54,7 @@ export async function withSearchCapacity<T>(fn: (db: Db) => Promise<T>): Promise
   }
 }
 
-/** Search terms: whitespace separated, lower-cased, LIKE metacharacters escaped. */
+/** Search terms: whitespace separated, lower-cased; matched literally by the in-memory index (search-index.ts). */
 export function searchTerms(q: string): string[] {
   return q
     .toLowerCase()
@@ -65,8 +65,7 @@ export function searchTerms(q: string): string[] {
     .split(/\s+/)
     .map((t) => t.trim())
     .filter(Boolean)
-    .slice(0, 6)
-    .map((t) => t.replace(/[\\%_]/g, (m) => `\\${m}`));
+    .slice(0, 6);
 }
 
 const normalizeAlias = (value: string) => value.trim().replace(/\s+/g, " ").toLowerCase();

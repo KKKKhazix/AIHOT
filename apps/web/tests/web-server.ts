@@ -41,6 +41,7 @@ export function itemDetail(fields: Partial<SiteItemDetail> & Pick<SiteItemDetail
 export function fakeApi(route: (url: URL, res: ServerResponse, req: IncomingMessage) => unknown = () => undefined): Server {
   return createServer(async (req, res) => {
     const url = new URL(req.url!, `http://${req.headers.host}`);
+    if (url.pathname === "/api/internal/cache-events") { res.statusCode = 404; return res.end(); }
     res.setHeader("Content-Type", "application/json");
     const body = await route(url, res, req);
     if (res.writableEnded) return;

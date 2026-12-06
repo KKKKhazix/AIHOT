@@ -23,21 +23,24 @@ export function shared<K, T>(name: (key: K) => string, load: (key: K) => Promise
 
 export interface Cached<T, A = void> {
   get(arg: A): Promise<T>;
+  clear(): void;
 }
 
 export function cached<T, A = void>(load: (arg: A) => Promise<T>, opts: { freshMs: number; maxStaleMs: number }): Cached<T, A> {
   let value: { at: number; data: T } | null = null;
   let pending: Promise<T> | null = null;
+  let generation = 0;
 
   const refresh = (arg: A): Promise<T> => {
     if (pending) return pending;
+    const gen = generation;
     pending = load(arg)
       .then((data) => {
-        value = { at: Date.now(), data };
+        if (generation === gen) value = { at: Date.now(), data };
         return data;
       })
       .finally(() => {
-        pending = null;
+        if (generation === gen) pending = null;
       });
     return pending;
   };
@@ -53,13 +56,23 @@ export function cached<T, A = void>(load: (arg: A) => Promise<T>, opts: { freshM
       }
       return refresh(arg);
     },
+    clear() {
+      generation++;
+      value = null;
+      pending = null;
+    },
   };
 }
 
+export interface KeyedCache<K, T> {
+  (key: K): Promise<T>;
+  clear(): void;
+}
+
 /** One `cached` value per key, for at most `maxKeys` keys: the first key read is dropped first. */
-export function cachedByKey<K, T>(name: (key: K) => string, load: (key: K) => Promise<T>, opts: { freshMs: number; maxStaleMs: number; maxKeys: number }): (key: K) => Promise<T> {
+export function cachedByKey<K, T>(name: (key: K) => string, load: (key: K) => Promise<T>, opts: { freshMs: number; maxStaleMs: number; maxKeys: number }): KeyedCache<K, T> {
   const entries = new Map<string, Cached<T, K>>();
-  return (key) => {
+  const lookup = ((key: K) => {
     const id = name(key);
     let entry = entries.get(id);
     if (!entry) {
@@ -67,7 +80,12 @@ export function cachedByKey<K, T>(name: (key: K) => string, load: (key: K) => Pr
       entries.set(id, (entry = cached(load, opts)));
     }
     return entry.get(key);
+  }) as KeyedCache<K, T>;
+  lookup.clear = () => {
+    for (const entry of entries.values()) entry.clear();
+    entries.clear();
   };
+  return lookup;
 }
 
 /**

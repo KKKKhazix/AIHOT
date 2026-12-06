@@ -17,6 +17,7 @@ import { registerMedia } from "./routes/media.ts";
 import { registerFeeds } from "./routes/feeds.ts";
 import { registerStatic } from "./routes/static.ts";
 import { registerMcp } from "./routes/mcp.ts";
+import { attachOriginCache, type OriginCacheOptions } from "./http/origin-cache.ts";
 import { sendProblem } from "./http/respond.ts";
 
 /** Quiet ordinary access logs, while keeping errors that happen after the route has returned. */
@@ -29,7 +30,7 @@ class RequestLogs extends LogController {
   }
 }
 
-export async function buildApp(): Promise<FastifyInstance> {
+export async function buildApp(options: { originCache?: boolean | OriginCacheOptions } = {}): Promise<FastifyInstance> {
   const logs = new RequestLogs();
   const app = Fastify({
     // Access logs never record query strings (tokens).
@@ -110,6 +111,9 @@ export async function buildApp(): Promise<FastifyInstance> {
   registerMcp(app);
   for (const m of serverModules()) m.http?.(app);
   registerV1Fallbacks(app);
+  if (options.originCache) {
+    attachOriginCache(app, options.originCache === true ? {} : options.originCache);
+  }
 
   app.setNotFoundHandler((req, reply) => {
     if ((req.raw.url ?? "").startsWith("/api/")) {

@@ -1,0 +1,113 @@
+// Cross-process public cache invalidation over PostgreSQL LISTEN/NOTIFY.
+// Notifications emitted inside a transaction are delivered by PostgreSQL atomically on COMMIT,
+// so origin HTTP caches in api and web evict changed or withdrawn content before or as CDN purge runs.
+import postgres from "postgres";
+import { config } from "../config.ts";
+import { sql, type Db } from "../db.ts";
+
+export const PUBLIC_CACHE_CHANNEL = "aihot_public_cache";
+
+const localInvalidators = new Set<(scope: string) => void>();
+
+/** Register an in-process cache invalidator notified alongside HTTP origin caches. */
+export function registerLocalCacheInvalidator(fn: (scope: string) => void): () => void {
+  localInvalidators.add(fn);
+  return () => localInvalidators.delete(fn);
+}
+
+/** Notify all registered in-process caches of a scope invalidation. */
+export function dispatchLocalCacheInvalidation(scope: string): void {
+  for (const fn of localInvalidators) {
+    try { fn(scope); } catch { /* isolated */ }
+  }
+}
+
+/** Emit a cache invalidation scope (atomically on COMMIT when `db` is a transaction). */
+export async function notifyPublicCache(scope: string, db: Db = sql): Promise<void> {
+  await db`SELECT pg_notify(${PUBLIC_CACHE_CHANNEL}, ${scope})`;
+}
+
+export interface ListenCallbacks {
+  /** Fired once LISTEN is active (both on initial connect and after every reconnect). */
+  onConnect?: () => void;
+  /** Fired immediately if the dedicated LISTEN connection drops so caches pause and clear. */
+  onDisconnect?: () => void;
+}
+
+/**
+ * Listen for cache invalidation notifications on a dedicated PostgreSQL connection.
+ * Reports disconnects immediately so HTTP origin caches fail closed until LISTEN is re-established.
+ */
+export async function listenPublicCache(
+  onScope: (scope: string) => void,
+  callbacks?: ListenCallbacks,
+): Promise<() => Promise<void>> {
+  let stopped = false;
+  let connected = false;
+  let subscribing = false;
+  let reconnectTimer: NodeJS.Timeout | null = null;
+  let backoffMs = 200;
+
+  const scheduleReconnect = () => {
+    if (stopped || reconnectTimer) return;
+    const wait = backoffMs;
+    backoffMs = Math.min(backoffMs * 2, 5_000);
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      void subscribe().catch(() => {});
+    }, wait);
+    reconnectTimer.unref();
+  };
+
+  // Dedicated single-connection client so onclose fires directly on LISTEN connection drops.
+  const listenOptions = {
+    max: 1,
+    idle_timeout: 0,
+    max_lifetime: null,
+    connect_timeout: 10,
+    fetch_types: false,
+    onnotice: () => {},
+    onnotify(channel: string, payload: string) {
+      if (!stopped && channel === PUBLIC_CACHE_CHANNEL) onScope(payload || "all");
+    },
+    onclose() {
+      if (stopped) return;
+      if (connected) {
+        connected = false;
+        callbacks?.onDisconnect?.();
+      }
+      scheduleReconnect();
+    },
+  } as postgres.Options<Record<string, never>>;
+
+  const listenSql = postgres(config.databaseUrl, listenOptions);
+
+  const subscribe = async (): Promise<void> => {
+    if (stopped || subscribing) return;
+    subscribing = true;
+    try {
+      await listenSql.unsafe(`LISTEN "${PUBLIC_CACHE_CHANNEL}"`);
+      if (stopped) return;
+      backoffMs = 200;
+      connected = true;
+      callbacks?.onConnect?.();
+    } catch (err) {
+      if (!stopped) scheduleReconnect();
+      throw err;
+    } finally {
+      subscribing = false;
+    }
+  };
+
+  await subscribe();
+
+  return async () => {
+    stopped = true;
+    connected = false;
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    await listenSql.end({ timeout: 2 }).catch(() => {});
+  };
+}

@@ -3,13 +3,14 @@
 // them to the api directly.
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { stat } from "node:fs/promises";
-import { createServer } from "node:http";
+import { readdir, stat } from "node:fs/promises";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { createRequestListener } from "@react-router/node";
-import type { ServerBuild } from "react-router";
-import { etagMatches, isApiOwned, isPrivatePage, resolveRedirect } from "@aihot/contracts/http-policy";
+import { createHeaders, createRequest, sendResponse } from "@remix-run/node-fetch-server";
+import { createRequestHandler, type ServerBuild } from "react-router";
+import { pageCacheKey } from "@aihot/contracts/http-cache";
+import { isApiOwned, isPrivatePage, resolveRedirect } from "@aihot/contracts/http-policy";
 import { API_BASE_URL, BROWSER_MAX_SECONDS } from "./app/lib/api.server.ts";
 import { proxyToApi } from "./app/lib/api-proxy.server.ts";
 import { logError } from "./app/lib/errors.server.ts";
@@ -49,9 +50,26 @@ const build: ServerBuild = await import(pathToFileURL(path.resolve(import.meta.d
 const routes = Object.fromEntries(Object.entries(build.routes).map(([id, route]) => [id,
   route?.module.default && !route.module.loader ? { ...route, module: { ...route.module, loader: () => null } } : route,
 ]));
-const ssr = createRequestListener({ build: { ...build, routes }, mode: "production" });
-const ssrCache = new SsrCache(API_BASE_URL);
-const reportDocumentRead = (build.entry.module as { reportDocumentRead?: (pathname: string, ua: string | undefined, status: number) => void }).reportDocumentRead;
+const render = createRequestHandler({ ...build, routes }, "production");
+const { reportDocumentRead, prefreshRequest, flushDocumentReads } = build.entry.module as typeof build.entry.module & {
+  reportDocumentRead(pathname: string, userAgent: string | undefined, status: number): void;
+  prefreshRequest(url: string, signal: AbortSignal): Request;
+  flushDocumentReads(): Promise<void>;
+};
+async function refreshPage(old: SsrCacheEntry, signal: AbortSignal) {
+  const request = prefreshRequest("http://web.local" + old.refreshUrl, signal);
+  const result = await renderPage(request, old.pathname, old.refreshUrl, true);
+  if (result instanceof Response) {
+    await result.body?.cancel();
+    return null;
+  }
+  return result;
+}
+
+const staticFiles = new Set<string>();
+for (const file of await readdir(CLIENT_DIR, { recursive: true, withFileTypes: true })) {
+  if (file.isFile()) staticFiles.add(path.join(file.parentPath, file.name));
+}
 
 class BadRequest extends Error {}
 
@@ -65,9 +83,8 @@ async function serveStatic(pathname: string, res: import("node:http").ServerResp
     throw new BadRequest("malformed percent-encoding");
   }
   const file = path.join(CLIENT_DIR, decoded);
-  if (!file.startsWith(CLIENT_DIR)) return false;
-  const info = await stat(file).catch(() => null);
-  if (!info?.isFile()) return false;
+  if (!staticFiles.has(file)) return false;
+  const info = await stat(file);
   const immutable = pathname.startsWith("/assets/");
   res.writeHead(200, {
     "Content-Type": TYPES[path.extname(file)] ?? "application/octet-stream",
@@ -80,186 +97,90 @@ async function serveStatic(pathname: string, res: import("node:http").ServerResp
 }
 
 // One bad request must never take the process down: answer it and keep serving.
-const server = createServer((req, res) => {
-  handle(req, res).catch((error: unknown) => {
-    const bad = error instanceof BadRequest || error instanceof URIError;
-    if (!bad) logError(error, { msg: "web request failed", method: req.method, path: (req.url ?? "").split("?")[0]!.slice(0, 200) });
-    if (res.headersSent) return res.destroy();
-    res.writeHead(bad ? 400 : 500, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
-    res.end(bad ? "Bad request" : "Internal error");
+export function createWebServer() {
+  const cache = new SsrCache(API_BASE_URL, { refresh: refreshPage });
+  const server = createServer((req, res) => {
+    handle(req, res, cache).catch((error: unknown) => {
+      const bad = error instanceof BadRequest || error instanceof URIError;
+      if (!bad) logError(error, { msg: "web request failed", method: req.method, path: (req.url ?? "").split("?")[0]!.slice(0, 200) });
+      if (res.headersSent) return res.destroy();
+      res.writeHead(bad ? 400 : 500, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
+      res.end(bad ? "Bad request" : "Internal error");
+    });
   });
-});
-
-interface PageCacheContext {
-  url: URL;
-  publicRead: boolean;
-  cacheKey: string | null;
-  startGeneration: number;
-  settle?: (entry: SsrCacheEntry | null) => void;
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
+  server.requestTimeout = 65_000;
+  return { server, cache };
 }
 
-/**
- * The one writer of page response headers: a route only says how long shared caches may keep it (cachedPage, edgeTtl).
- * Public navigation returns all matched loaders, so `_routes` never changes a cached answer.
- */
-function pageResponse(req: import("node:http").IncomingMessage, res: import("node:http").ServerResponse, ctx: PageCacheContext) {
-  const { url, publicRead } = ctx;
-
-  // React Router uses the same route headers for HTML and single-fetch data. Apply the final
-  // status here: a route's successful cache policy must never cache its error or action result.
-  const writeHead = res.writeHead.bind(res);
-  res.writeHead = ((status: number, messageOrHeaders?: string | import("node:http").OutgoingHttpHeaders, headers?: import("node:http").OutgoingHttpHeaders) => {
-    const outgoing = typeof messageOrHeaders === "string" ? headers : messageOrHeaders;
-    for (const [name, value] of Object.entries(outgoing ?? {})) if (value !== undefined) res.setHeader(name, value);
-    // Download managers can treat prefetched .data with the unknown text/x-script type as a file.
-    // Turbo-stream is text decoded from the response body; its client does not depend on the MIME.
-    if (url.pathname.endsWith(".data") && res.getHeader("Content-Type") === "text/x-script") {
-      res.setHeader("Content-Type", "text/plain; charset=utf-8");
-    }
-    const cc = String(res.getHeader("Cache-Control") ?? "");
-    if (!publicRead || status !== 200 || res.hasHeader("Set-Cookie") || !cc || /(?:private|no-store)/i.test(cc)) {
-      ctx.settle?.(null);
-      res.removeHeader("Expires");
-      res.setHeader("Cache-Control", "private, no-store");
-      res.setHeader("X-Accel-Expires", "0");
-    } else {
-      const now = new Date();
-      const nowSeconds = Math.floor(now.getTime() / 1000);
-      const sharedSeconds = Number(cc.match(/(?:^|,)\s*s-maxage=(\d+)/i)?.[1] ?? 0);
-      const expires = String(res.getHeader("X-Accel-Expires") ?? `@${nowSeconds + sharedSeconds}`);
-      const deadlineSec = expires.startsWith("@") ? Number(expires.slice(1)) : nowSeconds + sharedSeconds;
-      // A sibling loader may have delayed this response after the selected loader set its TTL.
-      const seconds = /(?:^|,)\s*no-cache(?:,|$)/i.test(cc) || expires === "0" ? 0
-        : Math.max(0, Math.min(sharedSeconds, deadlineSec - nowSeconds));
-      res.setHeader("Date", now.toUTCString());
-      res.setHeader("X-Accel-Expires", seconds > 0 ? `@${deadlineSec}` : "0");
-      // Reuse intent-prefetched data in the browser within the same shared-cache deadline (capped).
-      // Never serve it beyond that deadline, including while revalidating or on an error.
-      res.setHeader("Cache-Control", seconds > 0
-        ? `public, max-age=${Math.min(seconds, BROWSER_MAX_SECONDS)}, s-maxage=${seconds}, must-revalidate`
-        : "no-cache");
-      if (seconds > 0 && req.method === "GET") {
-        const browserDeadlineSec = Math.min(deadlineSec, nowSeconds + BROWSER_MAX_SECONDS);
-        return holdForValidation(req, res, status, writeHead, deadlineSec, browserDeadlineSec, ctx);
-      }
-      ctx.settle?.(null);
-    }
-    return typeof messageOrHeaders === "string" ? writeHead(status, messageOrHeaders) : writeHead(status);
-  }) as typeof res.writeHead;
-}
-
-/**
- * The values a page takes from the clock rather than its content: when the browser may stop reusing it
- * (cachedPage's expiresAt) and the server's now for a page's first paint (serverNow). Raw in navigation data,
- * escaped inside the HTML's inline data.
- */
+// Clock values in HTML and navigation data move on each render without changing its content.
 const CLOCK_VALUES = /((?:expiresAt|serverNow)\\?"),\d+/g;
+const MANAGED_HEADERS = new Set(["date", "cache-control", "content-type", "content-length", "content-encoding",
+  "etag", "vary", "x-accel-expires", "transfer-encoding", "connection", "keep-alive", "set-cookie"]);
 
-/**
- * A shared page is held until complete and tagged with a fingerprint of everything but its clock values.
- * A CDN in front revalidates each copy as it expires (every minute for the busiest pages), so a page whose content
- * has not changed costs a 304 instead of the whole page again. The CDN keeps serving its copy, clock values and all:
- * a past expiresAt only means the browser fetches the page again instead of reusing it in the same document.
- */
-function holdForValidation(
-  req: import("node:http").IncomingMessage,
-  res: import("node:http").ServerResponse,
-  status: number,
-  writeHead: (status: number) => import("node:http").ServerResponse,
-  deadlineSec: number,
-  browserDeadlineSec: number,
-  ctx: PageCacheContext,
-) {
-  const chunks: Buffer[] = [];
-  const write = res.write.bind(res);
-  const end = res.end.bind(res);
-  const release = () => {
-    res.write = write;
-    res.end = end;
+async function renderPage(request: Request, pathname: string, key: string, publicRead: boolean): Promise<Response | SsrCacheEntry> {
+  const response = await render(request);
+  const headers = response.headers;
+  if (pathname.endsWith(".data") && headers.get("Content-Type") === "text/x-script") {
+    headers.set("Content-Type", "text/plain; charset=utf-8");
+  }
+  const cc = headers.get("Cache-Control");
+  if (!publicRead || response.status !== 200 || headers.has("Set-Cookie") || !cc || /(?:private|no-store)/i.test(cc)) {
+    headers.delete("Expires");
+    headers.set("Cache-Control", "private, no-store");
+    headers.set("X-Accel-Expires", "0");
+    return response;
+  }
+  const now = Date.now();
+  const nowSec = Math.floor(now / 1000);
+  const shared = Number(cc.match(/(?:^|,)\s*s-maxage=(\d+)/i)?.[1] ?? 0);
+  const expires = headers.get("X-Accel-Expires");
+  const deadlineSec = expires?.startsWith("@") ? Number(expires.slice(1)) : nowSec + shared;
+  const remaining = Math.min(shared, deadlineSec - nowSec);
+  headers.set("Date", new Date(now).toUTCString());
+  if (remaining <= 0 || expires === "0" || /(?:^|,)\s*no-cache(?:,|$)/i.test(cc)) {
+    headers.set("Cache-Control", "no-cache");
+    headers.set("X-Accel-Expires", "0");
+    return response;
+  }
+  const browser = Math.min(remaining, BROWSER_MAX_SECONDS);
+  if (request.method === "HEAD") {
+    headers.set("Cache-Control", `public, max-age=${browser}, s-maxage=${remaining}, must-revalidate`);
+    headers.set("X-Accel-Expires", `@${deadlineSec}`);
+    return response;
+  }
+  const raw = Buffer.from(await response.arrayBuffer());
+  const tag = createHash("sha256").update(raw.toString("utf8").replace(CLOCK_VALUES, "$1,0")).digest("hex").slice(0, 16);
+  return {
+    refreshUrl: key, pathname, hits: 0, origSharedSec: shared, deadlineSec,
+    browserDeadlineSec: Math.min(deadlineSec, nowSec + BROWSER_MAX_SECONDS), contentType: headers.get("content-type") ?? "text/html; charset=utf-8",
+    etag: `W/"p-${tag}"`, extraHeaders: Array.from(headers).filter(([name]) => !MANAGED_HEADERS.has(name)),
+    raw, br: null, gzip: null, sizeBytes: raw.length + 512,
   };
-  // An error answer after this (server.ts's catch) replaces the page: let it through untouched.
-  const writeHeadAgain = res.writeHead;
-  res.writeHead = ((...args: Parameters<typeof res.writeHead>) => {
-    ctx.settle?.(null);
-    release();
-    res.writeHead = writeHeadAgain;
-    return res.writeHead(...args);
-  }) as typeof res.writeHead;
-  const take = (chunk: unknown, encoding?: unknown) => {
-    if (chunk === undefined || chunk === null || typeof chunk === "function") return;
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : typeof chunk === "string" ? Buffer.from(chunk, typeof encoding === "string" ? encoding as BufferEncoding : "utf8") : Buffer.from(chunk as Uint8Array));
-  };
-  res.write = ((chunk: unknown, encoding?: unknown, callback?: unknown) => {
-    take(chunk, encoding);
-    const done = typeof encoding === "function" ? encoding : callback;
-    if (typeof done === "function") queueMicrotask(() => done());
-    return true;
-  }) as typeof res.write;
-  res.end = ((chunk?: unknown, encoding?: unknown, callback?: unknown) => {
-    take(chunk, encoding);
-    release();
-    res.writeHead = writeHead;
-    const done = [chunk, encoding, callback].find((x) => typeof x === "function") as (() => void) | undefined;
-    const body = Buffer.concat(chunks);
-    const tag = `W/"p-${createHash("sha256").update(body.toString("utf8").replace(CLOCK_VALUES, "$1,0")).digest("hex").slice(0, 16)}"`;
-    const contentType = String(res.getHeader("Content-Type") ?? "text/html; charset=utf-8");
-
-    if (ctx.cacheKey) {
-      const headersSnapshot = res.getHeaders();
-      void ssrCache.buildEntry({
-        key: ctx.cacheKey,
-        pathname: ctx.url.pathname,
-        contentType,
-        etag: tag,
-        deadlineSec,
-        browserDeadlineSec,
-        headers: headersSnapshot,
-        raw: body,
-        startGeneration: ctx.startGeneration,
-      }).then(({ entry, fresh }) => {
-        ctx.settle?.(fresh ? entry : null);
-        if (res.writableEnded || res.destroyed) return;
-        writeSsrEntry(req, res, entry, ssrCache.isConnected(), { forceNoStore: !fresh });
-        done?.();
-      }).catch(() => {
-        ctx.settle?.(null);
-        if (res.writableEnded || res.destroyed) return;
-        res.setHeader("ETag", tag);
-        const asked = req.headers["if-none-match"];
-        if (etagMatches(Array.isArray(asked) ? asked.join(", ") : asked, tag)) {
-          res.removeHeader("Content-Length");
-          res.removeHeader("Content-Type");
-          writeHead(304);
-          end(done);
-          return;
-        }
-        res.setHeader("Content-Length", body.length);
-        writeHead(status);
-        end(body, done);
-      });
-      return res;
-    }
-
-    res.setHeader("ETag", tag);
-    const asked = req.headers["if-none-match"];
-    if (etagMatches(Array.isArray(asked) ? asked.join(", ") : asked, tag)) {
-      res.removeHeader("Content-Length");
-      res.removeHeader("Content-Type");
-      writeHead(304);
-      return end(done);
-    }
-    res.setHeader("Content-Length", body.length);
-    writeHead(status);
-    return end(body, done);
-  }) as typeof res.end;
-  return res;
 }
 
-async function handle(req: import("node:http").IncomingMessage, res: import("node:http").ServerResponse) {
+async function serveHit(cache: SsrCache, req: IncomingMessage, res: ServerResponse, entry: SsrCacheEntry): Promise<boolean> {
+  const variant = await cache.representation(entry, req);
+  if (!cache.store.current(entry.refreshUrl, entry) || entry.deadlineSec <= Math.floor(Date.now() / 1000)) return false;
+  const status = writeSsrEntry(req, res, entry, variant);
+  reportDocumentRead(entry.pathname, req.headers["user-agent"], status);
+  cache.served(entry);
+  return true;
+}
+
+async function handle(req: IncomingMessage, res: ServerResponse, cache: SsrCache) {
   const raw = req.url ?? "/";
   const qi = raw.indexOf("?");
   const pathname = qi >= 0 ? raw.slice(0, qi) : raw;
   const search = qi >= 0 ? raw.slice(qi) : "";
+
+  const reading = req.method === "GET" || req.method === "HEAD";
+  const anonymous = reading && !req.headers.cookie && !req.headers.authorization;
+  // Only an exact wire path that previously passed redirects, routing and privacy checks can hit.
+  const key = anonymous && pathname.startsWith("/") ? pageCacheKey(pathname, search) : null;
+  const hit = key && cache.getFresh(key);
+  if (hit && await serveHit(cache, req, res, hit)) return;
 
   const decision = resolveRedirect(pathname, search);
   if (decision) {
@@ -289,42 +210,50 @@ async function handle(req: import("node:http").IncomingMessage, res: import("nod
     req.url = url.pathname + url.search;
   }
 
-  const anonymousPublic = publicRead && !req.headers.cookie;
-  const cacheKey = anonymousPublic ? `${url.pathname}${url.search}` : null;
+  // The home loader forwards the reader's entire search to /all, including its original spelling.
+  const homeSearch = search && /^\/(?:_\.data|en(?:\/|\.data)?)?$/.test(pathname) && url.searchParams.get("q")?.trim();
+  const cacheKey = publicRead && pathname === url.pathname && !homeSearch ? key : null;
+  let pending;
   if (cacheKey) {
-    const hit = ssrCache.getFresh(cacheKey, Date.now());
-    if (hit) {
-      const status = writeSsrEntry(req, res, hit.entry, true);
-      reportDocumentRead?.(url.pathname, req.headers["user-agent"], status);
-      return;
-    }
-    const pending = ssrCache.getInflight(cacheKey);
-    if (pending) {
-      const entry = await pending;
-      if (entry && entry.deadlineSec > Math.floor(Date.now() / 1000)) {
-        const status = writeSsrEntry(req, res, entry, ssrCache.isConnected());
-        reportDocumentRead?.(url.pathname, req.headers["user-agent"], status);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const other = cache.store.inflight.get(cacheKey);
+      if (!other) {
+        if (req.method === "GET") pending = cache.store.begin(cacheKey, pathname);
+        break;
+      }
+      const entry = await other.promise;
+      const fresh = cache.getFresh(cacheKey);
+      if (fresh && await serveHit(cache, req, res, fresh)) return;
+      if (entry && !cache.isConnected() && cache.store.valid(other) && entry.deadlineSec > Math.floor(Date.now() / 1000)) {
+        const status = writeSsrEntry(req, res, entry, { enc: null, body: null });
+        reportDocumentRead(pathname, req.headers["user-agent"], status);
         return;
       }
     }
   }
 
-  const settle = cacheKey && req.method === "GET" ? ssrCache.beginInflight(cacheKey, url.pathname) : undefined;
-  const ctx: PageCacheContext = {
-    url,
-    publicRead,
-    cacheKey: settle ? cacheKey : null,
-    startGeneration: ssrCache.currentGeneration(),
-    settle,
-  };
-  if (settle) {
-    res.once("close", () => settle(null));
-  }
-  pageResponse(req, res, ctx);
+  // A shared GET finishes independently of its first reader's socket. Private actions and
+  // non-shared requests retain the adapter's disconnect signal and streaming request body.
   try {
-    return await ssr(req, res);
+    const request = pending
+      ? new Request(`http://web.local${cacheKey}`, { headers: createHeaders(req) })
+      : createRequest(req, res, publicRead ? { host: "web.local" } : undefined);
+    const result = await renderPage(request, url.pathname, cacheKey ?? url.pathname, publicRead);
+    if (result instanceof Response) {
+      if (pending) cache.store.settle(cacheKey!, pending, null);
+      if (!res.destroyed) await sendResponse(res, result);
+      else await result.body?.cancel();
+      return;
+    }
+    const variant = pending ? await cache.representation(result, req) : { enc: null, body: null };
+    const fresh = pending ? cache.store.valid(pending) : !cacheKey || req.method === "HEAD";
+    if (pending) {
+      if (fresh) cache.put(result);
+      cache.store.settle(cacheKey!, pending, fresh ? result : null);
+    }
+    if (!res.destroyed) writeSsrEntry(req, res, result, variant, { forceNoStore: !fresh });
   } catch (error) {
-    settle?.(null);
+    if (pending) cache.store.settle(cacheKey!, pending, null);
     throw error;
   }
 }
@@ -333,21 +262,28 @@ process.on("unhandledRejection", (reason) => {
   logError(reason, { msg: "unhandled rejection" });
 });
 
-server.keepAliveTimeout = 65_000;
-server.listen(PORT, HOST, () => {
-  const port = (server.address() as import("node:net").AddressInfo).port;
-  // An ephemeral local site learns its canonical origin only after the listener owns the port.
-  if (process.env.SITE_URL) {
-    const site = new URL(process.env.SITE_URL);
-    if (site.port === "0") { site.port = String(port); process.env.SITE_URL = site.origin; }
-  }
-  ssrCache.start();
-  console.log(JSON.stringify({ level: "info", msg: "web started", port, pid: process.pid }));
-});
+if (import.meta.main) {
+  const { server, cache } = createWebServer();
+  server.listen(PORT, HOST, () => {
+    const port = (server.address() as import("node:net").AddressInfo).port;
+    // An ephemeral local site learns its canonical origin only after the listener owns the port.
+    if (process.env.SITE_URL) {
+      const site = new URL(process.env.SITE_URL);
+      if (site.port === "0") { site.port = String(port); process.env.SITE_URL = site.origin; }
+    }
+    cache.start();
+    console.log(JSON.stringify({ level: "info", msg: "web started", port, pid: process.pid }));
+  });
 
-const shutdown = () => {
-  ssrCache.stop();
-  server.close(() => process.exit(0));
-};
-process.on("SIGTERM", shutdown);
-process.on("SIGINT", shutdown);
+  let stopping = false;
+  const shutdown = async () => {
+    if (stopping) return;
+    stopping = true;
+    setTimeout(() => process.exit(1), 10_000).unref();
+    cache.stop();
+    await flushDocumentReads();
+    server.close(async () => { await flushDocumentReads(); process.exit(0); });
+  };
+  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", shutdown);
+}

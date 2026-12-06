@@ -1,5 +1,6 @@
 import { assertProductionSecrets, config } from "@aihot/backend/config";
 import { closeDb, setDbSessionTimeouts } from "@aihot/backend/db";
+import { logError } from "@aihot/backend/lib/log-error";
 import { installModules } from "@aihot/backend/modules";
 import { SERVER_MODULES } from "@aihot/site/modules/server";
 import { ADMIN, DEPLOYMENT } from "@aihot/site";
@@ -25,10 +26,15 @@ await app.listen({ port: config.apiPort, host: process.env.API_HOST || "127.0.0.
 startHeartbeat(`api:${config.apiPort}`);
 startWorkerWatchdog();
 
+process.on("unhandledRejection", (reason) => {
+  console.error(JSON.stringify({ level: "error", msg: "unhandled rejection", err: logError(reason) }));
+});
+
 let stopping = false;
 const shutdown = async () => {
   if (stopping) return;
   stopping = true;
+  setTimeout(() => process.exit(1), 10_000).unref();
   await app.close();
   await closeDb();
   process.exit(0);

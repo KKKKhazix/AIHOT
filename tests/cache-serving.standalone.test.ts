@@ -1,0 +1,306 @@
+import "./setup.ts";
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import { test } from "node:test";
+import Fastify from "fastify";
+import { z } from "zod";
+import { gunzipSync, brotliDecompressSync } from "node:zlib";
+import { originCacheKey, pageCacheKey, shouldEvictPath } from "@aihot/contracts/http-cache";
+import { resolveRedirect } from "@aihot/contracts/http-policy";
+import { installModules } from "@aihot/backend/modules";
+import { dispatchLocalCacheInvalidation } from "@aihot/backend/lib/cache-notify";
+import { mcpToolName } from "@aihot/contracts/mcp";
+import { attachOriginCache, isInternalPrefresh } from "../apps/api/src/http/origin-cache.ts";
+import { strictQuery } from "../apps/api/src/http/respond.ts";
+import { buildApp } from "../apps/api/src/app.ts";
+import { buildMediaApp } from "../apps/api/src/media-main.ts";
+import { registerOg } from "../apps/api/src/routes/og.ts";
+import { registerMcp } from "../apps/api/src/routes/mcp.ts";
+import { pollFor } from "./poll.ts";
+
+test("scope matching covers both languages, feeds, pages, JSON and Agent Markdown", () => {
+  for (const path of ["/", "/_.data", "/en", "/en/", "/en.data", "/api/v1/hot-topics", "/api/site/hot", "/api/site/groups/abc/reports",
+    "/api/site/search/suggestions", "/api/site/en/search/suggestions", "/api/v1/agent/search", "/api/v1/agent/latest", "/feed.xml", "/en/hot.data"]) {
+    for (const scope of ["lists", "content-wide:other"]) assert.ok(shouldEvictPath(path, scope), path);
+  }
+  for (const scope of ["lists", "content-wide:other"]) assert.equal(shouldEvictPath("/en/en", scope), false, scope);
+  for (const period of ["daily", "weekly", "monthly"]) {
+    for (const suffix of ["", "/2026-10-01"]) {
+      for (const scope of ["reports", "content-wide:other"]) assert.ok(shouldEvictPath("/api/v1/agent/" + period + suffix, scope));
+    }
+  }
+  assert.ok(shouldEvictPath("/api/v1/agent/stories/abc", "article:unrelated-article"));
+  for (const path of ["/resets", "/resets.data", "/en/resets", "/en/resets.data"]) assert.ok(shouldEvictPath(path, "reset:codex"));
+  assert.equal(shouldEvictPath("/daily/2026-10-01", "lists"), false);
+  assert.equal(shouldEvictPath("/api/v1/agent/daily/2026-10-01", "lists"), false);
+  assert.equal(shouldEvictPath("/api/v1/agent/leaderboard", "lists"), false);
+  assert.equal(shouldEvictPath("/leaderboard", "reset:codex"), false);
+});
+
+test("cache keys preserve data selectors and distinguish strict query errors", () => {
+  for (const path of ["/feed.xml", "/en/feed/full.xml", "/aihot-skill/install.sh", "/.well-known/security.txt", "/sitemaps/a.xml", "/contact/qr",
+    "/api/site/search/suggestions", "/api/site/en/reports/daily/latest-page", "/api/site/en/items/abc/original"]) {
+    assert.equal(originCacheKey(path, "?ref=a&x=9"), path);
+  }
+  for (const [path, query, expected] of [
+    ["/api/site/en/timeline", "?tag=x&foo=1&cursor=y", "?cursor=y&tag=x"],
+    ["/api/site/pool", "?tag=x&q=y&page=2&extra=a", "?page=2&q=y&tag=x"],
+    ["/api/site/topics/model", "?foo=2&page=3", "?page=3"],
+    ["/api/site/en/items/availability", "?ids=one", "?ids=one"],
+    ["/api/site/module", "?b=2&a=1", "?a=1&b=2"],
+    ["/api/v1/agent/latest", "?window=24h&mode=all", "?mode=all&window=24h"],
+    ["/api/v1/items", "?limit=1&limit=2", "?limit=1&limit=2"],
+  ]) assert.equal(originCacheKey(path!, query!), path! + expected);
+  assert.equal(originCacheKey("/api/site/hot", "?x=%00"), null);
+  assert.equal(originCacheKey("/api/site/items/abc", "?%00=1"), null);
+  assert.equal(originCacheKey("/api/v1/selected/snapshot", "?page=cursor"), null);
+  for (const path of ["/hot", "/en/changelog.data", "/en/story/abc", "/daily/archive", "/topics/a/page/2.data"]) {
+    assert.equal(pageCacheKey(path, "?foo=y&ref=a"), path);
+  }
+  assert.equal(pageCacheKey("/en.data", "?utm_ref=y&q=hello&channel=x"), "/en.data?channel=x&q=hello");
+  assert.equal(pageCacheKey("/all", "?foo=y&page=2&tag=x"), "/all?page=2&tag=x");
+  assert.equal(pageCacheKey("/agent", "?utm_source=y&ref=a&spm=b&_routes=root&from=x&fbclid=c&gclid=d&tab=api"), "/agent?tab=api");
+});
+
+test("query permutations share a handler while duplicate, unknown and cursor parameters reach it", async (t) => {
+  const app = Fastify();
+  const cache = attachOriginCache(app, { listenDb: false });
+  t.after(() => app.close());
+  let reads = 0;
+  app.get("/api/v1/items", async (req, reply) => {
+    reads++;
+    try { strictQuery(req, ["mode", "window"]); } catch { return reply.code(400).send(); }
+    return reply.header("cache-control", "public, max-age=60").send("ok");
+  });
+  app.get("/api/v1/selected/snapshot", async (_req, reply) => reply.header("cache-control", "public, max-age=60").send("ok"));
+  for (const query of ["mode=all&window=24h", "window=24h&mode=all"]) assert.equal((await app.inject("/api/v1/items?" + query)).statusCode, 200);
+  assert.equal(reads, 1);
+  for (const query of ["mode=all&window=24h&b=1", "mode=all&window=24h&mode=all"]) assert.equal((await app.inject("/api/v1/items?" + query)).statusCode, 400);
+  await app.inject("/api/v1/selected/snapshot?page=cursor");
+  assert.equal(cache.stats().entries, 1);
+});
+
+test("narrow invalidation affects only matching active misses, whose followers share one retry", async (t) => {
+  const app = Fastify();
+  const cache = attachOriginCache(app, { listenDb: false });
+  t.after(() => app.close());
+  const gate = Promise.withResolvers<void>();
+  const calls = new Map<string, number>();
+  app.get("/*", async (req, reply) => {
+    const number = (calls.get(req.url) ?? 0) + 1;
+    calls.set(req.url, number);
+    if (number === 1) await gate.promise;
+    return reply.header("cache-control", "public, max-age=60").send(String(number));
+  });
+  const unrelated = app.inject("/daily/2026-10-01");
+  const burst = Array.from({ length: 10 }, () => app.inject("/api/v1/hot-topics"));
+  await pollFor(() => calls.size === 2, "both leaders started");
+  cache.invalidate("lists");
+  gate.resolve();
+  assert.deepEqual((await Promise.all(burst)).map((r) => [r.body, r.headers["cache-control"]]), [
+    ["1", "private, no-store"], ...Array.from({ length: 9 }, () => ["2", "public, max-age=60"]),
+  ]);
+  assert.equal((await unrelated).headers["cache-control"], "public, max-age=60");
+  assert.equal((await app.inject("/daily/2026-10-01")).body, "1");
+  assert.deepEqual([...calls.values()].sort(), [1, 2]);
+});
+
+test("identity and 304 allocate no compressed bytes, each requested encoding is stored once", async (t) => {
+  const app = Fastify();
+  const cache = attachOriginCache(app, { listenDb: false });
+  t.after(() => app.close());
+  const body = "printf 'hello world'\n".repeat(150);
+  const url = "/aihot-skill/install.sh";
+  app.get(url, async (_req, reply) => reply.header("etag", '"shell"').header("cache-control", "public, max-age=60").type("application/x-sh").send(body));
+  const get = (encoding: string, conditional = false) => app.inject({ url, headers: {
+    "accept-encoding": encoding, ...(conditional ? { "if-none-match": '"shell"' } : {}),
+  } });
+  for (const cold of ["identity", "br;q=0.2, identity;q=1", "304", "br"]) {
+    cache.invalidate("all");
+    const answer = await get(cold === "304" ? "br" : cold, cold === "304");
+    assert.equal(answer.statusCode, cold === "304" ? 304 : 200);
+    const rawSize = Buffer.byteLength(body) + 512;
+    assert.equal(cache.stats().bytes, rawSize + (cold === "br" ? answer.rawPayload.length : 0));
+    const br = await get("br");
+    assert.equal(brotliDecompressSync(br.rawPayload).toString(), body);
+    const bytes = cache.stats().bytes;
+    assert.equal(bytes, rawSize + br.rawPayload.length);
+    assert.equal((await get("gzip", true)).statusCode, 304);
+    assert.equal(cache.stats().bytes, bytes);
+    const copies = await Promise.all(Array.from({ length: 8 }, () => get("gzip")));
+    for (const copy of copies) assert.equal(gunzipSync(copy.rawPayload).toString(), body);
+    assert.equal(cache.stats().bytes, bytes + copies[0]!.rawPayload.length);
+  }
+});
+
+test("share images coalesce equal tags, cap concurrent renders at three and reuse hot PNG bytes", async (t) => {
+  const app = Fastify();
+  registerOg(app);
+  t.after(() => app.close());
+  let reads = 0;
+  let active = 0;
+  let peak = 0;
+  const gate = Promise.withResolvers<void>();
+  const png = Buffer.from("test cached PNG");
+  const mock = t.mock.method(fs, "readFile", async (file: string) => {
+    assert.match(file, /ogcache[/\\].+\.png$/);
+    reads++;
+    peak = Math.max(peak, ++active);
+    await gate.promise;
+    active--;
+    return png;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+  const urls = ["/og/site.png", "/og/pages/site.png", ...["all", "hot", "daily", "topics"].map((name) => `/og/pages/${name}.png`)];
+  const pending = Promise.all(urls.map((url) => app.inject(url)));
+  try {
+    await pollFor(() => reads >= 3, "three concurrent renders");
+    assert.equal(reads, 3);
+  } finally { gate.resolve(); }
+  const answers = await pending;
+  assert.ok(answers.every((answer) => answer.statusCode === 200 && answer.rawPayload.equals(png)));
+  assert.equal(peak, 3);
+  assert.equal(reads, urls.length - 1);
+  for (const url of urls) assert.ok((await app.inject(url)).rawPayload.equals(png));
+  assert.equal((await app.inject({ url: urls[0]!, headers: { "if-none-match": String(answers[0]!.headers.etag) } })).statusCode, 304);
+  assert.equal(reads, urls.length - 1);
+});
+
+test("hot entries refresh inside the deadline and an expired entry never answers while refresh is blocked", async (t) => {
+  let now = 1_800_000_000_000;
+  t.mock.method(Date, "now", () => now);
+  const app = Fastify();
+  const cache = attachOriginCache(app, { listenDb: false, prefreshMinTtlSec: 2 });
+  t.after(() => app.close());
+  let hits = 0;
+  let refreshes = 0;
+  let gate = Promise.withResolvers<void>();
+  app.get("/test", async (req, reply) => {
+    const body = String(++hits).repeat(2048);
+    if (isInternalPrefresh(req)) {
+      refreshes++;
+      assert.equal(req.headers["accept-encoding"], "identity");
+      await gate.promise;
+    }
+    return reply.header("cache-control", "public, max-age=5").send(body);
+  });
+  const get = () => app.inject({ url: "/test", headers: { "accept-encoding": "identity", "x-aihot-internal-prefresh": "forged" } });
+  const br = await app.inject({ url: "/test", headers: { "accept-encoding": "br" } });
+  assert.equal(br.headers["content-encoding"], "br");
+  await get();
+  now += 4_000;
+  assert.equal((await get()).body[0], "1");
+  await pollFor(() => refreshes === 1, "background refresh");
+  assert.equal((await get()).body[0], "1");
+  gate.resolve();
+  await pollFor(async () => (await get()).body[0] === "2", "replacement visible");
+  assert.ok(cache.stats().bytes > 2048 + 512, "refresh preserves the old br representation");
+  gate = Promise.withResolvers<void>();
+  now += 4_000;
+  await get();
+  await get();
+  await pollFor(() => refreshes === 2, "second refresh started");
+  now += 1_000;
+  assert.equal((await get()).body[0], "4");
+  gate.resolve();
+  await new Promise<void>((r) => setImmediate(r));
+  assert.equal((await get()).body[0], "4", "late refresh cannot overwrite a newer miss");
+});
+
+test("batched counts require direct loopback, validate the whole batch and preserve each status", async (t) => {
+  const reads: unknown[] = [];
+  installModules([{ name: "capture", on: { requestAnswered(req, reply, path) {
+    reads.push([req.method, req.headers["user-agent"], req.headers["x-aihot-ssr"], req.headers["x-aihot-ssr-status"], req.socket.remoteAddress, reply.statusCode, path]);
+  } } }]);
+  const app = await buildApp();
+  t.after(async () => { await app.close(); installModules([]); });
+  const item = { headers: {}, count: 3, status: 304 };
+  const send = (items: unknown[], headers: Record<string, string> = {}, remoteAddress = "::1") =>
+    app.inject({ method: "POST", url: "/api/internal/bot-reads", payload: { items }, headers, remoteAddress });
+  for (const ip of ["::1", "::ffff:127.0.0.1", "127.0.0.1"]) assert.equal((await send([item], {}, ip)).statusCode, 204);
+  for (const name of ["x-forwarded-for", "x-real-ip"]) assert.equal((await send([item], { [name]: "" })).statusCode, 404);
+  assert.equal((await send([item], {}, "192.0.2.1")).statusCode, 404);
+  for (const bad of [{ count: 0 }, { count: 100001 }, { count: 1.2 }, { status: 99 }, { status: 600 }, { status: "200" }, { headers: { x: 2 } }]) {
+    assert.equal((await send([item, { ...item, ...bad }])).statusCode, 400);
+  }
+  assert.equal((await send(Array(501).fill(item))).statusCode, 400);
+  assert.deepEqual(reads, Array.from({ length: 9 }, () => ["GET", "node", "1", "304", "127.0.0.1", 200, "/api/site/meta"]));
+  const media = await buildMediaApp();
+  t.after(() => media.close());
+  for (const { server } of [app, media]) assert.deepEqual([server.keepAliveTimeout, server.headersTimeout, server.requestTimeout], [65000, 66000, 65000]);
+});
+
+test("clean ASCII needs no pasted-tail correction; trailing dots, punctuation and malformed escapes retain their semantics", () => {
+  for (const ch of "azAZ09/_~:@#&$.-") assert.equal(resolveRedirect("/example/a" + ch + "b", ""), null);
+  for (const suffix of [".", "%2E", "%E3%80%82", "!", ")"]) assert.equal(resolveRedirect("/example/a" + suffix, "?q=x")?.location, "/example/a?q=x");
+  for (const path of ["/api/v1/items!", "/og/pages/a!", "/feed/b!", "/example/a%E3%80", "/topics/%E6%99%BA"]) assert.equal(resolveRedirect(path, ""), null);
+});
+
+test("only expired image addresses have a cacheable refusal, even with a matching validator", async (t) => {
+  const app = await buildMediaApp();
+  t.after(() => app.close());
+  for (const [exp, reason, cc] of [["1700000000", "expired", "public, max-age=86400"], ["4102444800", "invalid", "no-store"]]) {
+    const result = await app.inject({
+      url: "/api/img-proxy?u=https%3A%2F%2Fexample.org%2Fimage.jpg&mode=card&sig=wrong&exp=" + exp,
+      headers: { "if-none-match": "*" },
+    });
+    assert.equal(result.statusCode, 403);
+    assert.equal(result.headers["x-img-proxy-sig"], reason);
+    assert.equal(result.headers["cache-control"], cc);
+    assert.equal(result.headers.etag, undefined);
+    assert.equal(result.body, "forbidden\n");
+  }
+});
+
+test("MCP module answers survive unrelated lists and reports, and change immediately on their own scope", async (t) => {
+  let reads = 0;
+  const tool = "get_example_board";
+  const name = mcpToolName(tool);
+  installModules([{ name: "example", agent: { abilities: [{
+    path: "/leaderboard", title: "Board", ask: "Current board", answer: async () => "board", etagPrefix: "board", cacheControl: "public, max-age=30",
+    mcp: { tool, use: "for boards", description: "Read the board", input: z.object({}),
+      run: async () => ({ text: "Board " + ++reads, structured: { reads } }) },
+  }] } }]);
+  const app = Fastify();
+  registerMcp(app);
+  t.after(async () => { await app.close(); installModules([]); dispatchLocalCacheInvalidation("all"); });
+  const call = async () => {
+    const version = "2026-07-28";
+    const response = await app.inject({ method: "POST", url: "/api/mcp", headers: { host: "localhost", accept: "application/json, text/event-stream",
+      "mcp-protocol-version": version, "mcp-method": "tools/call", "mcp-name": name },
+      payload: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: {},
+        _meta: { "io.modelcontextprotocol/protocolVersion": version, "io.modelcontextprotocol/clientCapabilities": {} } } } });
+    assert.equal(response.statusCode, 200, response.body);
+    const data = response.body.split("\n").find((line) => line.startsWith("data: "));
+    return (data ? JSON.parse(data.slice(6)) : response.json()).result;
+  };
+  const first = await call();
+  assert.equal(first.structuredContent.reads, 1);
+  for (const scope of ["lists", "reports", "reset:codex"]) {
+    dispatchLocalCacheInvalidation(scope);
+    assert.deepEqual(await call(), first);
+  }
+  dispatchLocalCacheInvalidation("leaderboard");
+  assert.equal((await call()).structuredContent.reads, 2);
+});
+
+test("internal pre-refresh bypasses analytics while ordinary requests and forged headers still count", async (t) => {
+  let now = 1_800_000_000_000;
+  t.mock.method(Date, "now", () => now);
+  let answered = 0;
+  let rendered = 0;
+  installModules([{ name: "metrics", on: { requestAnswered() { answered++; } } }]);
+  const app = await buildApp({ originCache: { listenDb: false, prefreshMinTtlSec: 2 } });
+  t.after(async () => { await app.close(); installModules([]); });
+  app.get("/counter", async (_req, reply) => reply.header("cache-control", "public, max-age=5").send(String(++rendered)));
+  await app.inject("/counter");
+  await app.inject("/counter");
+  now += 4_000;
+  await app.inject({ url: "/counter", headers: { "x-aihot-internal-prefresh": "forged" } });
+  await pollFor(() => rendered === 2, "prefresh reached the handler");
+  await new Promise((r) => setImmediate(r));
+  assert.equal(answered, 3);
+  assert.equal((await app.inject("/counter")).body, "2");
+});

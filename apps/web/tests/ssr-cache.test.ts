@@ -11,11 +11,12 @@ let web: WebServer;
 let origin: string;
 let contactQr = "/qr-v1.png";
 let contactHits = 0;
+let sentinelVersion = "before-cache-race";
 let sseConnected = false;
-let releaseContact: (() => void) | null = null;
+let contactGate: Promise<void> | null = null;
 const sseClients = new Set<ServerResponse>();
 
-const api = createServer((req, res) => {
+const api = createServer(async (req, res) => {
   const url = new URL(req.url!, `http://${req.headers.host}`);
   if (url.pathname === "/api/internal/cache-events") {
     res.writeHead(200, {
@@ -32,21 +33,22 @@ const api = createServer((req, res) => {
   res.setHeader("Content-Type", "application/json");
   if (url.pathname === "/api/site/contact") {
     contactHits++;
-    const finish = () => res.end(JSON.stringify({ wechatQr: contactQr, feishuQr: "/qr.png" }));
-    if (releaseContact) {
-      const wait = new Promise<void>((r) => {
-        const prev = releaseContact!;
-        releaseContact = () => { prev(); r(); };
-      });
-      void wait.then(finish);
-      return;
-    }
-    return void finish();
+    const wechatQr = contactQr;
+    if (contactGate) await contactGate;
+    return void res.end(JSON.stringify({ wechatQr, feishuQr: "/qr.png" }));
   }
+  if (url.pathname === "/api/site/changelog") return void res.end(JSON.stringify({ latestVersion: sentinelVersion, releases: [] }));
   if (url.pathname === "/api/site/meta") return void res.end(JSON.stringify({ changelogVersion: "fixture" }));
   res.statusCode = 404;
   res.end(JSON.stringify({ code: "not_found" }));
 });
+
+// Seeing the new version on a warmed page proves the child processed this invalidation.
+async function invalidateAndWait(version: string) {
+  sentinelVersion = version;
+  for (const client of sseClients) client.write("data: all\n\n");
+  await pollFor(async () => (await rawGet("/changelog")).body.includes(version), `web cache observed ${version}`);
+}
 
 function rawGet(path: string, headers: Record<string, string> = {}): Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: Buffer }> {
   return new Promise((resolve, reject) => {
@@ -72,20 +74,21 @@ before(async () => {
   }, "web SSR cache activated after SSE connect");
 });
 
-after(() => web.stop());
+after(() => web?.stop());
 
 test("SSR cache coalesces concurrent requests, serves pre-compressed br and 304 without upstream calls, and evicts on SSE", async () => {
   const beforeHits = contactHits;
-  let gateOpen = false;
-  releaseContact = () => { gateOpen = true; };
+  const burstGate = Promise.withResolvers<void>();
+  contactGate = burstGate.promise;
 
   // 5 concurrent misses coalesce into 1 upstream contact fetch + 1 SSR render.
   const burstPromise = Promise.all(Array.from({ length: 5 }, () => rawGet("/about", { "accept-encoding": "br, gzip" })));
-  await pollFor(async () => (contactHits - beforeHits >= 1 ? true : undefined), "leader reached contact API");
-  const release = releaseContact;
-  releaseContact = null;
-  release();
-  assert.equal(gateOpen, true);
+  try {
+    await pollFor(() => contactHits > beforeHits, "leader reached contact API");
+  } finally {
+    contactGate = null;
+    burstGate.resolve();
+  }
   const burst = await burstPromise;
   assert.equal(contactHits - beforeHits, 1, "singleflight must render /about once");
 
@@ -124,22 +127,26 @@ test("SSR cache coalesces concurrent requests, serves pre-compressed br and 304 
 
   // Mid-flight invalidation: a render racing with invalidation returns private, no-store to the leader,
   // while waiting followers re-render fresh content instead of receiving the pre-invalidation snapshot.
+  assert.ok((await rawGet("/changelog")).body.includes(sentinelVersion));
+  await invalidateAndWait("cold-cache-race");
   const hitsBeforeRace = contactHits;
-  let releaseRaceGate = () => {};
-  releaseContact = () => { releaseRaceGate(); };
+  const raceGate = Promise.withResolvers<void>();
+  contactGate = raceGate.promise;
   contactQr = "/qr-v2-stale.png";
-  // Evict /about first so the next request is a cold render.
-  for (const client of sseClients) client.write("data: all\n\n");
   const leaderPromise = rawGet("/about", { "accept-encoding": "identity" });
-  await pollFor(async () => (contactHits > hitsBeforeRace ? true : undefined), "raced SSR leader started");
-  const followerPromise = rawGet("/about", { "accept-encoding": "identity" });
-  contactQr = "/qr-v2-fresh.png";
-  for (const client of sseClients) client.write("data: all\n\n");
-  const releaseRace = releaseContact;
-  releaseContact = null;
-  releaseRace();
+  let followerPromise: ReturnType<typeof rawGet>;
+  try {
+    await pollFor(() => contactHits > hitsBeforeRace, "raced SSR leader started");
+    followerPromise = rawGet("/about", { "accept-encoding": "identity" });
+    contactQr = "/qr-v2-fresh.png";
+    await invalidateAndWait("invalidated-cache-race");
+  } finally {
+    contactGate = null;
+    raceGate.resolve();
+  }
   const [leaderRes, followerRes] = await Promise.all([leaderPromise, followerPromise]);
   assert.equal(leaderRes.headers["cache-control"], "private, no-store");
+  assert.match(leaderRes.body.toString("utf8"), /qr-v2-stale\.png/);
   assert.match(followerRes.body.toString("utf8"), /qr-v2-fresh\.png/);
 
   // Upstream PG LISTEN pause event clears and disables SSR cache even while SSE heartbeats keep arriving.

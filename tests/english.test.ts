@@ -14,6 +14,7 @@ import { createHash } from "node:crypto";
 import { after, before, test } from "node:test";
 import { ENGLISH } from "@aihot/contracts/english";
 import { MCP_TOOL_NAMES } from "@aihot/contracts/mcp";
+import { dispatchLocalCacheInvalidation } from "@aihot/backend/lib/cache-notify";
 import { serverModules } from "@aihot/backend/modules";
 import { closeDb, sql } from "@aihot/backend/db";
 import { upsertMaterial } from "@aihot/backend/content/materials";
@@ -535,6 +536,28 @@ test("a tool's Markdown and JSON see one set of stored translations", { skip: EN
     assert.equal(reads, 1, "a translation arriving between two reads could give the same story two titles");
     await tool(MCP_TOOL_NAMES.story, { public_id: site.story });
     assert.equal(reads, 1, "the Chinese tool answer does not need translations");
+  } finally {
+    sql.options.debug = debug;
+  }
+});
+
+test("English MCP searches reuse their formatted translations across unrelated invalidations", { skip: ENGLISH === null }, async () => {
+  const args = { q: T, window: "7d", lang: "en" };
+  const debug = sql.options.debug;
+  let reads = 0;
+  sql.options.debug = (_connection, query) => { if (/\bFROM\s+english_copy\b/i.test(query)) reads++; };
+  try {
+    dispatchLocalCacheInvalidation("lists");
+    const first = await tool(MCP_TOOL_NAMES.search, args);
+    assert.ok(!first.isError && first.structuredContent.items.length > 0);
+    assert.ok(reads > 0);
+    reads = 0;
+    dispatchLocalCacheInvalidation("reports");
+    assert.deepEqual(await tool(MCP_TOOL_NAMES.search, args), first);
+    assert.equal(reads, 0);
+    dispatchLocalCacheInvalidation("lists");
+    assert.deepEqual(await tool(MCP_TOOL_NAMES.search, args), first);
+    assert.ok(reads > 0);
   } finally {
     sql.options.debug = debug;
   }

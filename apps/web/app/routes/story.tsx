@@ -35,9 +35,10 @@ export { pageHeaders as headers } from "../lib/api.server";
 export const { clientLoader, shouldRevalidate } = pageReuse<typeof loader>();
 
 export async function loader({ params, request }: Route.LoaderArgs) {
+  const upstream = new Headers();
   const locale = localeOf(pagePathname(request));
-  const story = await loadOr404<StoryDetail>(apiIn(`/stories/${encodeURIComponent(params.publicId)}`, locale), { signal: request.signal, merged: (id) => localizePath(`/story/${id}`, locale) });
-  return cachedPage(titleCacheSeconds(300, locale, story.sourceCount >= STORY_INDEX_MIN_SOURCES ? story.title : null), { story });
+  const story = await loadOr404<StoryDetail>(apiIn(`/stories/${encodeURIComponent(params.publicId)}`, locale), { responseHeaders: upstream, signal: request.signal, merged: (id) => localizePath(`/story/${id}`, locale) });
+  return cachedPage(titleCacheSeconds(300, locale, story.sourceCount >= STORY_INDEX_MIN_SOURCES ? story.title : null), { story }, upstream);
 }
 
 export function meta({ loaderData, location }: Route.MetaArgs) {

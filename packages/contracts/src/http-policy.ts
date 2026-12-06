@@ -164,9 +164,10 @@ export function resolveRedirect(pathname: string, search: string): RedirectDecis
     if (location && rule.fragment) location += `#${rule.fragment}`;
     return { status: rule.status, location, headers: rule.headers ?? {} };
   }
+  if (isApiOwned(pathname)) return null;
   const page = pastedPage(pathname);
   // The Location repeats the reader's query, so it never enters shared caches.
-  if (page && !isApiOwned(pathname)) return { status: 301, location: page + search, headers: { "Cache-Control": "private, no-store" } };
+  if (page) return { status: 301, location: page + search, headers: { "Cache-Control": "private, no-store" } };
   return null;
 }
 
@@ -185,6 +186,8 @@ function startsTail(char: string): boolean {
     || (c >= 0xff01 && c <= 0xff0f) || (c >= 0xff1a && c <= 0xff20) || (c >= 0xff3b && c <= 0xff40) || (c >= 0xff5b && c <= 0xff65);
 }
 
+const UNSAFE_PASTED_ASCII = /[^A-Za-z0-9/_~:@#&$.-]/;
+
 /**
  * A link pasted into prose often takes the text after it along: "…/agent。", "…/agent**", "…/daily）", "…/daily."
  * (each a 404 for the reader who opens it). A page path is cut where that text starts, with a sentence's closing dots,
@@ -194,6 +197,7 @@ function startsTail(char: string): boolean {
  * visible ASCII, is left to the page's own answer.
  */
 function pastedPage(pathname: string): string | null {
+  if (!pathname.endsWith(".") && !UNSAFE_PASTED_ASCII.test(pathname)) return null;
   let decoded: string;
   try {
     decoded = decodeURIComponent(pathname);

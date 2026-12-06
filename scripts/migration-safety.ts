@@ -2,7 +2,7 @@
 // Production, 2026-10-02: a strong lock, a whole-table backfill and a plain index build inside one migration
 // transaction blocked public reads and writes for two minutes.
 export const FIRST_ONLINE_MIGRATION = 55;
-export type MigrationPlan = { kind: "transaction" | "validation" | "statistics" } | { kind: "index"; index: string; table: string };
+export type MigrationPlan = { kind: "transaction" | "validation" | "statistics" } | { kind: "drop-index"; index: string } | { kind: "index"; index: string; table: string };
 
 // Keep quoted values opaque, including their semicolons and comment markers. SQL bodies are not in
 // the accepted vocabulary; rejecting them also prevents hiding writes in DO or function definitions.
@@ -78,6 +78,11 @@ export function migrationPlan(text: string): MigrationPlan {
     if (!match) throw new Error("indexes require CREATE INDEX CONCURRENTLY IF NOT EXISTS");
     return { kind: "index", index: match[2], table: match[3].replace(/ \. /g, ".") };
   }
+  if (/^drop index\b/i.test(sql)) {
+    const match = new RegExp(`^drop index concurrently if exists (${IDENT})$`, "i").exec(sql);
+    if (!match) throw new Error("use DROP INDEX CONCURRENTLY IF EXISTS with one index name");
+    return { kind: "drop-index", index: match[1] };
+  }
   if (new RegExp(`^alter table ${RELATION} validate constraint ${IDENT}$`, "i").test(sql)) return { kind: "validation" };
   // These take SHARE UPDATE EXCLUSIVE, which permits ordinary reads and writes. Keep ANALYZE
   // scoped to named columns of one table; SKIP_LOCKED could silently leave its statistics unbuilt.
@@ -91,13 +96,25 @@ export function migrationPlan(text: string): MigrationPlan {
   // the change, and the release running while it applies no longer reads or writes it.
   if (new RegExp(`^drop table if exists ${RELATION}$`, "i").test(sql)) return { kind: "transaction" };
   if (!singleAction(tokens)) throw new Error("use one ALTER TABLE action per statement");
-  // Only these per-table vacuum triggers: catalog changes under SHARE UPDATE EXCLUSIVE, without
-  // disabling maintenance, changing its resource limits or broadening the storage-parameter syntax.
-  const vacuum = new RegExp(`^alter table ${RELATION} set \\( (.*) \\)$`, "i").exec(sql);
-  if (vacuum) {
-    const parameters = vacuum[1].split(" , ").map((part) => /^(autovacuum_vacuum(?:_insert)?_scale_factor) = (\d+(?:\.\d+)?)$/i.exec(part));
-    if (parameters.every((parameter) => parameter && Number(parameter[2]) > 0 && Number(parameter[2]) <= 1)
-      && new Set(parameters.map((parameter) => parameter![1].toLowerCase())).size === parameters.length) return { kind: "transaction" };
+  // Catalog-only storage changes. Reject duplicate names, rewrites and disabled maintenance.
+  const storage = new RegExp(`^alter table ${RELATION} set \\( (.*) \\)$`, "i").exec(sql);
+  if (storage) {
+    const seen = new Set<string>();
+    const safe = storage[1].toLowerCase().split(" , ").every((part) => {
+      const match = /^(\w+) = (\d+(?:\.\d+)?)$/.exec(part);
+      if (!match) return false;
+      const [, name, value] = match;
+      if (seen.has(name)) return false;
+      seen.add(name);
+      const n = Number(value);
+      if (/^autovacuum_(?:vacuum(?:_insert)?|analyze)_scale_factor$/.test(name)) {
+        return n > 0 && (/^0+\./.test(value) || /^0*1(?:\.0+)?$/.test(value));
+      }
+      if (!/^\d+$/.test(value)) return false;
+      if (name === "fillfactor") return n >= 50 && n <= 100;
+      return /^autovacuum_(?:vacuum|analyze)_threshold$/.test(name) && n >= 10 && n <= 10000;
+    });
+    if (safe) return { kind: "transaction" };
   }
   if (new RegExp(`^alter table ${RELATION} drop (?:column|constraint) if exists ${IDENT}$`, "i").test(sql)) return { kind: "transaction" };
   if (addColumn.test(sql)) {
@@ -106,5 +123,5 @@ export function migrationPlan(text: string): MigrationPlan {
   }
   if (alterDefault.test(sql)) return { kind: "transaction" };
   if (new RegExp(`^alter table ${RELATION} add constraint ${IDENT} (?:check \\(.*\\)|foreign key \\(.*\\) references .*) not valid$`, "i").test(sql)) return { kind: "transaction" };
-  throw new Error(`not safe for an online migration: ${sql.slice(0, 180)}. Use constant-default columns, NOT VALID then separate validation, concurrent indexes, column MCV statistics with separate column ANALYZE, bounded per-table vacuum scale factors, or DROP TABLE IF EXISTS / DROP COLUMN IF EXISTS / DROP CONSTRAINT IF EXISTS for one object nothing uses; backfill data in bounded batches outside release migrations.`);
+  throw new Error(`not safe for an online migration: ${sql.slice(0, 180)}. Use constant-default columns, NOT VALID then separate validation, concurrent indexes, column MCV statistics with separate column ANALYZE, bounded per-table storage parameters, or DROP TABLE IF EXISTS / DROP COLUMN IF EXISTS / DROP CONSTRAINT IF EXISTS for one object nothing uses; backfill data in bounded batches outside release migrations.`);
 }

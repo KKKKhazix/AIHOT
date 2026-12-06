@@ -8,7 +8,7 @@ import { dispatchLocalCacheInvalidation, setCacheNotifyConnectedForTest } from "
 import { sha256 } from "@aihot/backend/lib/ids";
 import {
   BitSlicedIndexForTest, createCorpusFromRowsForTest, isSearchIndexDirtyForTest, removeHashSlotForTest,
-  resetSearchIndexForTest, searchPoolIds, setFullXorMaxPubsForTest,
+  resetSearchIndexForTest, searchListedBySubstrings, searchPoolIds, setFullXorMaxPubsForTest,
 } from "@aihot/backend/publication/search-index";
 
 const at = new Date("2026-01-01T12:00:00Z");
@@ -75,6 +75,34 @@ function accuracyTests() {
     assert.deepEqual(differing.pool({ ...browse, terms: ["gpu"] }), { ids: ["a"], total: 0 });
   });
 
+  test("listed substrings intersect terms, verify the report text, then apply visibility, ordering and the limit", async t => {
+    resetSearchIndexForTest();
+    t.after(resetSearchIndexForTest);
+    const rows = [
+      pub("a", "preABC-7"), pub("b", "preABC_7"), { ...pub("c", "preABC.7"), timeline_at: new Date(+at - 1) },
+      pub("mixed", "abc words then 7"), pub("body", "no terms"),
+      { ...pub("blocked", "abc7"), source_id: "isolated" },
+      { ...pub("withdrawn", "abc7"), visibility: "withdrawn" },
+      { ...pub("future", "abc7"), selected: true, visible_after: new Date(+at + 1) },
+      { ...pub("ordinary", "abc7"), visible_after: new Date(+at + 1) },
+      { ...pub("unreleased", "abc7"), selected: true },
+    ];
+    const db = fixtureDb(query => {
+      const text = query.join("?");
+      if (text.includes("pg_current_snapshot")) return [{ snap: "one", db_now: at }];
+      if (text.includes("count(*)::int AS n")) return [{ n: text.includes("publications") ? rows.length : 0 }];
+      if (text.includes("title, summary, search_text")) return rows;
+      if (text.includes("SELECT article_id, direct, body")) return [{ article_id: "body", direct: "", body: "ABC7", row_sig: "1" }];
+      if (text.includes("SELECT id, tier, participation_mode")) return [{ id: "isolated", tier: "T2", participation_mode: "isolated", row_sig: "1" }];
+      return [];
+    });
+    Object.assign(db, { unsafe: async () => [{ snap: "one" }] });
+    const opts = { tokens: ["bC", "7", ""], compactKey: "ABC7", now: at };
+    assert.deepEqual(await searchListedBySubstrings(db, opts), ["ordinary", "b", "a", "c"]);
+    assert.deepEqual(await searchListedBySubstrings(db, { ...opts, limit: 1 }), ["ordinary"]);
+    assert.deepEqual(await searchListedBySubstrings(db, { ...opts, tokens: ["missing", "7"] }), []);
+  });
+
   test("English hashes cover a shared summary, slot zero and revoked originals", { skip: !ENGLISH }, async () => {
     const rows = [pub("a", "独家报道", "共用摘要"), pub("b", "共用摘要", "共用摘要")];
     const pool = rows.map(r => ({ article_id: r.article_id, direct: r.search_text, body: "", row_sig: "1" }));
@@ -113,7 +141,7 @@ function accuracyTests() {
       }
       if (text.includes("SELECT updated_at AS m")) return [{ m: row.updated_at }];
       if (text.includes("AS rpub_n")) return [{ pub_max: row.updated_at, rpub_n: 0, rpub_xor: "0", blk_n: 0,
-        blk_xor: "0", t1_n: 0, t1_xor: "0", en_max: null, ren_n: 0, ren_xor: "0" }];
+        blk_xor: "0", source_n: 0, source_xor: "0", en_max: null, ren_n: 0, ren_xor: "0" }];
       if (text.includes("count(*)::int AS n")) return [{ n: text.includes("publications") ? 1 : 0 }];
       if (text.includes("title, summary, search_text")) return [row];
       return [];
@@ -207,7 +235,7 @@ function accuracyTests() {
       const text = query.join("?");
       if (text.includes("pg_current_snapshot")) return [{ snap: revoked ? "after" : "before", db_now: at }];
       if (text.includes("AS rpub_n")) return [{ pub_max: old, rpub_n: 0, rpub_xor: "0", blk_n: 0, blk_xor: "0",
-        t1_n: 0, t1_xor: "0", en_max: old, ren_n: 0, ren_xor: "0" }];
+        source_n: 0, source_xor: "0", en_max: old, ren_n: 0, ren_xor: "0" }];
       if (text.includes("AS sig")) return [{ n: 1, sig: "2" }];
       if (text.includes("count(*)::int AS n")) return [{ n: text.includes("english_copy") && !revoked ? 2 : 1 }];
       if (text.includes("SELECT updated_at AS m")) return [{ m: old }];

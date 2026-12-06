@@ -594,3 +594,45 @@ test("a refused embedding connection records a retryable failed receipt", async 
     if (saved === undefined) delete process.env.DASHSCOPE_API_KEY; else process.env.DASHSCOPE_API_KEY = saved;
   }
 });
+
+test("collection retention settles only expired windowed reads and preserves billing and request metadata", async () => {
+  const old = new Date("2001-01-01Z"), cutoff = new Date("2001-02-01Z");
+  const payload = { choices: [{ message: { content: "original", reasoning_content: "trace" } }] };
+  for (const [service, purpose, status, archive] of [
+    ["jina", "arbitrary_reader", "received", false], ["jina", "arbitrary_reader", "completed", true],
+    ["jina", "source_listing", "received", true], ["jina", "source_detail", "received", true],
+    ["jina", "body_fallback", "received", true], ["socialdata", "monitor.scan", "completed", true],
+    ["socialdata", "source_fetch", "received", true], ["socialdata", "x_rename_check", "received", true],
+    ["socialdata", "monitor.lookback", "received", true], ["dajiala", "mp_history", "received", true],
+    ["socialdata", "tweet_context", "completed", false], ["socialdata", "x_article", "received", false],
+    ["socialdata", "monitor.context", "completed", false], ["dajiala", "mp_article", "completed", false],
+    ["jina", "eval_legacy", "received", false], ["jina", "eval_legacy", "completed", false],
+    ["jina", "error", "failed", false],
+    ["socialdata", "monitor.lookback", "unknown", false],
+  ] as const) {
+    await sql`INSERT INTO receipts (logical_key, service, purpose, status, subject, request, response, usage, cost,
+      cost_basis, currency, attempts, request_id, created_at, received_at, updated_at)
+      VALUES (${[service, purpose, status].join("/")}, ${service}, ${purpose}, ${status}, 'archive-fixture',
+        ${sql.json({ archive })}, ${sql.json(payload)}, '{"units":13}', 1.25, 'actual', 'CNY', 2, 'trace-id', ${old}, NULL, ${old})`;
+  }
+  const ledger = () => sql`SELECT to_jsonb(r) - ARRAY['status','response','completed_at'] AS metadata
+    FROM receipts r WHERE subject='archive-fixture' ORDER BY id`;
+  const before = (await ledger()).map(r => r.metadata);
+  assert.equal(await pruneCompletedReceiptResponses(cutoff), 9);
+  assert.deepEqual((await ledger()).map(r => r.metadata), before);
+  for (const row of await sql`SELECT status, response, completed_at, request, logical_key FROM receipts WHERE subject='archive-fixture'`) {
+    assert.deepEqual(row.response, row.request.archive ? { _archived: true } : payload, row.logical_key);
+    assert.equal(row.status, row.request.archive ? "completed" : row.logical_key.split("/")[2]);
+    assert.deepEqual(row.completed_at, row.request.archive ? old : null);
+  }
+  assert.equal(await pruneCompletedReceiptResponses(cutoff), 0);
+});
+
+test("receipt compaction continues past the first thousand collections and chat responses", async () => {
+  await sql`INSERT INTO receipts (logical_key, service, purpose, status, created_at, response)
+    SELECT family || n, family, 'read', 'completed', '1999-01-01', '{"choices":[{"message":{"content":"value"}}]}'
+    FROM unnest(ARRAY['jina','batch-chat']) family CROSS JOIN generate_series(1,1001) n`;
+  const before = new Date("2000-01-01Z");
+  assert.equal(await pruneCompletedReceiptResponses(before), 2002);
+  assert.equal(await pruneCompletedReceiptResponses(before), 0);
+});

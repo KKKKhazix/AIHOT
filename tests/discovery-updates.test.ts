@@ -26,6 +26,7 @@ afterEach(async () => {
   config.indexNowKey = originalKey;
   installModules([]);
   await sql`DELETE FROM settings WHERE key = 'indexnow.watermark'`;
+  await sql`DELETE FROM discovery_push_state WHERE key = 'indexnow.watermark'`;
 });
 
 function capture(status = 200) {
@@ -107,7 +108,7 @@ test('dry runs leave changes pending, corrections and disappeared URLs are submi
   config.indexNowSubmitEnabled = false;
   globalThis.fetch = async () => { throw new Error('dry run made a network request'); };
   assert.equal((await submitIndexNow()).status, 'disabled');
-  assert.equal((await sql`SELECT 1 FROM settings WHERE key='indexnow.watermark'`).length, 0);
+  assert.equal((await sql`SELECT 1 FROM discovery_push_state WHERE key='indexnow.watermark'`).length, 0);
   const batches = capture();
   assert.equal((await submitIndexNow()).status, 'sent');
   assert.ok(batches[0]!.some(url => url.endsWith(`/story/${publicId}`)));
@@ -149,16 +150,36 @@ test('batches over the service limit make progress even when every change has th
 test('failed requests and failed inventories never acknowledge a batch', async () => {
   capture(503);
   assert.equal((await submitIndexNow()).status, 'failed');
-  assert.equal((await sql`SELECT 1 FROM settings WHERE key='indexnow.watermark'`).length, 0);
+  assert.equal((await sql`SELECT 1 FROM discovery_push_state WHERE key='indexnow.watermark'`).length, 0);
   globalThis.fetch = async () => { throw new Error('transport failed'); };
   await assert.rejects(submitIndexNow(), /transport failed/);
-  assert.equal((await sql`SELECT 1 FROM settings WHERE key='indexnow.watermark'`).length, 0);
+  assert.equal((await sql`SELECT 1 FROM discovery_push_state WHERE key='indexnow.watermark'`).length, 0);
   const batches = capture(202);
   assert.equal((await submitIndexNow()).status, 'sent', 'accepted is a receipt, not proof of indexing');
-  const [before] = await sql`SELECT value FROM settings WHERE key='indexnow.watermark'`;
+  const [before] = await sql`SELECT value FROM discovery_push_state WHERE key='indexnow.watermark'`;
   installModules([{ name: 'broken', sitemap: { entries: async () => { throw new Error('module read failed'); } } }]);
   await assert.rejects(submitIndexNow(), /module read failed/);
-  const [after] = await sql`SELECT value FROM settings WHERE key='indexnow.watermark'`;
+  const [after] = await sql`SELECT value FROM discovery_push_state WHERE key='indexnow.watermark'`;
   assert.deepEqual(after!.value, before!.value);
   assert.equal(batches.length, 1);
+});
+
+test('IndexNow keeps legacy acknowledgements on failure and moves them on the next successful push', async () => {
+  const paths = ['/legacy-url'];
+  installModules([{ name: 'pages', sitemap: { entries: async () => paths.map(loc => ({ loc })) } }]);
+  capture();
+  await submitIndexNow();
+  await sql`WITH moved AS (DELETE FROM discovery_push_state WHERE key='indexnow.watermark' RETURNING key, value)
+    INSERT INTO settings (key, value) SELECT key, value FROM moved`;
+  assert.equal((await submitIndexNow()).status, 'empty');
+  paths.push('/fresh-url');
+  capture(503);
+  assert.equal((await submitIndexNow()).status, 'failed');
+  assert.equal((await sql`SELECT 1 FROM settings WHERE key='indexnow.watermark'`).length, 1);
+  const batches = capture();
+  assert.equal((await submitIndexNow()).status, 'sent');
+  assert.deepEqual(batches.flat().map(url => new URL(url).pathname), ['/fresh-url']);
+  assert.equal((await sql`SELECT 1 FROM settings WHERE key='indexnow.watermark'`).length, 0);
+  await sql`INSERT INTO settings (key,value) VALUES ('indexnow.watermark','{}')`;
+  assert.equal((await submitIndexNow()).status, 'empty');
 });

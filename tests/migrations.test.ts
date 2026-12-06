@@ -137,3 +137,27 @@ test("IF NOT EXISTS must not turn an invalid or wrong-table index into a success
   })), /different table/);
   assert.equal((await db`SELECT 1 FROM schema_migrations WHERE name IN ('9006_invalid.sql', '9007_wrong_table.sql')`).length, 0);
 });
+
+test("concurrent drops wait for the backup, remove quoted indexes and resume after an unrecorded drop", async () => {
+  await db`CREATE TABLE migration_drop_test (id int)`;
+  await db`CREATE INDEX "Mixed Drop" ON migration_drop_test (id)`;
+  const root = fixture({
+    "database/migrations/9011_drop_present.sql": 'DROP INDEX CONCURRENTLY IF EXISTS "Mixed Drop";',
+    "database/migrations/9012_drop_absent.sql": "DROP INDEX CONCURRENTLY IF EXISTS absent_drop_idx;",
+    "database/migrations/9013_storage.sql": `ALTER TABLE migration_drop_test SET (fillfactor = 82,
+      autovacuum_analyze_scale_factor = 0.03, autovacuum_vacuum_threshold = 23, autovacuum_analyze_threshold = 17);`,
+  });
+  const dump = await runningDump("migration_drop_test");
+  try {
+    await assert.rejects(runMigrations(db, root, { backupWaitMs: 0 }), /9011_drop_present.*pg_dump/);
+    assert.ok((await db`SELECT to_regclass('"Mixed Drop"') AS name`)[0].name);
+    const release = setTimeout(dump.release, 300);
+    try { assert.equal(await runMigrations(db, root, { backupWaitMs: 5000 }), 3); }
+    finally { clearTimeout(release); }
+  } finally { dump.release(); await dump.done; }
+  assert.equal((await db`SELECT to_regclass('"Mixed Drop"') AS name`)[0].name, null);
+  assert.equal(await runMigrations(db, root), 0);
+  const [table] = await db`SELECT reloptions FROM pg_class WHERE oid = 'migration_drop_test'::regclass`;
+  assert.deepEqual(table.reloptions.sort(), ["autovacuum_analyze_scale_factor=0.03", "autovacuum_analyze_threshold=17",
+    "autovacuum_vacuum_threshold=23", "fillfactor=82"]);
+});

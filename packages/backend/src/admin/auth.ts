@@ -5,7 +5,7 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { safeReturn } from "@aihot/contracts/admin";
 import { audit } from "../audit.ts";
 import { config, credential } from "../config.ts";
-import { sql } from "../db.ts";
+import { inBatches, sql } from "../db.ts";
 import { sha256 } from "../lib/ids.ts";
 
 export const SESSION_COOKIE = "aihot_admin";
@@ -112,4 +112,9 @@ export async function endSession(cookieHeader: string | undefined) {
 
 export function actorOf(p: AdminPrincipal): string {
   return p.dev ? `dev:${p.name}` : `admin:${p.userId}`;
+}
+
+export function pruneExpiredAdminSessions(now = new Date()): Promise<number> {
+  return inBatches(5000, limit => sql`DELETE FROM admin_sessions WHERE ctid IN (
+    SELECT ctid FROM admin_sessions WHERE expires_at <= ${now} LIMIT ${limit} FOR UPDATE)`);
 }

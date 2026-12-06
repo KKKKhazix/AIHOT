@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { config } from "@aihot/backend/config";
 import { closeDb, sql } from "@aihot/backend/db";
-import { deliverContent, resendDelivery } from "@aihot/backend/notify/deliver";
+import { compactSentDeliveryPayloads, deliverContent, resendDelivery } from "@aihot/backend/notify/deliver";
 import { pushSelected } from "@aihot/backend/notify/selected";
 
 const T = tag();
@@ -225,4 +225,22 @@ test("concurrent sibling claims reserve a target once, including the pending del
   } finally { release.open(); await holding; }
   await done;
   assert.equal(requests.length - before, 1);
+});
+
+test("payload compaction keeps delivery identities and every unsettled or failed payload", async () => {
+  const old = new Date("2001-01-01Z"), before = new Date("2001-02-01Z");
+  for (const status of ["sent", "skipped", "sending", "pending", "unknown", "failed"]) {
+    await sql`INSERT INTO deliveries (target_key,subject_kind,subject_id,dedupe_key,status,payload,sent_at,updated_at)
+      VALUES (${TARGET}, 'compact', 'subject', ${status}, ${status}, '{"card":"original"}',
+        ${status === "sent" ? old : null}, ${status === "sent" ? before : old})`;
+  }
+  await sql`INSERT INTO deliveries (target_key,subject_kind,subject_id,dedupe_key,status,payload,sent_at,updated_at)
+    VALUES (${TARGET},'compact','subject','boundary','sent','{"card":"original"}',${before},${old}),
+      (${TARGET},'compact','subject','missing','skipped',NULL,NULL,${old})`;
+  const rows = () => sql`SELECT id, dedupe_key, status, payload FROM deliveries WHERE subject_kind='compact' ORDER BY id`;
+  const original = await rows();
+  assert.equal(await compactSentDeliveryPayloads(before), 2);
+  assert.deepEqual([...(await rows())], original.map(r => ["sent","skipped"].includes(r.dedupe_key)
+    ? { ...r, payload: { _archived: true } } : r));
+  assert.equal(await compactSentDeliveryPayloads(before), 0);
 });

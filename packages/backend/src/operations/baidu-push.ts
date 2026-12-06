@@ -6,7 +6,7 @@
 // request of a Beijing day carries one URL to learn that number.
 import { beijingDate } from "@aihot/contracts/time";
 import { config } from "../config.ts";
-import { sql } from "../db.ts";
+import { readPushState, savePushState } from "./discovery-push-state.ts";
 import { siteUrl } from "../publication/links.ts";
 import { loadDiscoveryEntries } from "../publication/sitemap.ts";
 import { localeOf } from "@aihot/contracts/i18n";
@@ -28,14 +28,14 @@ const rank = (loc: string) => RANK.find(([pattern]) => pattern.test(loc))?.[1] ?
 const time = (e: Entry) => e.newsAt?.getTime() ?? e.lastmod?.getTime() ?? 0;
 
 export async function submitBaiduPush(now = new Date()) {
-  const [row] = await sql<{ value: State }[]>`SELECT value FROM settings WHERE key = ${KEY}`;
+  const state = await readPushState<State>(KEY);
   // Baidu is for Chinese readers: the English edition's addresses are not pushed.
   const entries = (await loadDiscoveryEntries(now)).filter((e) => localeOf(e.loc) === "zh");
-  if (!row) {
-    await save({ known: entries.map((e) => e.loc), day: "", remain: null });
+  if (!state) {
+    await savePushState(KEY, { known: entries.map((e) => e.loc), day: "", remain: null });
     return { status: "baseline" as const, urls: 0, more: false };
   }
-  const known = new Set(row.value.known);
+  const known = new Set(state.known);
   const fresh = entries.filter((e) => !known.has(e.loc))
     .sort((a, b) => rank(a.loc) - rank(b.loc) || time(b) - time(a));
   if (!fresh.length) return { status: "empty" as const, urls: 0, more: false };
@@ -43,14 +43,14 @@ export async function submitBaiduPush(now = new Date()) {
   if (!config.baiduPushEnabled || !token) return { status: "disabled" as const, urls: 0, more: true };
 
   const today = beijingDate(now);
-  let remain = row.value.day === today ? row.value.remain : null;
+  let remain = state.day === today ? state.remain : null;
   // Paths that left the inventory are dropped, so the list stays as long as the inventory; one that comes
   // back later (a page withdrawn and restored) is new to Baidu again. Progress is saved after every reply,
   // so a failure further on cannot make a retry submit what Baidu already accepted.
   const current = new Set(entries.map((e) => e.loc));
   const kept = [...known].filter((loc) => current.has(loc));
   const accepted: string[] = [];
-  const progress = () => save({ known: [...kept, ...accepted], day: today, remain });
+  const progress = () => savePushState(KEY, { known: [...kept, ...accepted], day: today, remain });
   while (accepted.length < fresh.length && remain !== 0) {
     const batch = fresh.slice(accepted.length, accepted.length + (remain === null ? 1 : Math.min(remain, MAX_URLS)));
     // The address as the platform shows it: site is the verified origin, unencoded.
@@ -75,9 +75,4 @@ export async function submitBaiduPush(now = new Date()) {
     }
   }
   return { status: accepted.length ? "sent" as const : "quota" as const, urls: accepted.length, more: fresh.length > accepted.length, sample: accepted.slice(0, 3) };
-}
-
-async function save(state: State) {
-  await sql`INSERT INTO settings (key, value, updated_by) VALUES (${KEY}, ${sql.json(state)}, 'worker')
-    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`;
 }

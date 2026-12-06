@@ -11,6 +11,7 @@ import { closeDb, sql } from "@aihot/backend/db";
 import { upsertMaterial } from "@aihot/backend/content/materials";
 import { publishArticle } from "@aihot/backend/publication/publish";
 import { stopBoss } from "@aihot/backend/jobs/queue";
+import { pruneGroupingDecisions } from "@aihot/backend/events/related";
 import { mergeStoryInto } from "@aihot/backend/events/merge";
 import { linkRelatedStories } from "@aihot/backend/events/consolidate";
 import { buildApp } from "../apps/api/src/app.ts";
@@ -162,4 +163,41 @@ test('bridges judged before a story merge follow their fact into the surviving s
   await sql`UPDATE publications SET visibility='withdrawn' WHERE article_id=ANY(${early})`;
   await advertised(a,b,false);
   await advertised(b,a,false);
+});
+
+test('retention preserves both bridge formats and a later revocation across public reads', async () => {
+  const { a, b, bridges } = await pair();
+  const old = new Date('2001-01-01Z'), cutoff = new Date('2001-02-01Z');
+  await sql`UPDATE grouping_decisions SET created_at = ${old} WHERE article_id = ANY(${bridges})`;
+  await advertised(a, b, true);
+  assert.equal(await pruneGroupingDecisions(cutoff), 0);
+  await advertised(a, b, true);
+  const [revocation] = await sql`INSERT INTO grouping_decisions (article_id, fact_id, verdict, candidates, created_at)
+    VALUES (${bridges[0]!}, ${a.factId}, 'new-story', '[]', ${old}) RETURNING id`;
+  await advertised(a, b, false);
+
+  const other = await report();
+  const decisions = [
+    ['same-fact', [{ relation: 'same-event', confidence: 0.72 }], true],
+    ['same-card', [{ relation: 'same-product', confidence: 0.8 }], true],
+    ['same-url', [{ relation: 'same-company', confidence: 1 }], true],
+    ['new-fact-in-story', [{ relation: 'same-event', confidence: 0.719 }], false],
+    ['kept', [{ relation: 'same-event', confidence: 1 }], false],
+    ['kept', { relation: 'same-company' }, false],
+  ] as const;
+  const retained = [];
+  for (const [verdict, candidates, keep] of decisions) {
+    const [row] = await sql`INSERT INTO grouping_decisions (article_id, verdict, candidates, created_at)
+      VALUES (${other}, ${verdict}, ${sql.json(candidates as never)}, ${old}) RETURNING id`;
+    if (keep) retained.push(row.id);
+  }
+  // A more recent decision at the boundary stays, even without a firm candidate.
+  const [boundary] = await sql`INSERT INTO grouping_decisions (article_id, verdict, candidates, created_at)
+    VALUES (${other}, 'new-story', NULL, ${cutoff}) RETURNING id`;
+  assert.equal(await pruneGroupingDecisions(cutoff), 3);
+  assert.deepEqual((await sql`SELECT id FROM grouping_decisions WHERE article_id = ${other} ORDER BY id`).map(r => r.id),
+    [...retained, boundary.id]);
+  assert.equal((await sql`SELECT 1 FROM grouping_decisions WHERE id = ${revocation.id}`).length, 1);
+  await advertised(a, b, false);
+  assert.equal(await pruneGroupingDecisions(cutoff), 0);
 });

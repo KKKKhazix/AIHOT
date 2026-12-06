@@ -6,7 +6,7 @@
 import { z } from "zod";
 import { audit, Conflict } from "../audit.ts";
 import { config, credential } from "../config.ts";
-import { sql } from "../db.ts";
+import { inBatches, sql } from "../db.ts";
 import { postWebhook } from "./feishu.ts";
 import { postDingtalk } from "./dingtalk.ts";
 import { selectedContent } from "./selected-content.ts";
@@ -187,4 +187,10 @@ export async function resolveDelivery(id: number, input: { outcome: "sent" | "dr
   const { status } = await resendDelivery(id, before.version);
   await audit(actor, `delivery.${input.outcome}`, `delivery:${id}`, input.note, { status: before.status }, { status });
   return { id, status };
+}
+
+export function compactSentDeliveryPayloads(before: Date): Promise<number> {
+  return inBatches(2000, limit => sql`UPDATE deliveries SET payload = '{"_archived":true}'::jsonb WHERE id IN (
+    SELECT id FROM deliveries WHERE status IN ('sent', 'skipped') AND coalesce(sent_at, updated_at) < ${before}
+      AND payload IS NOT NULL AND NOT (payload @> '{"_archived":true}'::jsonb) LIMIT ${limit} FOR UPDATE)`);
 }

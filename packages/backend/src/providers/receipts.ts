@@ -7,7 +7,7 @@
 //    caller. ops.recover releases it once after 30 minutes (operations/recover.ts), so a lost answer
 //    costs at most one repeat; after that it waits for the admin. A primary handed to a backup stays
 //    unknown for billing and is not automatically released or sent again.
-import { sql, type Db } from "../db.ts";
+import { inBatches, sql, type Db } from "../db.ts";
 import { sha256, stableJson } from "../lib/ids.ts";
 import { shutdownSignal } from "../lib/shutdown.ts";
 
@@ -456,8 +456,9 @@ export async function releaseUnknownReceipt(db: Db, id: number, error: string, o
 
 /** `storedElsewhere`: a top-level field of the answer the caller's write now keeps (embeddings: the vectors), dropped from the receipt. */
 export async function completeReceipt(db: Db, receiptId: number, storedElsewhere?: string): Promise<void> {
-  await db`UPDATE receipts SET status = 'completed', completed_at = coalesce(completed_at, now()), updated_at = now() WHERE id = ${receiptId}`;
-  if (storedElsewhere) await db`UPDATE receipts SET response = response - ${storedElsewhere}::text WHERE id = ${receiptId}`;
+  const strip = storedElsewhere ? db`, response = response - ${storedElsewhere}::text` : db``;
+  await db`UPDATE receipts SET status = 'completed', completed_at = coalesce(completed_at, now()), updated_at = now()
+    ${strip} WHERE id = ${receiptId}`;
 }
 
 /** Marks a received response that could not be used (e.g. unparsable) so a fresh attempt can be made. */
@@ -468,27 +469,28 @@ export async function rejectReceivedResponse(receiptId: number, reason: string):
 /**
  * Compacts bulky provider responses on settled receipts older than `before` without ever causing a
  * historical rerun to pay twice:
- * 1. Time-windowed collection payloads (`jina` keyed by `day`, and `socialdata` search/scan feeds keyed
- *    by `window`) no longer serve a live retry after the retention period. Settle those reads even
- *    if the consumer never recorded completion, replacing only the response with `{"_archived":true}`.
+ * 1. Archive completed Jina reads and time-windowed collection feeds. Only known collection purposes
+ *    can be settled while still received, so other consumers can pick up their original response.
  * 2. Settled chat-completion receipts strip reasoning traces and provider envelope fields while keeping
  *    `choices[0].message.content`, `finish_reason` and `usage` intact, so un-tagged reruns (and rolled-back
  *    releases) continue to reuse the paid answer directly at zero cost.
  */
 export async function pruneCompletedReceiptResponses(before: Date): Promise<number> {
-  const archivedCollections = await sql`
-    UPDATE receipts
-    SET response = ${sql.json(ARCHIVED_COLLECTION_RESPONSE)},
-        status = 'completed', completed_at = coalesce(completed_at, received_at, updated_at)
-    WHERE (
-      (status = 'completed' AND coalesce(completed_at, created_at) < ${before})
-      OR (status = 'received' AND coalesce(received_at, updated_at) < ${before}
+  const archivedCollections = await inBatches(1000, limit => sql`
+    UPDATE receipts SET response = ${sql.json(ARCHIVED_COLLECTION_RESPONSE)},
+      status = 'completed', completed_at = coalesce(completed_at, received_at, updated_at)
+    WHERE id IN (
+      SELECT id FROM receipts WHERE (
+        (status = 'completed' AND coalesce(completed_at, created_at) < ${before})
+        OR (status = 'received' AND coalesce(received_at, updated_at) < ${before}
           AND (service <> 'jina' OR purpose IN ('source_listing', 'source_detail', 'body_fallback')))
-    )
-      AND (service = 'jina' OR (service = 'socialdata' AND purpose IN ('source_fetch', 'x_rename_check', 'monitor.scan')))
-      AND response IS NOT NULL
-      AND NOT (response @> '{"_archived":true}'::jsonb)`;
-  const slimmedChats = await sql`
+      ) AND (service = 'jina'
+        OR (service = 'socialdata' AND purpose IN ('source_fetch', 'x_rename_check', 'monitor.scan', 'monitor.lookback'))
+        OR (service = 'dajiala' AND purpose = 'mp_history'))
+        AND NOT starts_with(purpose, 'eval_')
+        AND response IS NOT NULL AND NOT (response @> '{"_archived":true}'::jsonb)
+      LIMIT ${limit} FOR UPDATE)`);
+  const slimmedChats = await inBatches(1000, limit => sql`
     UPDATE receipts
     SET response = jsonb_strip_nulls(jsonb_build_object(
       'choices', jsonb_build_array(jsonb_strip_nulls(jsonb_build_object(
@@ -498,12 +500,13 @@ export async function pruneCompletedReceiptResponses(before: Date): Promise<numb
       'usage', response -> 'usage',
       '_slimmed', true
     ))
-    WHERE status = 'completed'
-      AND coalesce(completed_at, created_at) < ${before}
-      AND purpose NOT LIKE 'eval_%'
-      AND purpose <> 'embedding'
-      AND jsonb_typeof(response -> 'choices') = 'array'
-      AND response #>> '{choices,0,message,content}' IS NOT NULL
-      AND NOT (response @> '{"_slimmed":true}'::jsonb)`;
-  return archivedCollections.count + slimmedChats.count;
+    WHERE id IN (SELECT id FROM receipts
+      WHERE status = 'completed' AND coalesce(completed_at, created_at) < ${before}
+        AND NOT starts_with(purpose, 'eval_') AND purpose <> 'embedding'
+        AND service NOT IN ('jina', 'socialdata', 'dajiala')
+        AND jsonb_typeof(response -> 'choices') = 'array'
+        AND response #>> '{choices,0,message,content}' IS NOT NULL
+        AND NOT (response @> '{"_slimmed":true}'::jsonb)
+      LIMIT ${limit} FOR UPDATE)`);
+  return archivedCollections + slimmedChats;
 }

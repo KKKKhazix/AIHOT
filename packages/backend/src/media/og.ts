@@ -277,7 +277,7 @@ async function tree(card: OgCard): Promise<Node> {
  * truecolour PNG at about half the bytes (117 → 62 KB for a typical article card). Share crawlers
  * keep getting PNG.
  */
-const OG_PNG = { compressionLevel: 9, palette: true, quality: 100, dither: 1, effort: 10 } as const;
+const OG_PNG = { compressionLevel: 9, palette: true, quality: 100, dither: 1, effort: 6 } as const;
 
 const inflight = new Map<string, Promise<Buffer>>();
 

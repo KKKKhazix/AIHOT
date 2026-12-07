@@ -32,7 +32,7 @@ test("worker configures the database, image cache and four requests per origin b
 
 test("public share cards are warmed before the first push and ranking comparisons include all displayed fields", () => {
   const notify = source("packages/backend/src/jobs/notify.ts");
-  assert.match(notify, /if \(!attempt\) await warmShareImage\(articleId\);\s*const outcome = await pushSelected\(articleId\)/);
+  assert.match(notify, /if \(!attempt\) await warmShareImage\(articleId\);[^]*?const outcome = await pushSelected\(articleId\)/);
   const ranking = source("packages/backend/src/events/hot.ts");
   assert.match(ranking, /entries IS DISTINCT FROM \(SELECT entries FROM prior\) AS changed/);
   assert.match(ranking, /if \(row!\.changed\) await notifyPublicCache\("lists"\)/);

@@ -156,6 +156,13 @@
   --bar-h: 48px;
   --gutter-l: max(16px, env(safe-area-inset-left));
   --gutter-r: max(16px, env(safe-area-inset-right));
+  /* The "Prefer English?" bar (components/shell/EnglishHint.tsx): its foot, 12px above the phone's tab bar or 24px
+     above the window's foot on a desktop, and its height. While it shows, the root element carries
+     data-english-hint and --english-hint-cover is how far up from the window's foot it reaches, 0 otherwise, so a
+     page that keeps something at the foot (a fixed button, a layout that fits one screen) can keep clear of it. */
+  --english-hint-bottom: calc(62px + env(safe-area-inset-bottom));
+  --english-hint-h: 44px;
+  --english-hint-cover: 0px;
   /* Motion lengths (lib/motion.ts holds the same numbers for scripts; tests/architecture.test.ts compares). */
   --dur-feedback: 150ms;
   --dur-move: 240ms;
@@ -221,7 +228,12 @@
 @media (min-width: 700px) {
   :root {
     --bar-h: 0px;
+    --english-hint-bottom: max(24px, env(safe-area-inset-bottom));
   }
+}
+
+:root[data-english-hint] {
+  --english-hint-cover: calc(var(--english-hint-bottom) + var(--english-hint-h));
 }
 
 [data-theme="dark"] {

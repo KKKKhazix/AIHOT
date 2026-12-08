@@ -4,9 +4,12 @@ import { pollFor } from "./poll.ts";
 // A lost reply must still suppress regrouped siblings; enabling a group must not replay older items.
 import { gate, tag } from "./setup.ts";
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
+import { addDays, beijingDate, beijingMidnight } from "@aihot/contracts/time";
 import { config } from "@aihot/backend/config";
 import { closeDb, sql } from "@aihot/backend/db";
+import { installModules } from "@aihot/backend/modules";
 import { compactSentDeliveryPayloads, deliverContent, resendDelivery } from "@aihot/backend/notify/deliver";
 import { pushSelected } from "@aihot/backend/notify/selected";
 
@@ -92,15 +95,37 @@ test("a disabled target cannot receive a manual retry", async () => {
   } finally { await sql`UPDATE notify_targets SET enabled = true WHERE key = ${TARGET}`; }
 });
 
-async function selectedItem() {
+async function selectedItem(source = TARGET) {
   const id = `delivery-item-${tag()}`;
-  await sql`INSERT INTO sources (id, name, kind, tier) VALUES (${TARGET}, 'Delivery test', 'rss', 'T1') ON CONFLICT DO NOTHING`;
+  await sql`INSERT INTO sources (id, name, kind, tier) VALUES (${source}, 'Delivery test', 'rss', 'T1') ON CONFLICT DO NOTHING`;
   await sql`INSERT INTO articles (id, source_id, identity_key, url, title, discovered_at, timeline_at)
-    VALUES (${id}, ${TARGET}, ${id}, 'https://example.com/delivery', ${id}, now() - interval '1 minute', now() - interval '1 minute')`;
+    VALUES (${id}, ${source}, ${id}, 'https://example.com/delivery', ${id}, now() - interval '1 minute', now() - interval '1 minute')`;
   await sql`INSERT INTO publications (article_id, title, source_id, channel, url, published_at, discovered_at, timeline_at, sort_at, eligible, selected, visible_after, visibility)
-    VALUES (${id}, ${id}, ${TARGET}, 'news', 'https://example.com/delivery', now() - interval '1 minute', now() - interval '1 minute', now() - interval '1 minute', now() - interval '1 minute', true, true, now() - interval '1 minute', 'public')`;
+    VALUES (${id}, ${id}, ${source}, 'news', 'https://example.com/delivery', now() - interval '1 minute', now() - interval '1 minute', now() - interval '1 minute', now() - interval '1 minute', true, true, now() - interval '1 minute', 'public')`;
   return id;
 }
+
+const event = async () => (await sql<{ id: number }[]>`INSERT INTO stories (public_id, title) VALUES (${randomUUID()}, 'one event') RETURNING id`)[0]!.id;
+/** Another selected report of `fact`, arriving `at`. */
+async function alsoIn(fact: number, at: Date, source = TARGET) {
+  const id = await selectedItem(source);
+  await sql`INSERT INTO fact_articles (fact_id, article_id, role) VALUES (${fact}, ${id}, 'report')`;
+  await sql`UPDATE publications SET fact_id = ${fact}, discovered_at = ${at}, timeline_at = ${at} WHERE article_id = ${id}`;
+  return id;
+}
+/** A selected report with a fact of its own, arriving `at`: one side of `story`, or a fact outside any event. */
+async function reportOf(story: number | null, at: Date, source = TARGET) {
+  const [fact] = await sql<{ id: number }[]>`INSERT INTO facts (public_id, story_id, title)
+    VALUES (${`delivery-fact-${tag()}`}, ${story}, 'one side of the event') RETURNING id`;
+  return { id: await alsoIn(fact!.id, at, source), fact: fact!.id };
+}
+const cardsOf = async (articleId: string) => (await sql<{ target_key: string }[]>`
+  SELECT target_key FROM deliveries WHERE subject_kind = 'selected' AND subject_id = ${articleId} AND status = 'sent' ORDER BY target_key`).map((r) => r.target_key);
+// Arrivals around the coming Beijing midnight: the day is the readers' day, every report is still live
+// when it is pushed, and no test waits for a clock.
+const MIDNIGHT = beijingMidnight(addDays(beijingDate(new Date()), 1)).getTime();
+const EVENING = new Date(MIDNIGHT - 20 * 60_000), LATER = new Date(MIDNIGHT - 30_000);
+const MORNING = new Date(MIDNIGHT + 30_000), DAY_AFTER = new Date(MIDNIGHT + 86_400_000 + 30_000);
 
 test("a withdrawn selected item cannot be sent through manual recovery", async () => {
   const articleId = await selectedItem();
@@ -183,6 +208,98 @@ test("regrouping the same selected article cannot send it again under a new fact
     assert.equal(requests.length, sent, `${status} self-delivery must not be repeated with a new dedupe key`);
     assert.equal((await sql`SELECT 1 FROM deliveries WHERE target_key=${TARGET} AND subject_id=${id}`).length, 1);
   }
+});
+
+// Failure cases: every side of one event sends its own card the same night; the second group still gets
+// the later sides; the day turns at UTC midnight; a side held back and selected again after regrouping
+// goes out late past midnight; an article found days ago and placed as today's news (a partner article)
+// counts on the day it was found; one card a day lets a fact repeat on the next day; a fact outside any
+// event is held by an unrelated one.
+test("an event sends each group one card a Beijing day, and a fact never a second one", async () => {
+  const second = `${TARGET}-second`;
+  await sql`INSERT INTO notify_targets (key, purpose, kind, config_ref, enabled) VALUES (${second}, 'content', 'feishu_webhook', 'TEST_DELIVERY_WEBHOOK', true)`;
+  const groups = [TARGET, second];
+  try {
+    const story = await event();
+    const first = await reportOf(story, EVENING), side = await reportOf(story, LATER);
+    const before = requests.length;
+    await pushSelected(first.id);
+    assert.deepEqual(await cardsOf(first.id), groups);
+    assert.equal((await pushSelected(side.id)).status, "skipped");
+    assert.equal(requests.length - before, 2, "another side of the event the same day stays on the site");
+    assert.equal((await sql`SELECT 1 FROM deliveries WHERE subject_id = ${side.id}`).length, 0);
+    await pushSelected(side.id, MORNING);
+    assert.equal(requests.length - before, 2, "selected again past midnight, it is still a side of its own day");
+    const placed = await reportOf(story, LATER);
+    await sql`UPDATE publications SET discovered_at = ${new Date(+LATER - 3 * 86_400_000)} WHERE article_id = ${placed.id}`;
+    await pushSelected(placed.id);
+    assert.equal(requests.length - before, 2, "found days ago and placed as today's news, it is a side of today");
+
+    const alone = await reportOf(null, LATER);
+    await pushSelected(alone.id);
+    assert.deepEqual(await cardsOf(alone.id), groups, "a fact outside any event is nobody's side");
+
+    const next = await reportOf(story, MORNING), another = await reportOf(story, MORNING);
+    await pushSelected(next.id);
+    assert.deepEqual(await cardsOf(next.id), groups, "past Beijing midnight the event may speak again");
+    await pushSelected(another.id);
+    assert.deepEqual(await cardsOf(another.id), [], "and again only once");
+
+    const repeat = await alsoIn(first.fact, DAY_AFTER);
+    const sent = requests.length;
+    await pushSelected(repeat);
+    assert.equal(requests.length, sent, "a fact the groups were told is not told again on a later day");
+  } finally { await sql`UPDATE notify_targets SET enabled = false WHERE key = ${second}`; }
+});
+
+// Failure cases: a card that did not arrive frees the event for the next side, or its fact for a report
+// of the next day, so recovery by hand makes two cards; or recovery sends a different report from the
+// one that failed.
+test("a first card that failed still stands for its event that day and its fact until it is sent again by hand", async () => {
+  const story = await event();
+  const first = await reportOf(story, EVENING), side = await reportOf(story, LATER);
+  const nextDay = await alsoIn(first.fact, MORNING);
+  const before = requests.length;
+  answer = async () => Response.json({ code: 99 });
+  try { await pushSelected(first.id); }
+  finally { answer = async () => Response.json({ code: 0 }); }
+  const [failed] = await sql<{ id: number; status: string }[]>`SELECT id, status FROM deliveries WHERE target_key = ${TARGET} AND subject_id = ${first.id}`;
+  assert.equal(failed!.status, "failed");
+  await pushSelected(side.id);
+  await pushSelected(nextDay);
+  assert.equal(requests.length - before, 1);
+  assert.equal((await resendDelivery(failed!.id)).status, "sent");
+  await pushSelected(side.id);
+  await pushSelected(nextDay);
+  assert.equal(requests.length - before, 2);
+  assert.deepEqual([await cardsOf(first.id), await cardsOf(side.id), await cardsOf(nextDay)], [[TARGET], [], []]);
+});
+
+// Failure cases: an event merged into another after its card went out leaves the survivor free to send a
+// second card that day, or holds the survivor back on the next day.
+test("the card an event sent before it was merged away that day is the surviving event's card", async () => {
+  const survivor = await event(), merged = await event();
+  const sent = await reportOf(merged, EVENING);
+  await pushSelected(sent.id);
+  // As mergeStoryInto moves them: the facts go to the survivor, and the merged event points at it.
+  await sql`UPDATE facts SET story_id = ${survivor} WHERE story_id = ${merged}`;
+  await sql`UPDATE stories SET merged_into = ${survivor} WHERE id = ${merged}`;
+  const side = await reportOf(survivor, LATER), next = await reportOf(survivor, MORNING);
+  await pushSelected(side.id);
+  await pushSelected(next.id);
+  assert.deepEqual([await cardsOf(sent.id), await cardsOf(side.id), await cardsOf(next.id)], [[TARGET], [], [TARGET]]);
+});
+
+// Failure cases: the owner's own article takes the event's card of the day, or waits behind it.
+test("an independent selected source neither takes nor waits for the event's card of the day", async () => {
+  const own = `${TARGET}-own`;
+  installModules([{ name: "test-presentation", independentSelectedSources: [own] }]);
+  try {
+    const story = await event();
+    const reports = [await reportOf(story, EVENING, own), await reportOf(story, EVENING), await reportOf(story, EVENING), await reportOf(story, EVENING, own)];
+    for (const report of reports) await pushSelected(report.id);
+    assert.deepEqual(await Promise.all(reports.map((r) => cardsOf(r.id))), [[TARGET], [TARGET], [], [TARGET]]);
+  } finally { installModules([]); }
 });
 
 test("enabling a group excludes earlier content and includes content arriving at its activation time", async () => {

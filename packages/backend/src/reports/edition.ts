@@ -2,11 +2,12 @@
 // the later of arrival and release, and not released long after they happened. The daily is computed
 // by rule, without a model judging anything: one entry per event, its most authoritative report with
 // the event's other developments listed under it; an event an earlier issue covered comes back only
-// with a new fact; an event with an official post and three or more independent participants is
-// carried even when none of its reports was selected; entries rank by importance (score, the day's
-// independent participants, first-hand), and the first one leads. Sections are the industry pack's
-// (industry/taxonomy.ts CATEGORIES). A thin issue's highlights are filled from the window's best reports it
-// left out (dailyPicks).
+// with a new fact; an event with an official post and enough independent participants (fact-level
+// editorial consensus, or story-level window heat for an uncovered event) is carried even when none
+// of its reports was selected; entries rank by importance (score, the day's independent participants,
+// first-hand), and the first one leads. Sections are the industry pack's (industry/taxonomy.ts
+// CATEGORIES). A thin issue's highlights are filled from the window's best reports it left out
+// (dailyPicks).
 import { addDays } from "@aihot/contracts/time";
 import { SELECTION } from "@aihot/industry/selection";
 import { CATEGORIES } from "@aihot/industry/taxonomy";
@@ -300,30 +301,64 @@ export async function dailyMemory(date: string, picks = false): Promise<{ keys: 
   return { keys, stories };
 }
 
+/** Minimum independent participants for a missed fact (fact-level consensus, or uncovered story heat). */
+const MISSED_FACT_PARTICIPANTS = 3;
+const MISSED_STORY_PARTICIPANTS = 6;
+/** Story-heat fill-ins require at least one editorial report reaching the industry's full-understanding floor. */
+const MISSED_STORY_SCORE_FLOOR = SELECTION.understandFloor;
+
 /**
- * Facts the selection missed although the event is clearly news: no selected report, three or more
- * independent participants by the cutoff (as the heat counts them), an official post among its reports,
- * active in the window and begun at most a day before it. Each comes with its listed editorial reports,
- * from which the issue takes the most authoritative one.
+ * Facts the selection missed although the event is clearly news: no selected report, active in the
+ * window and begun at most a day before it, with an official post among its listed editorial reports.
+ * Qualifies either by fact-level consensus (three or more independent participants on that fact by the
+ * cutoff) or, for an event not yet covered or selected (`coveredStories`), by story-level heat (six or
+ * more independent participants across the window, including heat signals, with the fact's chosen
+ * representative scoring strictly above `SELECTION.understandFloor`, matching `editorial/analyze.ts`).
+ * Each comes with its listed editorial reports, from which the issue takes the most authoritative one.
  */
-async function missedFacts(start: Date, end: Date): Promise<Array<{ key: string; rows: ReportRow[] }>> {
-  const found = await sql<{ fact_id: number }[]>`
+async function missedFacts(start: Date, end: Date, coveredStories: ReadonlySet<number>): Promise<Array<{ key: string; rows: ReportRow[] }>> {
+  const excludedStories = [...coveredStories];
+  const found = await sql<{ fact_id: number; via_fact: boolean }[]>`
     WITH active AS (
-      SELECT DISTINCT fa.fact_id FROM fact_articles fa
+      SELECT DISTINCT fa.fact_id, live_st.id AS story_id
+      FROM fact_articles fa
+      JOIN facts f ON f.id = fa.fact_id
+      ${LIVE_STORY_JOIN}
       JOIN publications p ON p.article_id = fa.article_id JOIN sources s ON s.id = p.source_id
       WHERE ${evidenceCondition()} AND ${listedCondition(end)} AND s.participation_mode = 'editorial' AND NOT p.backfill
         AND p.timeline_at >= ${start} AND p.timeline_at < ${end}
+    ),
+    fact_stats AS (
+      SELECT a.fact_id, a.story_id,
+             count(DISTINCT cs.participant_key)::int AS fact_parts,
+             min(cs.observed_at) AS min_obs
+      FROM active a
+      JOIN fact_articles fa ON fa.fact_id = a.fact_id
+      JOIN publications p ON p.article_id = fa.article_id
+      JOIN ${currentSignals()} cs ON cs.article_id = fa.article_id
+      WHERE ${evidenceCondition()} AND cs.observed_at < ${end}
+        AND NOT EXISTS (SELECT 1 FROM fact_articles sfa JOIN publications sp ON sp.article_id = sfa.article_id
+                        WHERE sfa.fact_id = fa.fact_id AND sfa.role <> 'mention' AND sp.selected AND sp.visibility = 'public')
+      GROUP BY a.fact_id, a.story_id
+      HAVING min(cs.observed_at) >= ${start}::timestamptz - interval '24 hours'
+    ),
+    story_stats AS (
+      SELECT cs.story_id, count(DISTINCT cs.participant_key)::int AS story_parts
+      FROM ${currentSignals()} cs
+      WHERE cs.story_id IN (
+        SELECT DISTINCT story_id FROM fact_stats
+        WHERE story_id IS NOT NULL AND NOT (story_id = ANY(${excludedStories}::bigint[]))
+      )
+        AND cs.observed_at >= ${start} AND cs.observed_at < ${end}
+      GROUP BY cs.story_id
     )
-    SELECT fa.fact_id
-    FROM active JOIN fact_articles fa ON fa.fact_id = active.fact_id
-    JOIN publications p ON p.article_id = fa.article_id
-    JOIN ${currentSignals()} cs ON cs.article_id = fa.article_id
-    WHERE ${evidenceCondition()} AND cs.observed_at < ${end}
-      AND NOT EXISTS (SELECT 1 FROM fact_articles sfa JOIN publications sp ON sp.article_id = sfa.article_id
-                      WHERE sfa.fact_id = fa.fact_id AND sfa.role <> 'mention' AND sp.selected AND sp.visibility = 'public')
-    GROUP BY fa.fact_id
-    HAVING count(DISTINCT cs.participant_key) >= 3 AND min(cs.observed_at) >= ${start}::timestamptz - interval '24 hours'`;
+    SELECT fs.fact_id, (fs.fact_parts >= ${MISSED_FACT_PARTICIPANTS}) AS via_fact
+    FROM fact_stats fs
+    LEFT JOIN story_stats ss ON ss.story_id = fs.story_id
+    WHERE fs.fact_parts >= ${MISSED_FACT_PARTICIPANTS}
+       OR coalesce(ss.story_parts, 0) >= ${MISSED_STORY_PARTICIPANTS}`;
   if (found.length === 0) return [];
+  const viaFact = new Set(found.filter((f) => f.via_fact).map((f) => f.fact_id));
   const rows = await sql<ReportRow[]>`
     SELECT ${REPORT_FIELDS}
     FROM fact_articles fa JOIN publications p ON p.article_id = fa.article_id JOIN sources s ON s.id = p.source_id
@@ -331,7 +366,11 @@ async function missedFacts(start: Date, end: Date): Promise<Array<{ key: string;
     WHERE fa.fact_id = ANY(${found.map((f) => f.fact_id)}::bigint[]) AND ${evidenceCondition()} AND ${listedCondition(end)}
       AND s.participation_mode = 'editorial' AND s.tier <> 'EXCLUDE_MP' AND NOT p.backfill AND p.timeline_at < ${end}`;
   return [...groupBy(rows, factKeyOf)]
-    .filter(([, members]) => members.some((r) => representativePriority(r) < 3))
+    .filter(([, members]) => {
+      const rep = pickRepresentative(members);
+      if (representativePriority(rep) >= 3) return false;
+      return viaFact.has(members[0]!.fact_id!) || (rep.score ?? 0) > MISSED_STORY_SCORE_FLOOR;
+    })
     .map(([key, members]) => ({ key, rows: members }));
 }
 
@@ -360,7 +399,12 @@ interface Fact { key: string; rows: ReportRow[]; selected: boolean; sources: str
  * selected reports and missed facts, minus what the week's issues already carried, one entry per event.
  */
 export async function dailyEdition(date: string, start: Date, end: Date): Promise<{ entries: EditionEntry[]; stats: Record<string, number> }> {
-  const [memory, selected, missed, judged] = await Promise.all([dailyMemory(date), periodReports(start, end), missedFacts(start, end), judgedReports(start, end)]);
+  const [memory, selected, judged] = await Promise.all([dailyMemory(date), periodReports(start, end), judgedReports(start, end)]);
+  const coveredStories = new Set<number>([
+    ...memory.stories.keys(),
+    ...selected.map((r) => r.story_id).filter((id): id is number => id !== null),
+  ]);
+  const missed = await missedFacts(start, end, coveredStories);
   const raw = [
     ...[...groupBy(selected, factKeyOf)].map(([key, rows]) => ({ key, rows, selected: true })),
     ...missed.map((m) => ({ ...m, selected: false })),

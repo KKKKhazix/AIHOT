@@ -1,0 +1,154 @@
+// Failure modes of a row that folds an event's other developments of the day (one row per event):
+// - the developments are not offered, or stand open by default and make the row tall again;
+// - folded, their pages have no link left on the list for a crawler to follow;
+// - "另外 N 家也报道了" opens only the lead fact's reports, not those of the facts folded with it;
+// - the list is read again under an open panel, the row folds another fact, and the panel stays open and empty;
+// - a phone gets two buttons, or its sheet lists a development twice;
+// - back from a development, the list has folded it away again.
+import assert from "node:assert/strict";
+import { after, before, test } from "node:test";
+import { chromium, expect, type Browser } from "@playwright/test";
+import { FIXTURE_AT as at, fakeApi, feedItem, itemDetail, startWebServer, visit, type WebServer } from "./web-server.ts";
+
+const report = (id: string, title: string, source: string, timelineAt = at) => ({ id, title, source: { name: source }, timelineAt, originalUrl: `https://example.org/${id}` });
+const developments = [
+  report("dev-listing", "模型上架第三方平台", "平台方", "2026-10-04T10:26:00.000Z"),
+  report("dev-search", "模型接入搜索", "官方博客", "2026-10-04T09:07:00.000Z"),
+];
+const eventCard = {
+  key: "s:story-1:2026-10-04", anchorAt: at,
+  item: feedItem({ id: "lead-1", title: "官方发布新模型", publishedAt: at, timelineAt: at }),
+  group: { factId: "f-lead", alsoFactIds: ["f-listing", "f-search"], additionalSourceCount: 3, reportCount: 5, memberIds: ["lead-1", "dev-listing", "dev-search"] },
+  developments,
+};
+// The same row once the event has one more development: another fact folded, so other reports to read.
+const grownCard = {
+  ...eventCard,
+  group: { ...eventCard.group, alsoFactIds: [...eventCard.group.alsoFactIds, "f-review"], memberIds: [...eventCard.group.memberIds, "dev-review"] },
+  developments: [report("dev-review", "模型的第三方评测", "评测方", "2026-10-04T11:00:00.000Z"), ...developments],
+};
+// A row whose only other report is its development: there is no other report left to offer.
+const loneCard = {
+  key: "s:story-2:2026-10-04", anchorAt: "2026-10-04T07:30:00.000Z",
+  item: feedItem({ id: "lead-2", title: "只有一条进展的事", publishedAt: at, timelineAt: "2026-10-04T07:30:00.000Z" }),
+  group: { factId: "f-lone", alsoFactIds: ["f-lone-dev"], additionalSourceCount: 0, reportCount: 1, memberIds: ["lead-2", "dev-lone"] },
+  developments: [report("dev-lone", "唯一的后续", "跟进方", "2026-10-04T08:30:00.000Z")],
+};
+const plainCard = { key: "a-plain", anchorAt: "2026-10-04T07:00:00.000Z", item: feedItem({ id: "plain-1", title: "另一条新闻", publishedAt: at, timelineAt: "2026-10-04T07:00:00.000Z" }), group: null };
+
+let web: WebServer;
+let origin: string;
+let chrome: Browser;
+const reportQueries: string[] = [];
+/** The event has gained its third development: what the list answers from then on. */
+let grown = false;
+
+const api = fakeApi((url) => {
+  const p = url.pathname;
+  if (p === "/api/site/topics") return { groups: [], topics: [] };
+  if (p === "/api/site/hot") return { computedAt: at, windowHours: 48, entries: [] };
+  if (p === "/api/site/timeline") {
+    return { filters: { channel: "all", category: null, tag: null }, cards: [grown ? grownCard : eventCard, loneCard, plainCard], nextCursor: null, hot: null, dayCounts: { "2026-10-04": 3 } };
+  }
+  if (p === "/api/site/groups/f-lead/reports") {
+    const also = url.searchParams.get("also") ?? "";
+    reportQueries.push(also);
+    return { factId: "f-lead", reports: [
+      report("lead-1", "官方发布新模型", "官方"), ...developments, report("other-1", "媒体跟进报道", "某媒体"), report("other-2", "又一家的报道", "另一家媒体"),
+      ...(also.includes("f-review") ? [report("dev-review", "模型的第三方评测", "评测方"), report("other-3", "评测后的新报道", "第三家媒体")] : []),
+    ] };
+  }
+  if (p.startsWith("/api/site/items/")) {
+    const id = p.split("/").at(-1)!;
+    return itemDetail({ id, title: `文章 ${id}`, originalTitle: `文章 ${id}` });
+  }
+});
+
+before(async () => {
+  const started = await Promise.allSettled([
+    startWebServer(api).then((w) => { web = w; origin = w.origin; }),
+    chromium.launch({ channel: "chromium" }).then((b) => { chrome = b; }),
+  ]);
+  for (const result of started) if (result.status === "rejected") throw result.reason;
+});
+
+after(async () => {
+  await chrome?.close();
+  await web?.stop();
+});
+
+test("desktop: the developments stay folded behind one toggle beside the other reports, and both open under the card", async () => {
+  const page = await chrome.newPage({ viewport: { width: 1280, height: 900 } });
+  try {
+    await visit(page, `${origin}/`);
+    const row = page.locator("article", { has: page.getByRole("heading", { name: "官方发布新模型" }) });
+    const toggle = row.getByRole("button", { name: "2 条进展" }).filter({ visible: true });
+    const sources = row.getByRole("button", { name: "另外 3 家也报道了" }).filter({ visible: true });
+    await expect(toggle).toHaveAttribute("aria-expanded", "false");
+    // Folded, the list takes no room and no focus, but its links are in the page for a crawler to follow.
+    const folded = row.locator("div[inert]", { has: page.locator("a[href='/items/dev-search']") });
+    await expect(folded).toHaveCount(1);
+    assert.equal((await folded.boundingBox())!.height, 0, "folded until asked for");
+    const [a, b] = [await toggle.boundingBox(), await sources.boundingBox()];
+    assert.ok(a && b && Math.abs(a.y - b.y) < 2 && a.x < b.x, "the two toggles share one line");
+    assert.equal(await page.locator("article", { has: page.getByRole("heading", { name: "另一条新闻" }) }).getByRole("button", { name: /条进展/ }).count(), 0);
+
+    await toggle.click();
+    const listed = row.getByRole("link", { name: /^模型/ }).filter({ visible: true });
+    await expect(listed).toHaveText(["模型上架第三方平台", "模型接入搜索"]);
+    await expect(row.getByText("18:26", { exact: true })).toBeVisible();
+    await expect(listed.first()).toHaveAttribute("href", "/items/dev-listing");
+
+    await sources.click();
+    await expect(row.getByRole("link", { name: "媒体跟进报道", exact: true })).toBeVisible();
+    assert.deepEqual(reportQueries.splice(0), ["f-listing,f-search"], "the reports of the folded facts are asked for with the lead's");
+    assert.equal(await row.getByRole("link", { name: "模型接入搜索", exact: true }).count(), 1, "a development is named once, not again among the other reports");
+    // With its development named, a row that has no other report offers none.
+    const lone = page.locator("article", { has: page.getByRole("heading", { name: "只有一条进展的事" }) });
+    await expect(lone.getByRole("button", { name: "1 条进展" }).filter({ visible: true })).toBeVisible();
+    assert.equal(await lone.getByRole("button", { name: /报道/ }).filter({ visible: true }).count(), 0);
+
+    // The list is read again under the open panels and the row folds one more fact: its other reports are
+    // read at their new address, not left as an open panel with nothing in it.
+    grown = true;
+    await page.getByRole("link", { name: /首页$/ }).filter({ visible: true }).first().click();
+    await expect(row.getByRole("button", { name: "3 条进展" }).filter({ visible: true })).toHaveAttribute("aria-expanded", "true");
+    await expect(row.getByRole("link", { name: "评测后的新报道", exact: true })).toBeVisible();
+    assert.deepEqual(reportQueries.splice(0), ["f-listing,f-search,f-review"]);
+    assert.equal(await row.getByRole("link", { name: "模型的第三方评测", exact: true }).count(), 1);
+
+    // Into a development and back: the list still shows it open.
+    await row.getByRole("link", { name: "模型上架第三方平台", exact: true }).click();
+    await page.waitForURL(/\/items\/dev-listing$/);
+    await page.goBack();
+    await expect(page.locator("article", { has: page.getByRole("heading", { name: "官方发布新模型" }) }).getByRole("link", { name: "模型接入搜索", exact: true })).toBeVisible();
+  } finally {
+    grown = false;
+    await page.close();
+  }
+});
+
+test("phone: one button opens a sheet with the developments first and the other reports without repeating them", async () => {
+  const page = await chrome.newPage({ viewport: { width: 390, height: 844 } });
+  try {
+    await visit(page, `${origin}/`);
+    const row = page.locator("article", { has: page.getByRole("heading", { name: "官方发布新模型" }) });
+    await row.getByRole("button", { name: "2 条进展 · 另外 3 家也报道了" }).click();
+    // The sheet by its title: the page keeps other dialogs of its own in the document.
+    const sheet = page.getByRole("dialog", { name: "这件事的进展和其他报道", exact: true });
+    await expect(sheet).toBeVisible();
+    await expect(sheet.getByRole("link", { name: /媒体跟进报道/ })).toBeVisible();
+    const titles = await sheet.locator("li a[href^='/items/'] span.line-clamp-2").allTextContents();
+    assert.deepEqual(titles, ["模型上架第三方平台", "模型接入搜索", "媒体跟进报道", "又一家的报道"]);
+    await sheet.getByRole("button", { name: "关闭" }).click();
+    await expect(sheet).toHaveCount(0);
+    // A row with only its development: the button and the sheet speak of the development alone.
+    await page.locator("article", { has: page.getByRole("heading", { name: "只有一条进展的事" }) }).getByRole("button", { name: "1 条进展", exact: true }).click();
+    const lone = page.getByRole("dialog", { name: "这件事的进展", exact: true });
+    await expect(lone).toBeVisible();
+    assert.deepEqual(await lone.locator("li a[href^='/items/'] span.line-clamp-2").allTextContents(), ["唯一的后续"]);
+    assert.equal(await lone.getByRole("heading", { level: 3 }).count(), 0, "no heading over a list that is not there");
+  } finally {
+    await page.close();
+  }
+});

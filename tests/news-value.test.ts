@@ -371,9 +371,10 @@ function sameNewsAhead() {
   pairCalls = 0;
 }
 const otherNews = (answer: string) => { pairAnswers = { deepseek: answer, mimo: answer }; };
+/** How many of these reports the home timeline names: as a row's lead, or as a development listed under one. */
 async function cards(ids: string[]) {
   const { cards } = await loadTimeline({ channel: "all", category: null, tag: null, limit: 40, now: new Date(Date.now() + 1000) } as never);
-  return cards.filter((c) => ids.includes(c.item.id)).length;
+  return cards.flatMap((c) => [c.item.id, ...(c.developments ?? []).map((d) => d.id)]).filter((id) => ids.includes(id)).length;
 }
 const daysAgo = (days: number) => new Date(Date.now() - days * 86_400_000);
 

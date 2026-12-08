@@ -268,12 +268,16 @@ test("once the worker has run, English answers carry no Chinese the site wrote, 
 
 test("an edited text shows its Chinese, its card with it, until it is translated again", { skip: ENGLISH === null }, async () => {
   await sql`UPDATE publications SET title = ${`甲公司发布新模型（更正）${T}`} WHERE article_id = ${site.b}`;
-  const card = async () => (await get("/api/site/en/timeline")).cards.map((c: any) => c.item).find((i: any) => i.id === site.b);
+  // The timeline lists the report under its event's row, as the day's other development; its page carries the card's texts.
+  const listed = async () => (await get("/api/site/en/timeline")).cards.flatMap((c: any) => [c.item, ...(c.developments ?? [])]).find((i: any) => i.id === site.b);
+  const card = () => get(`/api/site/en/items/${site.b}`);
   const stale = await card();
+  assert.equal((await listed()).title, `甲公司发布新模型（更正）${T}`);
   assert.equal(stale.title, `甲公司发布新模型（更正）${T}`);
   assert.equal(stale.summary, "乙实验室的评测显示新模型在编码上领先。", "never half in each language");
   await translateEnglish(RUN);
   const fresh = await card();
+  assert.equal((await listed()).title, english(`甲公司发布新模型（更正）${T}`));
   assert.deepEqual([fresh.title, fresh.summary], [english(`甲公司发布新模型（更正）${T}`), english("乙实验室的评测显示新模型在编码上领先。")]);
 });
 

@@ -1,8 +1,14 @@
-// Selected-item pushes to the content groups. One card per new fact: a short same-title lease holds
-// back concurrent duplicates until grouping settles the fact, and the fact (or the article when it
-// has none) is the dedupe identity per target. Old, backfilled or silenced items are never pushed.
+// Selected-item pushes to the content groups. One card per event a day: a short same-title lease
+// holds back concurrent duplicates until grouping settles the fact, and the event with the Beijing
+// day of the report's news time (the fact when it belongs to no event, the article when it has no fact) is the
+// dedupe identity per target, so the first of an event's reports to reach a group that day is its card
+// and the event's other facts of the day stay on the site. An independent selected source stands beside
+// the event as on the site: its card neither takes nor waits for the event's card of the day. Old,
+// backfilled or silenced items are never pushed.
+import { beijingDate } from "@aihot/contracts/time";
 import { sql } from "../db.ts";
 import { sha256 } from "../lib/ids.ts";
+import { isIndependentSelectedSource } from "../publication/rules.ts";
 import { deliverContent } from "./deliver.ts";
 import { selectedContent } from "./selected-content.ts";
 
@@ -30,12 +36,24 @@ export async function pushSelected(articleId: string, now = new Date()): Promise
     RETURNING holder`;
   if (lease && lease.holder !== articleId && !r.fact_id) return { status: "retry", after: new Date(now.getTime() + 2 * 60_000), reason: "same title in flight" };
 
-  const dedupeKey = r.fact_id ? `selected:fact:${r.fact_id}` : `selected:article:${articleId}`;
-  // Reports grouped into this fact after one of them was sent under an earlier fact still count as sent:
-  // a sent or uncertain sibling among the current members stops the push.
+  // The identity is written with the delivery, so what was sent for an event that day still stands when
+  // its report is regrouped afterwards; a delivery that failed keeps it too, and is sent again by hand.
+  // The day is the report's news time (its arrival, or the moment a partner article was placed): one
+  // held back and selected again after regrouping, past midnight, is still a side of its own day.
+  const byEvent = r.story_id !== null && !isIndependentSelectedSource(r.source_id);
+  const eventKey = (story: number) => `selected:story:${story}:${beijingDate(r.timeline_at)}`;
+  const dedupeKey = byEvent ? eventKey(r.story_id!) : r.fact_id ? `selected:fact:${r.fact_id}` : `selected:article:${articleId}`;
+  // A merge moves the facts into the surviving event, not the deliveries: the card an event merged into
+  // this one sent that day is this event's card of the day.
+  const heldBy = byEvent
+    ? (await sql<{ id: number }[]>`SELECT id FROM stories WHERE merged_into = ${r.story_id}`).map((s) => eventKey(s.id))
+    : [];
+  // Across days the fact still gets one card: reports grouped into this fact after one of them was sent
+  // (under an earlier fact, or on an earlier day) still count as sent, and a sibling among the current
+  // members that was sent, may have been, or failed and may still be sent by hand stops the push.
   const siblings = r.fact_id
     ? (await sql<{ article_id: string }[]>`SELECT article_id FROM fact_articles WHERE fact_id = ${r.fact_id} AND article_id <> ${articleId}`).map((x) => x.article_id)
     : [];
-  const targets = await deliverContent({ subjectKind: "selected", subjectId: articleId, dedupeKey, contentAt: r.discovered_at, card: content.card, dingtalk: content.dingtalk, siblings });
+  const targets = await deliverContent({ subjectKind: "selected", subjectId: articleId, dedupeKey, heldBy, contentAt: r.discovered_at, card: content.card, dingtalk: content.dingtalk, siblings });
   return { status: targets.some((t) => t.status === "sent") ? "pushed" : "skipped", targets, reason: targets.length ? undefined : "no new target" };
 }

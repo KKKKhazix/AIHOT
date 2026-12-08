@@ -97,6 +97,12 @@ export interface FeedItemSummary extends Pick<ItemSummary, "id" | "title" | "sum
 
 export interface GroupInfo {
   factId: string;
+  /**
+   * The event's other facts folded into this card (the home timeline shows one row per event a day).
+   * Their reports open with this fact's, and the counts below cover them too, apart from the reports
+   * the card already lists as its developments.
+   */
+  alsoFactIds?: string[];
   /** Other public sources reporting this same news fact, under the current filters. */
   additionalSourceCount: number;
   /** Distinct public reports of this fact. */
@@ -113,6 +119,12 @@ export interface TimelineCard {
   anchorAt: string;
   item: FeedItemSummary;
   group: GroupInfo | null;
+  /**
+   * The event's other developments first reported the same Beijing day, newest first: the
+   * representative report of each other fact at that fact's first appearance, and a digest that names
+   * only this event. Each has a card of its own nowhere else on the timeline.
+   */
+  developments?: GroupReport[];
 }
 
 export interface HotStripEntry {

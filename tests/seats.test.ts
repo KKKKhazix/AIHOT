@@ -10,6 +10,7 @@ import { closeDb, sql } from "@aihot/backend/db";
 import { upsertMaterial } from "@aihot/backend/content/materials";
 import { stopBoss } from "@aihot/backend/jobs/queue";
 import { publishArticle } from "@aihot/backend/publication/publish";
+import { beijingDate } from "@aihot/contracts/time";
 import { ITEM_COPY } from "@aihot/site";
 import { encodeCursor, decodeCursor, queryBinding } from "@aihot/backend/lib/cursor";
 import { loadTimeline } from "@aihot/backend/publication/timeline";
@@ -102,16 +103,20 @@ test("one fact holds one selected seat on v1, RSS and the sync ledger", async ()
 
   // A later evaluation of the same product is another news item in every selected outlet.
   // It must not replace the launch, inherit its copy, or lift its original timeline position.
+  // The website lists it under the launch, as the event's other development of that day (a row of
+  // its own when it arrives another day); the machine outlets below carry it as its own item.
   const timelineQuery = { channel: "all" as const, category: null, tag: `t-${T}`, now: new Date() };
   const before = await loadTimeline(timelineQuery);
   const [evaluation] = await sql<{ id: number }[]>`INSERT INTO facts (public_id, story_id, title)
     VALUES (${`evaluation-${T}`}, ${story!.id}, 'New evaluation') RETURNING id`;
   const evaluated = await report(MEDIA, evaluation!.id);
   const after = await loadTimeline({ ...timelineQuery, now: new Date() });
-  assert.deepEqual(after.cards.map(c => c.item.id), [evaluated, official]);
-  assert.equal(after.cards.find(c => c.item.id === official)!.anchorAt, before.cards[0]!.anchorAt);
-  assert.equal(after.cards[0]!.item.source.name, 'Media');
-  assert.equal(after.cards[0]!.group, null, 'one report needs no duplicate-report expansion');
+  const sameDay = beijingDate(before.cards[0]!.anchorAt) === beijingDate(start + n * 1000);
+  assert.deepEqual(after.cards.map(c => [c.item.id, ...(c.developments ?? []).map(d => d.id)]), sameDay ? [[official, evaluated]] : [[evaluated], [official]]);
+  const launch = after.cards.find(c => c.item.id === official)!;
+  assert.equal(launch.anchorAt, before.cards[0]!.anchorAt);
+  assert.equal(after.cards.flatMap(c => [c.item, ...(c.developments ?? [])]).find(x => x.id === evaluated)!.source.name, 'Media');
+  assert.equal(launch.group!.reportCount, 3, 'the evaluation is named as a development, not counted among the other reports');
   const selected = (await get(`/api/v1/items?mode=selected&window=24h&limit=100&q=${T}`)).json.items as Array<{ id: string }>;
   assert.deepEqual(selected.map(i => i.id), [evaluated, official]);
   const feed = (await get('/feed.xml')).body;

@@ -128,7 +128,7 @@ test("mentions cannot choose a timeline origin, anchor, representative, or a lat
   await report(t1, g, { title: "未入选官网稿", hours: 4, selected: false, score: 30 });
   const q = { channel: "all" as const, category: null, tag: key, now };
   const timeline = await loadTimeline(q);
-  const card = timeline.cards.find(c => c.key === `f:${g.factPublicId}`)!;
+  const card = timeline.cards.find(c => c.key.startsWith(`s:${g.storyPublicId}:`))!;
   assert.equal(card.item.id, official);
   assert.equal(card.anchorAt, at(3).toISOString());
   assert.ok(timeline.cards.some(c => c.key === `a${earlyMention}`) && timeline.cards.some(c => c.key === `a${lateMention}`), "a stale mention projection stays an independent selected article");

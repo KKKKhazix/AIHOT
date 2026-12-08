@@ -11,6 +11,8 @@ import { publicSourceName } from "./rules.ts";
 
 export interface GroupReportsQuery {
   factPublicId: string;
+  /** The event's other facts folded into the same timeline row (GroupInfo.alsoFactIds): their reports come along. */
+  also?: string[];
   channel: ChannelKey;
   category: CategoryKey | null;
   tag: string | null;
@@ -18,13 +20,15 @@ export interface GroupReportsQuery {
 
 /** A fact has a few dozen reports at most; the cap only bounds an odd one. */
 const MAX_REPORTS = 100;
+/** A row folds a handful of facts; more than this is not a row's list. */
+export const MAX_ALSO_FACTS = 20;
 
-/** The fact's public reports under the filters, newest first; null when it has none. */
+/** The public reports of the fact (and of the facts folded with it) under the filters, newest first; null when there are none. */
 export async function loadGroupReports(q: GroupReportsQuery, now?: Date): Promise<GroupReportsResponse | null> {
   return now ? read(q, now) : current(q);
 }
 
-const current = cachedByKey((id: GroupReportsQuery) => JSON.stringify([id.factPublicId, id.channel, id.category, id.tag]), (id) => read(id, new Date()), {
+const current = cachedByKey((id: GroupReportsQuery) => JSON.stringify([id.factPublicId, id.also ?? [], id.channel, id.category, id.tag]), (id) => read(id, new Date()), {
   freshMs: 60_000, maxStaleMs: 120_000, maxKeys: 500, listenHealthy: isCacheNotifyConnected, requireListen: true,
 });
 
@@ -36,10 +40,10 @@ registerLocalCacheInvalidator((scope) => {
 
 async function read(q: GroupReportsQuery, now: Date): Promise<GroupReportsResponse | null> {
   const members = await sql<{ id: string; title: string; timeline_at: Date; url: string; source_id: string; source_name: string }[]>`
-    SELECT p.article_id AS id, p.title, p.timeline_at, p.url, s.id AS source_id, s.name AS source_name
+    SELECT DISTINCT p.article_id AS id, p.title, p.timeline_at, p.url, s.id AS source_id, s.name AS source_name
     FROM facts f JOIN fact_articles fa ON fa.fact_id = f.id JOIN publications p ON p.article_id = fa.article_id
     JOIN sources s ON s.id = p.source_id
-    WHERE f.public_id = ${q.factPublicId} AND ${evidenceCondition()} AND ${listedCondition(now)}
+    WHERE f.public_id IN ${sql([q.factPublicId, ...(q.also ?? [])])} AND ${evidenceCondition()} AND ${listedCondition(now)}
       ${channelCondition(q.channel)} ${categoryCondition(q.category)} ${tagCondition(q.tag)}
     ORDER BY p.timeline_at DESC, p.article_id ASC
     LIMIT ${MAX_REPORTS}`;

@@ -87,8 +87,8 @@ test("real grouped timeline pagination keeps whole-day counts across midnight", 
     const id = await add(String(index), anchor);
     groups.push({ anchor, gk: `a${id}`, key: `a${id}` });
   }
-  const [story] = await sql<{ id: number }[]>`INSERT INTO stories(public_id,title,first_report_at,latest_at)
-    VALUES(gen_random_uuid(),'Day story',${now},${now}) RETURNING id`;
+  const [story] = await sql<{ id: number; public_id: string }[]>`INSERT INTO stories(public_id,title,first_report_at,latest_at)
+    VALUES(gen_random_uuid(),'Day story',${now},${now}) RETURNING id, public_id::text AS public_id`;
   for (const storyId of [null, story!.id]) {
     const publicId = `day-${T}-${facts.length}`;
     const [fact] = await sql<{ id: number }[]>`INSERT INTO facts(public_id,story_id,title)
@@ -97,7 +97,11 @@ test("real grouped timeline pagination keeps whole-day counts across midnight", 
     const anchor = storyId ? midnight : midnight - 86_400_000;
     await add(`group-${facts.length}-a`, anchor - 1, fact!.id, storyId);
     await add(`group-${facts.length}-b`, anchor, fact!.id, storyId);
-    groups.push({ anchor: anchor - 1, gk: `f${fact!.id}`, key: `f:${publicId}` });
+    // A fact of an event is the event's row of the day it first appeared; its report after midnight does not move it.
+    const day = beijingDate(anchor - 1);
+    groups.push(storyId
+      ? { anchor: anchor - 1, gk: `s${storyId}:${day}`, key: `s:${story!.public_id}:${day}` }
+      : { anchor: anchor - 1, gk: `f${fact!.id}`, key: `f:${publicId}` });
   }
   groups.sort((a, b) => b.anchor - a.anchor || (a.gk < b.gk ? 1 : -1));
   const seen: string[] = [];

@@ -90,6 +90,10 @@ test("source tier and event ownership are separate; mentions of an entity do not
   assert.equal(representativePriority({ ...org, fact_subject: "ChatGPT" }), 1, "exact configured product alias");
   assert.equal(representativePriority({ ...org, fact_subject: "OpenAI / Anthropic" }), 1, "explicit co-subject list");
   assert.equal(representativePriority({ ...org, owner_entity_id: "qwen", fact_subject: "Qwen Team" }), 1, "the company under another of its own names");
+  assert.equal(representativePriority({ ...org, owner_entity_id: "qwen", fact_subject: "千问创作" }), 1, "Alibaba Qwen's creation sub-brand");
+  assert.equal(representativePriority({ ...org, owner_entity_id: "qwen", fact_subject: "HappyWan" }), 1, "Alibaba's video generation brand");
+  assert.equal(representativePriority({ ...org, owner_entity_id: "google", fact_subject: "Google Antigravity" }), 1, "Google's agent IDE sub-brand");
+  assert.equal(representativePriority({ ...org, owner_entity_id: "anthropic", fact_subject: "Claude Devs" }), 1, "Anthropic's developer account name");
   assert.equal(representativePriority({ ...org, owner_entity_id: "world-labs", fact_subject: "AMD + World Labs" }), 1);
   assert.equal(representativePriority({ ...org, owner_entity_id: "xai", fact_subject: "SpaceXSI" }), 1, "xAI after its rename to SpaceX Super Intelligence");
   assert.equal(representativePriority({ ...org, owner_entity_id: "xai", fact_subject: "Grok Bot" }), 1, "xAI's agent product");

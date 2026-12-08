@@ -1,6 +1,6 @@
 // Names, dates and grouping for daily, weekly and monthly reports.
 import { REPORT_KINDS, REPORT_NAMES, REPORT_NAMES_EN, reportDateLabel, reportDateLabelEn, type ReportNavigationEntry, type ReportKind } from "@aihot/contracts/reports";
-import { beijingDate, isoWeekLabel, isoWeekRange, longDateEn, monthDay as engineMonthDay, monthDayEn } from "@aihot/contracts/time";
+import { beijingDate, beijingTime, isoWeekLabel, isoWeekRange, longDateEn, monthDay as engineMonthDay, monthDayEn } from "@aihot/contracts/time";
 import { EDITION_WHEN, REPORTS, SITE, subjectAfter } from "@aihot/site";
 import { ENGLISH } from "@aihot/contracts/english";
 import { RELEASE } from "@aihot/industry/taxonomy";
@@ -129,7 +129,24 @@ export function dateMark(kind: ReportKind, key: string, locale: Locale): { figur
   return { figure: key.slice(5, 7), top: t(`${key.slice(0, 4)} 年`, key.slice(0, 4)), bottom: t(`${Number(key.slice(5, 7))} 月`, monthEn(key)) };
 }
 
-/** When each kind comes out, for the masthead (the daily's time is the site's, EDITION_WHEN / ENGLISH.editionWhen). */
+/** "收录 12月7日 08:00 — 12月8日 08:00" / "Covers Dec 7, 08:00 – Dec 8, 08:00 (GMT+8)" for a daily's masthead. */
+export function dailyWindowLabel(windowStart: string | undefined, windowEnd: string | undefined, locale: Locale = "zh"): string | null {
+  if (!windowStart || !windowEnd) return null;
+  const startMs = Date.parse(windowStart);
+  const endMs = Date.parse(windowEnd);
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return null;
+  const startDay = beijingDate(startMs);
+  const endDay = beijingDate(endMs);
+  const startTime = beijingTime(startMs);
+  const endTime = beijingTime(endMs);
+  const t = translator(locale);
+  return t(
+    `收录 ${engineMonthDay(startDay, endDay)} ${startTime} — ${engineMonthDay(endDay)} ${endTime}`,
+    `Covers ${monthDayEn(startDay, endDay)}, ${startTime} – ${monthDayEn(endDay)}, ${endTime} (GMT+8)`,
+  );
+}
+
+/** What each kind comes out as, for the masthead (the daily's time is the site's, EDITION_WHEN / ENGLISH.editionWhen). */
 export const EDITION: Record<ReportKind, Phrase> = {
   daily: L(`${EDITION_WHEN.daily} 出刊`, `Published ${ENGLISH?.editionWhen.daily ?? EDITION_WHEN.daily}`),
   weekly: L("每周一出刊", "Published every Monday"),

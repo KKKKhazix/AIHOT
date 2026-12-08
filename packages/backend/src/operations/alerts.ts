@@ -27,9 +27,11 @@ import { sendAlert } from "../notify/feishu.ts";
 import { stepsOnService } from "../editorial/models.ts";
 import { backupConfigured, lastBackupStatus } from "./backup.ts";
 import { GROUPING_WARN_AFTER_MS, waitingSelectedNews } from "./grouping.ts";
+import { currentSignals } from "../events/hot.ts";
 import { upstreamFindings } from "../media/upstream.ts";
 import { serverModules } from "../modules.ts";
 import { awaitingRelease, providerAccessRefused } from "../providers/receipts.ts";
+import { evidenceCondition, listedCondition, selectedCondition } from "../publication/scope.ts";
 import { SOURCE_PROBLEMS, sourceHealth } from "../sources/health.ts";
 
 const REPEAT_MS: Record<Exclude<Level, "later">, number> = { now: 3600_000, today: 24 * 3600_000 };
@@ -80,6 +82,7 @@ const INCIDENT_CHECKS: Check[] = [
 const ALL_CHECKS: Check[] = [
   ...INCIDENT_CHECKS,
   sourceFollowUps,
+  missedHotStories,
   baiduPushFailing,
   unknownOutcomes,
   waitingQueues,
@@ -360,6 +363,60 @@ async function sourceFollowUps(now: number): Promise<FollowUp[]> {
     key: `sources.${p.problem}.${s.id}`, level: "later", title: `${group.name}信源「${s.name}」${p.title}`,
     detail: `${s.id}：${p.describe(s)}；${p.action}`, observedAt: p.observedAt(s) ?? undefined,
   }))));
+}
+
+/**
+ * Hot stories in the last 24 hours with broad independent participation (≥ 10), zero selected public
+ * reports and at most one editorial source: usually a missing official account or editorial blind spot.
+ * Stays agent-only in the 09:00 digest so the owner is never pinged while ops patrol can investigate.
+ */
+const HOT_BLIND_SPOT_PARTICIPANTS = 10;
+
+async function missedHotStories(now: number): Promise<FollowUp[]> {
+  if (!collectionEnabled() || !modelsOn()) return [];
+  const at = new Date(now);
+  const since = new Date(now - DAY_MS);
+  const rows = await sql<{ story_id: number; title: string; parts: number; ed_sources: number }[]>`
+    WITH hot AS (
+      SELECT cs.story_id, count(DISTINCT cs.participant_key)::int AS parts
+      FROM ${currentSignals()} cs
+      WHERE cs.observed_at > ${since} AND cs.observed_at <= ${at}
+      GROUP BY cs.story_id
+      HAVING count(DISTINCT cs.participant_key) >= ${HOT_BLIND_SPOT_PARTICIPANTS}
+    ),
+    blind AS (
+      SELECT h.story_id, st.title, h.parts,
+             (SELECT count(DISTINCT p.source_id)::int
+              FROM facts f JOIN fact_articles fa ON fa.fact_id = f.id
+              JOIN publications p ON p.article_id = fa.article_id
+              JOIN sources s ON s.id = p.source_id
+              WHERE f.story_id = h.story_id AND ${evidenceCondition()}
+                AND ${listedCondition(at)} AND NOT p.backfill
+                AND s.participation_mode = 'editorial' AND s.tier <> 'EXCLUDE_MP'
+                AND p.timeline_at <= ${at}) AS ed_sources
+      FROM hot h
+      JOIN stories st ON st.id = h.story_id AND st.merged_into IS NULL
+      WHERE NOT EXISTS (
+        SELECT 1 FROM facts f JOIN fact_articles fa ON fa.fact_id = f.id
+        JOIN publications p ON p.article_id = fa.article_id
+        WHERE f.story_id = h.story_id AND ${evidenceCondition()} AND ${selectedCondition(at)}
+      )
+    )
+    SELECT story_id, title, parts, ed_sources
+    FROM blind
+    WHERE ed_sources <= 1
+    ORDER BY parts DESC, story_id ASC`;
+  if (rows.length === 0) return [];
+  const shown = rows.slice(0, 5).map((r) => `s=${r.story_id}「${r.title.slice(0, 40)}」（${r.parts} 家参与，编辑信源 ${r.ed_sources} 家）`).join("；");
+  const extra = rows.length > 5 ? `；另 ${rows.length - 5} 条（${rows.slice(5).map((r) => `s=${r.story_id}`).join("、")}）` : "";
+  return [{
+    key: "hot.blind-spot",
+    level: "later",
+    agentOnly: true,
+    agentType: "alert.hot-coverage",
+    title: `${rows.length} 条高热事件缺少精选和足够编辑信源覆盖`,
+    detail: `${shown}${extra}；排查是否缺少官方信源、信源未挂归属主体，或原文抓取受阻`,
+  }];
 }
 
 /** Paid requests and content-group pushes whose outcome is not known yet. */

@@ -130,7 +130,7 @@ const EDITABLE = z
     selection_class: SelectionClass,
     participation_mode: z.enum(["editorial", "hot_signal", "isolated"]),
     signal_group_id: z.string().max(120).nullable(),
-    owner_entity_id: z.string().max(120).nullable(),
+    owner_entity_id: z.string().trim().min(1).max(120).nullable(),
     site_fulltext: z.boolean(),
     syndicate_fulltext: z.boolean(),
     tags: z.array(z.string().max(60)).max(30),
@@ -243,6 +243,7 @@ const CreateSchema = z
     tier: z.enum(["T1", "T1_5", "T2", "EXCLUDE_MP"]).default("T2"),
     selection_class: SelectionClass.default(null),
     participation_mode: z.enum(["editorial", "hot_signal", "isolated"]).default("editorial"),
+    owner_entity_id: z.string().trim().min(1).max(120).nullable().default(null),
     interval_minutes: z.number().int().min(1).max(1440).optional(),
     tags: z.array(z.string()).default([]),
     uses: SourceUses.default([]),
@@ -288,8 +289,8 @@ export async function createSource(input: unknown, actor: string): Promise<Befor
     const dup = await findDuplicateSource(s.kind, s.config, undefined, tx);
     if (dup) return { created: false as const, duplicate: dup };
     const [row] = await tx<BeforeJson<AdminSource>[]>`
-    INSERT INTO sources (id, name, kind, config, tier, selection_class, participation_mode, uses, interval_minutes, tags, site_fulltext, syndicate_fulltext, next_fetch_at)
-    VALUES (${s.id}, ${s.name}, ${s.kind}, ${tx.json(s.config as never)}, ${s.tier}, ${s.selection_class}, ${s.participation_mode}, ${s.uses}, ${s.interval_minutes}, ${s.tags},
+    INSERT INTO sources (id, name, kind, config, tier, selection_class, participation_mode, owner_entity_id, uses, interval_minutes, tags, site_fulltext, syndicate_fulltext, next_fetch_at)
+    VALUES (${s.id}, ${s.name}, ${s.kind}, ${tx.json(s.config as never)}, ${s.tier}, ${s.selection_class}, ${s.participation_mode}, ${s.owner_entity_id}, ${s.uses}, ${s.interval_minutes}, ${s.tags},
             ${s.site_fulltext}, ${s.syndicate_fulltext}, now())
     ON CONFLICT (id) DO NOTHING RETURNING *`;
     if (!row) throw new Conflict(`信源 ID ${s.id} 已存在`);

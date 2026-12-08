@@ -6,7 +6,7 @@ import { isRelease } from "../editorial/vocabulary.ts";
 import { emit } from "../modules.ts";
 import { SECTION_KEY_ORDER, SECTIONS, sectionKeyOf, sectionOf } from "./edition.ts";
 
-interface Entry { itemId: string; followUp?: string; firstParty?: boolean; official?: boolean; role?: string; [key: string]: unknown }
+interface Entry { itemId: string; followUp?: string; firstParty?: boolean; official?: boolean; release?: boolean; role?: string; [key: string]: unknown }
 interface Group { key?: string; label?: string; heading?: string; summary?: unknown; items?: Entry[]; storyRefs?: Entry[]; [key: string]: unknown }
 interface Content { sections?: Group[]; themes?: Group[]; metrics?: Record<string, number>; [key: string]: unknown }
 
@@ -37,6 +37,12 @@ export async function correctReportClassification(tx: Tx, articleId: string, rea
     // Older, hand-written theme headings are not taxonomy columns; do not reinterpret their prose.
     const fromKey = from ? groupSectionKey(from, labelKey) : null;
     if (!from || !fromKey) continue;
+    // Explicit admin reclassification overrides any composition-time release alignment on that entry.
+    for (const g of groups) {
+      for (const e of g[entriesKey] ?? []) {
+        if (e.itemId === articleId) delete e.release;
+      }
+    }
     const targetKey = sectionKeyOf(item.category);
     const label = sectionOf(item.category);
     if (fromKey !== targetKey) {
@@ -61,7 +67,7 @@ export async function correctReportClassification(tx: Tx, articleId: string, rea
         content.metrics = { ...content.metrics, modelsReleased: entries.filter(e => {
           const p = byId.get(e.itemId);
           const isOfficial = typeof e.official === "boolean" ? e.official : (e.firstParty || e.role === "官方" || e.role === "X·官方");
-          return p && isRelease(p.category, p.tags) && !e.followUp && isOfficial;
+          return (e.release === true || (p && isRelease(p.category, p.tags))) && !e.followUp && isOfficial;
         }).length };
       }
     } else content.themes = arranged;

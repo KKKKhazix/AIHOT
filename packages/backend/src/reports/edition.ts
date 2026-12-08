@@ -10,7 +10,8 @@
 // (dailyPicks).
 import { addDays } from "@aihot/contracts/time";
 import { SELECTION } from "@aihot/industry/selection";
-import { CATEGORIES } from "@aihot/industry/taxonomy";
+import { CATEGORIES, RELEASE } from "@aihot/industry/taxonomy";
+import { isRelease } from "../editorial/vocabulary.ts";
 import { survivingStory } from "../events/identity.ts";
 import { sql } from "../db.ts";
 import { currentSignals } from "../events/hot.ts";
@@ -83,6 +84,8 @@ export interface DailyEntry extends ReportEntry {
   followUp?: string;
   /** Carried for its official post and independent coverage, though none of its reports was selected. */
   fillIn?: true;
+  /** Event aligned into the pack's headline release kind from same-fact or sibling-official release evidence. */
+  release?: true;
 }
 
 /** An entry while its issue is edited: what ranking and the editors need besides what is stored. */
@@ -301,24 +304,30 @@ export async function dailyMemory(date: string, picks = false): Promise<{ keys: 
   return { keys, stories };
 }
 
-/** Minimum independent participants for a missed fact (fact-level consensus, or uncovered story heat). */
+/** Minimum independent participants for a missed fact (fact-level consensus, official story heat, or non-official consensus). */
 const MISSED_FACT_PARTICIPANTS = 3;
 const MISSED_STORY_PARTICIPANTS = 6;
-/** Story-heat fill-ins require at least one editorial report reaching the industry's full-understanding floor. */
+/** Story-heat fill-ins require the chosen representative to clear the industry's full-understanding floor. */
 const MISSED_STORY_SCORE_FLOOR = SELECTION.understandFloor;
+/**
+ * Non-official mega-stories (regulatory rulings, M&A, security incidents, scoops with no maker post)
+ * qualify when they reach broad independent consensus across the window and are non-commentary news.
+ */
+const MISSED_CONSENSUS_PARTICIPANTS = 10;
+const MISSED_CONSENSUS_SCORE_FLOOR = 65;
 
 /**
  * Facts the selection missed although the event is clearly news: no selected report, active in the
- * window and begun at most a day before it, with an official post among its listed editorial reports.
- * Qualifies either by fact-level consensus (three or more independent participants on that fact by the
- * cutoff) or, for an event not yet covered or selected (`coveredStories`), by story-level heat (six or
- * more independent participants across the window, including heat signals, with the fact's chosen
- * representative scoring strictly above `SELECTION.understandFloor`, matching `editorial/analyze.ts`).
+ * window and begun at most a day before it. Qualifies via:
+ * 1) an official post with fact-level consensus (≥ 3 participants) or uncovered story-level window
+ *    heat (≥ 6 participants, representative strictly above `SELECTION.understandFloor`), or
+ * 2) for an uncovered story without an official missed fact, high independent window consensus
+ *    (≥ 10 participants), non-commentary category, and representative score ≥ 65.
  * Each comes with its listed editorial reports, from which the issue takes the most authoritative one.
  */
 async function missedFacts(start: Date, end: Date, coveredStories: ReadonlySet<number>): Promise<Array<{ key: string; rows: ReportRow[] }>> {
   const excludedStories = [...coveredStories];
-  const found = await sql<{ fact_id: number; via_fact: boolean }[]>`
+  const found = await sql<{ fact_id: number; via_fact: boolean; story_parts: number }[]>`
     WITH active AS (
       SELECT DISTINCT fa.fact_id, live_st.id AS story_id
       FROM fact_articles fa
@@ -352,26 +361,34 @@ async function missedFacts(start: Date, end: Date, coveredStories: ReadonlySet<n
         AND cs.observed_at >= ${start} AND cs.observed_at < ${end}
       GROUP BY cs.story_id
     )
-    SELECT fs.fact_id, (fs.fact_parts >= ${MISSED_FACT_PARTICIPANTS}) AS via_fact
+    SELECT fs.fact_id, (fs.fact_parts >= ${MISSED_FACT_PARTICIPANTS}) AS via_fact, coalesce(ss.story_parts, 0)::int AS story_parts
     FROM fact_stats fs
     LEFT JOIN story_stats ss ON ss.story_id = fs.story_id
     WHERE fs.fact_parts >= ${MISSED_FACT_PARTICIPANTS}
        OR coalesce(ss.story_parts, 0) >= ${MISSED_STORY_PARTICIPANTS}`;
   if (found.length === 0) return [];
-  const viaFact = new Set(found.filter((f) => f.via_fact).map((f) => f.fact_id));
+  const statsByFact = new Map(found.map((f) => [f.fact_id, f]));
   const rows = await sql<ReportRow[]>`
     SELECT ${REPORT_FIELDS}
     FROM fact_articles fa JOIN publications p ON p.article_id = fa.article_id JOIN sources s ON s.id = p.source_id
     JOIN facts f ON f.id = fa.fact_id ${LIVE_STORY_JOIN}
     WHERE fa.fact_id = ANY(${found.map((f) => f.fact_id)}::bigint[]) AND ${evidenceCondition()} AND ${listedCondition(end)}
       AND s.participation_mode = 'editorial' AND s.tier <> 'EXCLUDE_MP' AND NOT p.backfill AND p.timeline_at < ${end}`;
-  return [...groupBy(rows, factKeyOf)]
-    .filter(([, members]) => {
-      const rep = pickRepresentative(members);
-      if (representativePriority(rep) >= 3) return false;
-      return viaFact.has(members[0]!.fact_id!) || (rep.score ?? 0) > MISSED_STORY_SCORE_FLOOR;
-    })
-    .map(([key, members]) => ({ key, rows: members }));
+  const groups = [...groupBy(rows, factKeyOf)].map(([key, members]) => ({
+    key, members, rep: pickRepresentative(members), stat: statsByFact.get(members[0]!.fact_id!)!,
+  }));
+  const official = groups.filter(({ rep, stat }) =>
+    representativePriority(rep) < 3 && (stat.via_fact || (rep.score ?? 0) > MISSED_STORY_SCORE_FLOOR),
+  );
+  const officialStories = new Set(official.map(({ rep }) => rep.story_id).filter((id): id is number => id !== null));
+  const consensus = groups.filter(({ rep, stat }) =>
+    representativePriority(rep) >= 3
+    && stat.story_parts >= MISSED_CONSENSUS_PARTICIPANTS
+    && (rep.story_id === null || !officialStories.has(rep.story_id))
+    && !COMMENTARY.has(rep.category ?? "")
+    && (rep.score ?? 0) >= MISSED_CONSENSUS_SCORE_FLOOR,
+  );
+  return [...official, ...consensus].map(({ key, members }) => ({ key, rows: members }));
 }
 
 /** The window's public reports the editors scored: none means judging did not run there, not a quiet day. */
@@ -426,7 +443,7 @@ export async function dailyEdition(date: string, start: Date, end: Date): Promis
   const events = [...groupBy(facts, (f) => (f.rows[0]!.story_id === null ? `f:${f.key}` : `s:${f.rows[0]!.story_id}`)).values()];
   const storyIds = [...new Set(events.map((fs) => fs[0]!.rows[0]!.story_id).filter((id): id is number => id !== null))];
   const loose = events.filter((fs) => fs[0]!.rows[0]!.story_id === null).flatMap((fs) => fs.flatMap((f) => f.rows.map((r) => r.id)));
-  const [talk, named] = await Promise.all([
+  const [talk, named, releaseFactRows] = await Promise.all([
     storyIds.length
       ? sql<{ story_id: number; participants: number }[]>`
         SELECT cs.story_id, count(DISTINCT cs.participant_key)::int AS participants FROM ${currentSignals()} cs
@@ -439,8 +456,15 @@ export async function dailyEdition(date: string, start: Date, end: Date): Promis
         SELECT DISTINCT fa.article_id, f.story_id FROM fact_articles fa JOIN facts f ON f.id = fa.fact_id
         WHERE fa.article_id = ANY(${loose}::text[]) AND f.story_id IS NOT NULL`
       : [],
+    RELEASE && factIds.length
+      ? sql<{ fact_id: number }[]>`
+        SELECT DISTINCT p.fact_id FROM publications p
+        WHERE p.fact_id = ANY(${factIds}::bigint[]) AND ${listedCondition(end)} AND ${ownFactEvidenceCondition()}
+          AND NOT p.backfill AND p.timeline_at < ${end} AND p.category = ${RELEASE.category} AND ${RELEASE.tag} = ANY(p.tags)`
+      : [],
   ]);
   const participants = new Map(talk.map((t) => [t.story_id, t.participants]));
+  const releaseFacts = new Set(releaseFactRows.map((r) => r.fact_id));
 
   const entries = events.map((fs): EditionEntry => {
     const ordered = [...fs].sort((a, b) => b.sources.length - a.sources.length || a.at - b.at || a.key.localeCompare(b.key));
@@ -450,8 +474,21 @@ export async function dailyEdition(date: string, start: Date, end: Date): Promis
     const storyId = rep.story_id;
     const previous = storyId === null ? null : memory.stories.get(storyId) ?? null;
     const score = Math.max(rep.score ?? 0, ...fs.filter((f) => f.selected).flatMap((f) => f.rows.map((r) => r.score ?? 0)));
+    // When a product-launch post leads a headline release event whose same fact or sibling
+    // official fact explicitly announces the release, keep the event in the release section and count.
+    const officialReleasePriority = Math.min(
+      3,
+      ...fs.flatMap((f) => f.rows.filter((r) => isRelease(r.category, r.tags)).map((r) => representativePriority(r))),
+    );
+    const alignedRelease = RELEASE !== null && rep.category === "ai-products" && !previous && (
+      (rep.fact_id !== null && releaseFacts.has(rep.fact_id)) || officialReleasePriority < 3
+    );
+    const category = alignedRelease ? RELEASE!.category : rep.category;
+    const tags = alignedRelease && !rep.tags.includes(RELEASE!.tag) ? [RELEASE!.tag, ...rep.tags] : rep.tags;
+    const authority = alignedRelease ? Math.min(representativePriority(rep), officialReleasePriority) : representativePriority(rep);
     const entry: DailyEntry = {
       ...reportEntry(rep),
+      ...(alignedRelease ? { release: true as const, ...(authority < 3 ? { official: true } : {}) } : {}),
       sources: sourceIds.size,
       ...(reps.length > 1 ? { related: reps.slice(1).map((r) => asRelated(reportEntry(r))) } : {}),
       ...(previous ? { followUp: previous.key } : {}),
@@ -459,7 +496,7 @@ export async function dailyEdition(date: string, start: Date, end: Date): Promis
     };
     const ids = new Set(fs.flatMap((f) => f.rows.map((r) => r.id)));
     return {
-      entry, category: rep.category, tags: rep.tags, storyId, sourceIds, authority: representativePriority(rep), previous,
+      entry, category, tags, storyId, sourceIds, authority, previous,
       mentions: new Set(storyId === null ? named.filter((n) => ids.has(n.article_id)).map((n) => n.story_id) : []),
       importance: importance({
         score,

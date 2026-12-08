@@ -85,20 +85,21 @@ export const TAG_DISPLAY: Readonly<Record<string, string | null>> = {
 /**
  * 公司主题：id → 显示名、卡片上显示的标签（null 表示只用 entity:<id> 归类）、别名。
  * aliases 给结构抽取模型看；orgNames 是这家公司发消息时开头用的组织名（公司、实验室、团队），
- * 在它自己的主题页上读者知道说的是谁，可以省去；otherNames 是公司的其他称呼（官方账号名、子品牌）。
+ * 在它自己的主题页上读者知道说的是谁，可以省去；otherNames 是公司的其他称呼（官方账号名、子品牌）；
+ * ownerOnly 表示只用于信源官方身份与主体名识别，不拼入结构抽取提示词（避免改变提示词哈希或膨胀 subjects 词表）。
  * 所有这些名字都用来认出说的是哪家公司，比如把事实的主体对到发布方。
  */
-export const ENTITIES: Record<string, { name: string; displayTag: string | null; aliases: string[]; orgNames?: string[]; otherNames?: string[] }> = {
+export const ENTITIES: Record<string, { name: string; displayTag: string | null; aliases: string[]; orgNames?: string[]; otherNames?: string[]; ownerOnly?: true }> = {
   "world-labs": { name: "World Labs", displayTag: null, aliases: ["World Labs"] },
-  "thinking-machines": { name: "Thinking Machines Lab", displayTag: null, aliases: ["Thinking Machines"] },
+  "thinking-machines": { name: "Thinking Machines Lab", displayTag: null, aliases: ["Thinking Machines"], orgNames: ["Thinking Machines Lab", "Thinking Machines"] },
   amd: { name: "AMD", displayTag: null, aliases: ["AMD", "Advanced Micro Devices"] },
   openai: { name: "OpenAI", displayTag: "OpenAI", aliases: ["OpenAI", "ChatGPT", "Sora", "Codex", "GPT"], orgNames: ["OpenAI"], otherNames: ["OpenAI Developers"] },
   anthropic: { name: "Anthropic", displayTag: "Anthropic", aliases: ["Anthropic", "Claude"], orgNames: ["Anthropic"], otherNames: ["Claude Code", "Claude Devs"] },
-  google: { name: "Google", displayTag: "Google", aliases: ["Google", "DeepMind", "Gemini", "谷歌"], orgNames: ["Google DeepMind", "Google Research", "Google", "DeepMind", "谷歌"], otherNames: ["Google AI", "Google Labs", "Google Cloud", "Google Gemini", "Google Antigravity", "Gemini Notebook", "谷歌 DeepMind"] },
+  google: { name: "Google", displayTag: "Google", aliases: ["Google", "DeepMind", "Gemini", "谷歌"], orgNames: ["Google DeepMind", "Google Research", "Google", "DeepMind", "谷歌"], otherNames: ["Google AI", "Google AI DEV", "Google Labs", "Google Cloud", "Google Gemini", "Google Antigravity", "Gemini Notebook", "谷歌 DeepMind"] },
   deepseek: { name: "DeepSeek", displayTag: "DeepSeek", aliases: ["DeepSeek", "深度求索"], orgNames: ["DeepSeek", "深度求索"] },
   qwen: { name: "千问 Qwen", displayTag: null, aliases: ["Qwen", "通义", "阿里"], orgNames: ["通义千问", "通义实验室", "阿里巴巴", "阿里云", "阿里", "Qwen Team", "Qwen", "Alibaba"], otherNames: ["千问", "千问APP", "千问APP（阿里）", "千问创作", "HappyWan", "通义万相", "Alibaba_Qwen", "Alibaba Cloud"] },
   kimi: { name: "月之暗面 / Kimi", displayTag: null, aliases: ["Kimi", "月之暗面", "Moonshot", "Kimi / 月之暗面"], orgNames: ["Moonshot AI", "月之暗面", "Kimi"] },
-  minimax: { name: "MiniMax", displayTag: null, aliases: ["MiniMax", "海螺"], orgNames: ["MiniMax", "稀宇科技"] },
+  minimax: { name: "MiniMax", displayTag: null, aliases: ["MiniMax", "海螺"], orgNames: ["MiniMax", "稀宇科技"], otherNames: ["Hailuo_AI", "MiniMax Design", "MiniMax Design (H3)", "海螺AI"] },
   zhipu: { name: "智谱 GLM", displayTag: null, aliases: ["智谱", "GLM", "Z.ai"], orgNames: ["智谱AI", "智谱", "Zhipu AI", "Z.ai"], otherNames: ["Zhipu"] },
   xai: { name: "xAI", displayTag: "xAI", aliases: ["xAI", "Grok"], orgNames: ["SpaceX Super Intelligence", "SpaceXAI", "SpaceXSI", "xAI"], otherNames: ["Grok Bot"] },
   meta: { name: "Meta", displayTag: "Meta", aliases: ["Meta", "Llama"], orgNames: ["Meta Superintelligence Labs", "Meta AI", "Meta"], otherNames: ["AI at Meta", "Muse"] },
@@ -107,6 +108,37 @@ export const ENTITIES: Record<string, { name: string; displayTag: string | null;
   "hugging-face": { name: "Hugging Face", displayTag: "Hugging Face", aliases: ["Hugging Face"], orgNames: ["Hugging Face", "HuggingFace"] },
   cursor: { name: "Cursor", displayTag: null, aliases: ["Cursor", "Anysphere"], orgNames: ["Cursor"] },
   openrouter: { name: "OpenRouter", displayTag: null, aliases: ["OpenRouter"], orgNames: ["OpenRouter"] },
+  "ant-group": { name: "蚂蚁集团 / 百灵", displayTag: null, ownerOnly: true, aliases: ["蚂蚁集团", "蚂蚁百灵", "Ant Ling", "inclusionAI"], orgNames: ["蚂蚁集团", "蚂蚁百灵", "Ant Group", "Ant Ling", "inclusionAI"], otherNames: ["百灵大模型", "Ant Ling (蚂蚁百灵)", "蚂蚁灵波", "Robbyant"] },
+  tencent: { name: "腾讯混元", displayTag: null, ownerOnly: true, aliases: ["腾讯", "腾讯混元", "Tencent", "Hunyuan"], orgNames: ["腾讯", "腾讯混元", "腾讯混元团队", "Tencent", "Tencent Hunyuan", "Tencent-Hunyuan"], otherNames: ["腾讯元宝", "WorkBuddy", "Tencent WorkBuddy"] },
+  bytedance: { name: "字节跳动 / 豆包", displayTag: null, ownerOnly: true, aliases: ["字节跳动", "豆包", "ByteDance", "Doubao"], orgNames: ["字节跳动", "ByteDance", "ByteDance Seed", "字节 Seed"], otherNames: ["豆包工作", "火山引擎", "Volcengine", "TRAE"] },
+  baidu: { name: "百度文心", displayTag: null, ownerOnly: true, aliases: ["百度", "文心", "Baidu", "ERNIE"], orgNames: ["百度", "百度集团", "Baidu", "Baidu Inc."], otherNames: ["百度智能云", "文心一言", "Apollo Go"] },
+  stepfun: { name: "阶跃星辰", displayTag: null, ownerOnly: true, aliases: ["阶跃星辰", "StepFun"], orgNames: ["阶跃星辰", "StepFun"], otherNames: ["阶跃星辰 (StepFun)"] },
+  openbmb: { name: "面壁智能", displayTag: null, ownerOnly: true, aliases: ["面壁智能", "OpenBMB", "MiniCPM"], orgNames: ["面壁智能", "OpenBMB", "北京面壁智能科技股份有限公司"] },
+  xiaomi: { name: "小米 MiMo", displayTag: null, ownerOnly: true, aliases: ["小米", "Xiaomi", "MiMo"], orgNames: ["小米", "Xiaomi", "Xiaomi MiMo", "小米 MiMo"] },
+  kling: { name: "可灵 Kling", displayTag: null, ownerOnly: true, aliases: ["可灵", "Kling AI", "快手"], orgNames: ["可灵AI", "可灵", "Kling AI", "Kling", "快手", "Kuaishou"] },
+  meituan: { name: "美团 LongCat", displayTag: null, ownerOnly: true, aliases: ["美团", "Meituan", "LongCat"], orgNames: ["美团", "Meituan", "Meituan LongCat", "美团 LongCat"], otherNames: ["龙猫LongCat（美团）", "龙猫 LongCat"] },
+  sensetime: { name: "商汤 SenseTime", displayTag: null, ownerOnly: true, aliases: ["商汤", "商汤科技", "SenseTime"], orgNames: ["商汤科技", "商汤", "SenseTime"] },
+  shengshu: { name: "生数科技 / Vidu", displayTag: null, ownerOnly: true, aliases: ["生数科技", "Vidu", "Shengshu"], orgNames: ["生数科技", "Shengshu"] },
+  kunlun: { name: "昆仑万维", displayTag: null, ownerOnly: true, aliases: ["昆仑万维", "Kunlun", "Skywork"], orgNames: ["昆仑万维", "Kunlun", "天工"], otherNames: ["SkyProduction"] },
+  xiaohongshu: { name: "小红书技术", displayTag: null, ownerOnly: true, aliases: ["小红书", "REDtech", "Xiaohongshu"], orgNames: ["小红书", "小红书技术团队", "REDtech"] },
+  jingdong: { name: "京东 JoyAI", displayTag: null, ownerOnly: true, aliases: ["京东", "JoyAI"], orgNames: ["京东", "京东科技", "JD.com", "JoyAI"] },
+  mistral: { name: "Mistral AI", displayTag: null, ownerOnly: true, aliases: ["Mistral", "Mistral AI"], orgNames: ["Mistral AI", "Mistral"] },
+  cohere: { name: "Cohere", displayTag: null, ownerOnly: true, aliases: ["Cohere", "Cohere Labs"], orgNames: ["Cohere", "Cohere Labs"] },
+  perplexity: { name: "Perplexity", displayTag: null, ownerOnly: true, aliases: ["Perplexity"], orgNames: ["Perplexity", "Perplexity AI"] },
+  elevenlabs: { name: "ElevenLabs", displayTag: null, ownerOnly: true, aliases: ["ElevenLabs"], orgNames: ["ElevenLabs"] },
+  suno: { name: "Suno", displayTag: null, ownerOnly: true, aliases: ["Suno"], orgNames: ["Suno", "Suno AI"] },
+  midjourney: { name: "Midjourney", displayTag: null, ownerOnly: true, aliases: ["Midjourney"], orgNames: ["Midjourney"] },
+  cognition: { name: "Cognition", displayTag: null, ownerOnly: true, aliases: ["Cognition", "Devin"], orgNames: ["Cognition", "Cognition AI", "Cognition Labs"] },
+  "luma-ai": { name: "Luma AI", displayTag: null, ownerOnly: true, aliases: ["Luma AI", "Luma Labs"], orgNames: ["Luma AI", "Luma Labs"] },
+  pixverse: { name: "PixVerse", displayTag: null, ownerOnly: true, aliases: ["PixVerse"], orgNames: ["PixVerse"] },
+  manus: { name: "Manus", displayTag: null, ownerOnly: true, aliases: ["Manus"], orgNames: ["Manus", "Manus AI"] },
+  "figure-ai": { name: "Figure AI", displayTag: null, ownerOnly: true, aliases: ["Figure AI"], orgNames: ["Figure AI"] },
+  "physical-intelligence": { name: "Physical Intelligence", displayTag: null, ownerOnly: true, aliases: ["Physical Intelligence"], orgNames: ["Physical Intelligence"] },
+  unitree: { name: "宇树 Unitree", displayTag: null, ownerOnly: true, aliases: ["宇树", "宇树科技", "Unitree"], orgNames: ["宇树科技", "宇树", "Unitree", "Unitree Robotics"] },
+  "safe-superintelligence": { name: "Safe Superintelligence", displayTag: null, ownerOnly: true, aliases: ["Safe Superintelligence"], orgNames: ["Safe Superintelligence"] },
+  waymo: { name: "Waymo", displayTag: null, ownerOnly: true, aliases: ["Waymo"], orgNames: ["Waymo"] },
+  amazon: { name: "Amazon / AWS", displayTag: null, ownerOnly: true, aliases: ["Amazon", "AWS", "亚马逊"], orgNames: ["Amazon", "AWS", "Amazon Web Services", "亚马逊"] },
+  apple: { name: "Apple", displayTag: null, ownerOnly: true, aliases: ["Apple", "苹果"], orgNames: ["Apple", "苹果"] },
 };
 
 /**

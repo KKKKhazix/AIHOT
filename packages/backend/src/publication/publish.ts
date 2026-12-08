@@ -1,6 +1,7 @@
 // Publishing: derive the public projection of one article from its material, the latest judgement,
 // manual overrides and grouping, then record selected-set changes in the sync ledger.
 // Rebuilding only re-reads stored results; it never calls a model.
+import { addDays, beijingDate } from "@aihot/contracts/time";
 import { one, sql, type Tx } from "../db.ts";
 import { notifyPublicCache } from "../lib/cache-notify.ts";
 import { sha256, stableJson } from "../lib/ids.ts";
@@ -289,8 +290,34 @@ async function writePublication(tx: Tx, articleId: string, options: PublishOptio
 
   // Waiting candidates are readable in the pool, with no selected seat, sync entry or push.
   // Completion stamps the actual release after lock waits, including across report cutoffs.
+  // A selected report revised and re-grouped keeps the release time readers first saw it, unless a
+  // daily covering that earlier release already published without it (in which case stamping `now`
+  // lets the next issue carry it instead of losing it between both issues).
   const selectedReadyAt = previous?.selected_ready_at ?? (selectionCandidate ? options.releasedAt ?? now : null);
-  const visibleAfter = selected ? (previous?.selected && previous.visible_after ? previous.visible_after : options.releasedAt ?? now) : null;
+  let visibleAfter: Date | null = null;
+  if (selected) {
+    if (previous?.selected && previous.visible_after) visibleAfter = previous.visible_after;
+    else if (options.releasedAt) visibleAfter = options.releasedAt;
+    else {
+      const [prior] = await tx<{ changed_at: Date }[]>`
+        SELECT changed_at FROM selected_ledger WHERE article_id = ${articleId} AND op = 'upsert' ORDER BY seq ASC LIMIT 1`;
+      if (prior) {
+        const effective = prior.changed_at > article.timeline_at ? prior.changed_at : article.timeline_at;
+        const day = beijingDate(effective);
+        const [missed] = await tx`
+          SELECT 1 FROM reports
+          WHERE kind = 'daily' AND key IN (${day}, ${addDays(day, 1)})
+            AND window_start <= ${effective} AND window_end > ${effective}
+            AND NOT (content @> ${tx.json({ sections: [{ items: [{ itemId: articleId }] }] })}
+                  OR content @> ${tx.json({ sections: [{ items: [{ related: [{ itemId: articleId }] }] }] })}
+                  OR content @> ${tx.json({ flashes: [{ itemId: articleId }] })})
+          LIMIT 1`;
+        visibleAfter = missed ? now : prior.changed_at;
+      } else {
+        visibleAfter = now;
+      }
+    }
+  }
 
   const indexable = isIndexable({
     visibility, sourceMode: source.participation_mode, hasSummary: !!summary, selected, seoIndexedAt: previous?.seo_indexed_at ?? null, seoExcludedAt: previous?.seo_excluded_at ?? null,

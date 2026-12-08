@@ -475,8 +475,8 @@ function issueAsShown(kind: ReportKind, c: Record<string, any>, avail: Map<strin
 
 export async function loadReport(kind: ReportKind, key: string): Promise<ReportDetail | null> {
   // Persisted issue_number stays fixed; fallback counts every issue up to it for unbackfilled rows.
-  const [r] = await sql<(Pick<ReportRow, "content" | "generated_at"> & { issue_number: number })[]>`
-    SELECT r.content, r.generated_at,
+  const [r] = await sql<(Pick<ReportRow, "content" | "generated_at" | "window_start" | "window_end"> & { issue_number: number })[]>`
+    SELECT r.content, r.generated_at, r.window_start, r.window_end,
       coalesce(r.issue_number, (SELECT count(*)::int FROM reports earlier WHERE earlier.kind = r.kind AND earlier.key <= r.key)) AS issue_number
     FROM reports r WHERE r.kind = ${kind} AND r.key = ${key}`;
   if (!r) return null;
@@ -502,6 +502,8 @@ export async function loadReport(kind: ReportKind, key: string): Promise<ReportD
     issueNumber: r.issue_number,
     title,
     generatedAt: r.generated_at.toISOString(),
+    windowStart: r.window_start.toISOString(),
+    windowEnd: r.window_end.toISOString(),
     lead,
     leadItemId,
     overview,

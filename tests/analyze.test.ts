@@ -294,8 +294,10 @@ test("after the admin gives a source a class, analysing again holds the paid sco
   const again = await analyzeArticle(id);
   assert.equal(provider.hits(), hits, "the same paid answers: the class is not part of any model input");
   assert.deepEqual([again!.output!.selected, again!.output!.score, (await row(id)).output.threshold], [false, CLASS_FLOOR - 1, CLASS_FLOOR]);
-  const created = await createSource({ id: `test-classed-new-${T}`, name: "Created with a class", kind: "rss", config: { feedUrl: `https://example.com/feed-${T}.xml` }, tier: "T1", selection_class: CLASS }, "test");
+  const created = await createSource({ id: `test-classed-new-${T}`, name: "Created with a class", kind: "rss", config: { feedUrl: `https://example.com/feed-${T}.xml` }, tier: "T1", selection_class: CLASS, owner_entity_id: "qwen" }, "test");
   assert.equal(created.created && created.source.selection_class, CLASS, "a new source can start with a class");
+  assert.equal(created.created && created.source.owner_entity_id, "qwen", "a new source can start with its owner entity");
+  await assert.rejects(updateSource(CLASSED_SOURCE, { patch: { owner_entity_id: "   " }, version: await version() }, "test"), "blank owner entity is rejected");
 });
 
 test("analysing the same revision again reuses every paid answer", async () => {

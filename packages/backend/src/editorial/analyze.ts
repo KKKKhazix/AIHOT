@@ -162,7 +162,7 @@ export const STRUCTURE_SYSTEM = promptText("structure", {
   categoryTags: CATEGORY_TAGS.join("、"),
   topicTags: TOPIC_TAGS.join("、"),
   entityTags: ENTITY_TAGS.join("、"),
-  entities: Object.entries(ENTITIES).map(([id, e]) => `${id}（${e.aliases.slice(0, 3).join("/")}）`).join("，"),
+  entities: Object.entries(ENTITIES).filter(([, e]) => !e.ownerOnly).map(([id, e]) => `${id}（${e.aliases.slice(0, 3).join("/")}）`).join("，"),
 });
 
 /** Keep only quotes present both in the original material and in the text the structure model saw. */
@@ -188,7 +188,7 @@ export function normalizeStructure(data: z.infer<typeof StructureSchema>, a: Ana
   };
   return {
     category: data.category, tags: normalizeTags(data.tags),
-    subjects: [...new Set(data.subjects.map((s) => s.trim().toLowerCase()).filter((s) => s in ENTITIES))],
+    subjects: [...new Set(data.subjects.map((s) => s.trim().toLowerCase()).filter((s) => s in ENTITIES && !ENTITIES[s]!.ownerOnly))],
     scope, fact,
   };
 }

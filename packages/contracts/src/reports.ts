@@ -67,6 +67,9 @@ export interface ReportDetail {
   issueNumber: number;
   title: string;
   generatedAt: string;
+  /** The issue's coverage window [windowStart, windowEnd) in ISO 8601. */
+  windowStart?: string;
+  windowEnd?: string;
   lead: { title: string; leadParagraph: string } | null;
   /** The still-public item the front page leads with (its headline links there). */
   leadItemId: string | null;

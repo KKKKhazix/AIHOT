@@ -58,9 +58,16 @@ export interface CanonicalSignature {
 
 const URL_STRIP_RE = /https?:\/\/\S+/gi;
 const GENERIC_ROUNDUP_RE =
-  /(?:^|[\s·：:\-|【\[])(?:AI\s*)?(?:日报|早报|晚报|周报|周刊|月报|速览|盘点|汇总|总览|精选周刊|Daily\s+(?:AI\s+)?Brief|AI\s+Daily|Weekly\s+Digest|Roundup|Recap)\b|等多项(?:更新|发布|功能|进展|新品)|大会回顾|新品汇总/i;
-const STANDALONE_VER_RE =
-  /(?<![a-z0-9])v(\d+(?:\.\d+)+(?:-[a-z0-9]{2,12})?|\d+-(?:\d{4}|[a-z]{4,12}))(?![a-z0-9])|(?<![a-z0-9])(202\d\.\d{1,2}\.\d{1,2})(?![a-z0-9])/gi;
+  /(?:^|[\s·：:\-|【\[])(?:[A-Za-z]{1,4}\s*)?(?:日报|早报|晚报|周报|周刊|月报|速览|盘点|汇总|总览|精选周刊|(?:Daily\s+(?:AI\s+)?Brief|AI\s+Daily|Weekly\s+Digest|Roundup|Recap)\b)|等多项(?:更新|发布|功能|进展|新品)|大会回顾|新品汇总/i;
+const EDITION_COMPAT_SUFFIXES = new Set([
+  "instruct", "preview", "thinking", "coder", "vision",
+  "flash", "pro", "mini", "lite", "turbo", "plus", "max", "ultra", "air", "nano", "chat", "base",
+]);
+const EDITION_TIER_ALT = [...EDITION_COMPAT_SUFFIXES].join("|");
+const STANDALONE_VER_RE = new RegExp(
+  `(?<![a-z0-9])v(\\d+(?:\\.\\d+)+(?:-(?:[a-z0-9]{2,12})|\\s+(?:${EDITION_TIER_ALT}))?|\\d+-(?:\\d{4}|[a-z]{4,12}))(?![a-z0-9])|(?<![a-z0-9])(202\\d\\.\\d{1,2}\\.\\d{1,2})(?![a-z0-9])`,
+  "gi",
+);
 const BARE_PRODUCT_VER_RE =
   /(?<![a-z0-9$/])([A-Za-z][A-Za-z0-9\-_]{2,})[\s\-_]+(\d+\.\d+(?:\.\d+|[a-z]\d+)?)(?![a-z0-9.%$万亿倍元分秒天年月日])/g;
 const HYPHEN_INT_VER_RE =
@@ -88,7 +95,7 @@ const HYPHEN_IDENT_RE = /(?<![a-z0-9])([A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+){1,4
 const ADAPTER_REPO_RE = /(?<![a-z0-9])([a-z0-9_.-]+)\/[a-z0-9._-]+-([a-z]{4,20})(?![a-z0-9])/gi;
 const ADAPTER_IGNORE_SUFFIXES = new Set(["instruct", "chat", "base", "preview", "mini", "lite", "flash", "turbo", "pro"]);
 
-const GENERIC_MARKET_RE = /暴跌|大跌|大涨|股价|币价|财报|季报|营收|股市|市值|plunge[sd]?|stocks?\s+(?:drop|surge|fall)|earnings/i;
+const GENERIC_MARKET_RE = /暴跌|大跌|大涨|股价|币价|财报|季报|营收|股市|市值|\bplunge[sd]?\b|\bstocks?\s+(?:drop|surge|fall)\b|\bearnings\b/i;
 const GENERIC_FUNDING_RE = /融资|募资|种子轮|估值|\bipo\b|收购|并购|领投|raises?\s+\$\d|seed\s+round|series\s+[a-g]\b|funding|valuation|acquir/i;
 const GENERIC_API_PRICE_RE = /API\s*定价|降价|价格.*降低|免费|price[sd]?\s+at\s+\$[\d.]+\/M/i;
 const GENERIC_TEASER_RE = /或(?:将|本周|下周|即将)?发布|预告|传闻|曝光|泄露|官图公布|或于|拟于|rumor|leak|teaser|coming\s+soon|expected\s+to\s+launch/i;
@@ -100,11 +107,93 @@ const GENERIC_INCIDENT_RE = /宕机|故障|漏洞|入侵|起诉|诉讼|被诉|�
 const GENERIC_LAUNCH_RE = /发布|推出|开源|开放权重|焕新版上市|上市|正式推出|新增|升级为|launch(?:es|ed)?|releas(?:es|ed)?|introduc(?:es|ed|ing)|unveil|announc(?:es|ed)|open[- ]sourc|now\s+live|rolling\s+out|is\s+here|meet\s+/i;
 const GENERIC_REVIEW_RE = /实测|上手|体验|前端测试|评测对比|复盘|评\s*[A-Z\u3400-\u9fff]|变通方案|hands-?on|review(?:s|ed)?|tested|testing|benchmarking|workaround/i;
 
-const URL_ARTIFACT_RES: ReadonlyArray<readonly [string, RegExp]> = [
-  ["arxiv", /arxiv\.org\/(?:abs|pdf)\/(\d{4}\.\d{4,5})/gi],
-  ["github", /github\.com\/([a-z0-9_.-]+\/[a-z0-9_.-]+)/gi],
-  ["hf", /huggingface\.co\/([a-z0-9_.-]+\/[a-z0-9_.-]+)/gi],
-];
+const JOINT_AGREEMENT_RE =
+  /联合|协议|公约|联盟|倡议|共同|合作|签署|\b(?:pact|accord|coalition|joint|agreement|pledge|alliance|consortium|treaty|letter|commitments?)\b/i;
+
+const ARXIV_URL_RE = /arxiv\.org\/(?:abs|pdf)\/(\d{4}\.\d{4,5})/gi;
+const GITHUB_URL_RE = /github\.com\/([a-z0-9_.-]+)\/([a-z0-9_.-]+)(?:\/([^\s"'<>#?]*))?/gi;
+const HF_URL_RE = /huggingface\.co\/([a-z0-9_.-]+)(?:\/([a-z0-9_.-]+))?(?:\/([a-z0-9_.-]+))?(?:\/([^\s"'<>#?]*))?/gi;
+
+const GITHUB_NON_OWNER_SEGMENTS = new Set([
+  "orgs", "topics", "features", "marketplace", "sponsors", "settings", "about", "pricing", "blog",
+  "explore", "trending", "collections", "events", "search", "login", "signup", "notifications",
+  "issues", "pulls", "codespaces", "apps", "enterprise", "solutions", "resources", "security",
+  "customer-stories", "readme",
+]);
+const HF_NON_MODEL_PREFIXES = new Set([
+  "blog", "posts", "docs", "collections", "organizations", "tasks", "models", "spaces",
+  "datasets", "papers", "learn", "course", "pricing", "enterprise", "join", "login",
+  "settings", "chat", "evaluate", "inference-endpoints",
+]);
+const HF_SUBRESOURCE_HEADS = new Set(["discussions", "commit", "commits", "pull", "settings"]);
+
+function trimUrlTrail(raw: string | undefined): string {
+  return (raw ?? "").replace(/[.,;:)\]]+$/, "").replace(/\/+$/, "");
+}
+
+function cleanUrlSeg(raw: string | undefined): string {
+  return trimUrlTrail(raw).toLowerCase();
+}
+
+function extractArtifacts(text: string): Set<string> {
+  const artifacts = new Set<string>();
+  if (!text) return artifacts;
+
+  ARXIV_URL_RE.lastIndex = 0;
+  for (const m of text.matchAll(ARXIV_URL_RE)) {
+    artifacts.add(`arxiv:${m[1]!.toLowerCase()}`);
+  }
+
+  GITHUB_URL_RE.lastIndex = 0;
+  for (const m of text.matchAll(GITHUB_URL_RE)) {
+    const owner = cleanUrlSeg(m[1]);
+    const repo = cleanUrlSeg(m[2]).replace(/\.git$/, "");
+    const rawRest = trimUrlTrail(m[3]);
+    if (!owner || !repo || GITHUB_NON_OWNER_SEGMENTS.has(owner)) continue;
+    if (!rawRest) {
+      artifacts.add(`github:${owner}/${repo}`);
+      continue;
+    }
+    const rawParts = rawRest.split("/").filter(Boolean);
+    const head = (rawParts[0] ?? "").toLowerCase();
+    const sub = (rawParts[1] ?? "").toLowerCase();
+    if (head === "releases" && sub === "tag" && rawParts.length >= 3) {
+      // Preserve full multi-segment tag and exact Git ref casing (e.g. releases/tag/release/v1 vs release/v2).
+      const tag = rawParts.slice(2).join("/");
+      if (tag) artifacts.add(`github-release:${owner}/${repo}@${tag}`);
+    } else if ((head === "issues" || head === "pull" || head === "discussions") && /^\d+$/.test(sub)) {
+      artifacts.add(`github-${head}:${owner}/${repo}#${sub}`);
+    } else if (head === "commit" && /^[0-9a-f]{7,40}$/.test(sub)) {
+      artifacts.add(`github-commit:${owner}/${repo}@${sub.slice(0, 12)}`);
+    }
+  }
+
+  HF_URL_RE.lastIndex = 0;
+  for (const m of text.matchAll(HF_URL_RE)) {
+    const s1 = cleanUrlSeg(m[1]);
+    const s2 = cleanUrlSeg(m[2]);
+    const s3 = cleanUrlSeg(m[3]);
+    const s4Head = cleanUrlSeg(m[4]).split("/")[0] ?? "";
+    if (!s1 || !s2) continue;
+    if (s1 === "papers" && /^\d{4}\.\d{4,5}$/.test(s2)) {
+      artifacts.add(`arxiv:${s2}`);
+      continue;
+    }
+    if (s1 === "datasets" && s3 && !HF_SUBRESOURCE_HEADS.has(s3) && !HF_SUBRESOURCE_HEADS.has(s4Head)) {
+      artifacts.add(`hf-dataset:${s2}/${s3}`);
+      continue;
+    }
+    if (s1 === "spaces" && s3 && !HF_SUBRESOURCE_HEADS.has(s3) && !HF_SUBRESOURCE_HEADS.has(s4Head)) {
+      artifacts.add(`hf-space:${s2}/${s3}`);
+      continue;
+    }
+    if (HF_NON_MODEL_PREFIXES.has(s1)) continue;
+    if (s3 && HF_SUBRESOURCE_HEADS.has(s3)) continue;
+    artifacts.add(`hf:${s1}/${s2}`);
+  }
+
+  return artifacts;
+}
 
 const STOPWORDS_EN = new Set([
   "the", "and", "for", "with", "that", "this", "from", "are", "was", "were", "has", "have", "had",
@@ -131,8 +220,6 @@ const GENERIC_SUBJECT_WORDS = new Set([
   "报道", "普通报道", "帖子", "文章", "快讯", "新闻", "消息", "动态", "评测", "分析", "内容", "媒体", "官方", "作者",
 ]);
 
-const EDITION_COMPAT_SUFFIXES = new Set(["instruct", "preview", "thinking", "coder", "vision"]);
-
 const familyReCache = new WeakMap<IndustryGroupingPack, RegExp | null>();
 const researchOrgReCache = new WeakMap<IndustryGroupingPack, ReadonlyArray<readonly [string, RegExp]>>();
 
@@ -144,7 +231,7 @@ function productVersionRegex(pack: IndustryGroupingPack): RegExp | null {
   }
   const alts = pack.productFamilies.join("|");
   const re = new RegExp(
-    `(?<![a-z0-9])(${alts})[\\s\\-_]*?(?:v)?(\\d+(?:\\.\\d+)*(?:-(?:\\d{4}|[a-z]{4,12}))?|[mr]\\d+(?:\\.\\d+)?)(?![a-z0-9])`,
+    `(?<![a-z0-9])(${alts})[\\s\\-_]*?(?:v)?(\\d+(?:\\.\\d+)*(?:-(?:\\d{4}|[a-z]{4,12})|\\s+(?:${EDITION_TIER_ALT}))?|[mr]\\d+(?:\\.\\d+)?)(?![a-z0-9])`,
     "gi",
   );
   familyReCache.set(pack, re);
@@ -214,7 +301,7 @@ function extractProductVersions(
     re.lastIndex = 0;
     for (const m of text.matchAll(re)) {
       const fam = normFamily(m[1]!, pack);
-      const ver = m[2]!.toLowerCase().trim();
+      const ver = m[2]!.toLowerCase().trim().replace(/\s+/g, "-");
       // Never treat bare 4-digit calendar years (e.g. "Product 2026") as product version numbers.
       if (/^(?:19|20)\d{2}$/.test(ver)) continue;
       if (ambiguous.has(fam) && (ver === "1" || ver === "2" || ver === "3") && !hasAnyEntity) continue;
@@ -227,7 +314,7 @@ function extractProductVersions(
   if (text) {
     STANDALONE_VER_RE.lastIndex = 0;
     for (const m of text.matchAll(STANDALONE_VER_RE)) {
-      const val = (m[1] ?? m[2] ?? "").toLowerCase();
+      const val = (m[1] ?? m[2] ?? "").toLowerCase().trim().replace(/\s+/g, "-");
       if (val) standalone.add(val);
     }
   }
@@ -428,23 +515,30 @@ export function extractSignature(item: SignatureInput, pack: IndustryGroupingPac
   }
 
   let isRoundup = item.scope === "composite" || GENERIC_ROUNDUP_RE.test(titleNoUrl);
-  const slashCount = (titleNoUrl.match(/\//g) ?? []).length;
+  // Count roundup delimiters per language track via Math.max: prevents bilingual concatenation double-counting (1+1=2)
+  // while preserving roundup separators present only in the original title when translated into Chinese.
+  const origNoUrl = titleOrig.replace(URL_STRIP_RE, " ");
+  const zhNoUrl = titleZh.replace(URL_STRIP_RE, " ");
+  const slashCount = Math.max((origNoUrl.match(/\//g) ?? []).length, (zhNoUrl.match(/\//g) ?? []).length);
   if (slashCount >= 2 && entities.size >= 3 && adapterSeries.size === 0) isRoundup = true;
-  const semiCount = (titleNoUrl.match(/；/g) ?? []).length;
-  if (semiCount >= 2 || (entities.size >= 4 && /announce|updates|launches|盘点|汇总|评测结果|基准测试/i.test(titleNoUrl))) {
+  const semiCount = Math.max(
+    origNoUrl.length <= 120 ? (origNoUrl.match(/；/g) ?? []).length : 0,
+    (zhNoUrl.match(/；/g) ?? []).length,
+  );
+  if (
+    semiCount >= 2
+    || (
+      entities.size >= 4
+      && /announce|updates|launches|盘点|汇总|评测结果|基准测试/i.test(titleNoUrl)
+      && !JOINT_AGREEMENT_RE.test(titleNoUrl)
+    )
+  ) {
     isRoundup = true;
   }
 
   const action = classifyAction(item, titleNoUrl, isRoundup);
 
-  const artifacts = new Set<string>();
-  const artText = `${url} ${item.bodyHead ?? ""}`;
-  for (const [kind, re] of URL_ARTIFACT_RES) {
-    re.lastIndex = 0;
-    for (const m of artText.matchAll(re)) {
-      artifacts.add(`${kind}:${m[1]!.toLowerCase().replace(/\/+$/, "")}`);
-    }
-  }
+  const artifacts = extractArtifacts(`${url} ${item.bodyHead ?? ""}`);
 
   const tweetRefs = new Set<string>();
   if (item.xPost?.tweetId) tweetRefs.add(String(item.xPost.tweetId));
@@ -524,8 +618,16 @@ function verCompatible(v1: string, v2: string, dtDays: number | null): boolean {
   const n2 = v2.replace(/\.0+$/, "");
   if (n1 === n2) return true;
   for (const [short, full] of [[n1, n2], [n2, n1]] as const) {
-    if (/^\d+$/.test(short) && full.startsWith(`${short}-`) && /^\d{4}$/.test(full.slice(short.length + 1)) && (dtDays === null || dtDays <= 10.0)) {
-      return true;
+    if (full.startsWith(`${short}-`)) {
+      const suf = full.slice(short.length + 1);
+      if (/^\d+$/.test(short) && /^\d{4}$/.test(suf) && (dtDays === null || dtDays <= 10.0)) {
+        return true;
+      }
+      // Space-vs-hyphen tier notation (e.g. "V4.1 Flash" -> "4.1" vs "V4.1-Flash" -> "4.1-flash",
+      // or "V2.6" series vs "V2.6-Pro"); distinct tier suffixes ("4.1-pro" vs "4.1-flash") still conflict.
+      if (/^\d+(?:\.\d+)*$/.test(short) && EDITION_COMPAT_SUFFIXES.has(suf)) {
+        return true;
+      }
     }
   }
   return false;
@@ -635,7 +737,7 @@ export function hardConflictCheck(sa: CanonicalSignature, sb: CanonicalSignature
   const aa = sa.action;
   const ab = sb.action;
   if ((aa === "MARKET") !== (ab === "MARKET")) {
-    return { level: "HARD_D", reason: `market_vs_event:${aa}_vs_${ab}` };
+    return { level: "DIFF_OCC", reason: `market_vs_event:${aa}_vs_${ab}` };
   }
 
   // Distinct single-entity subjects with zero entity/artifact/proper-noun overlap and <2 shared English title words
@@ -672,7 +774,7 @@ export function hardConflictCheck(sa: CanonicalSignature, sb: CanonicalSignature
       && hasRawSubj
     ) {
       if (sharedObjPv) return { level: "DIFF_OCC", reason: "ecosystem_launch_same_obj" };
-      return { level: "HARD_D", reason: "distinct_launch_subject" };
+      return { level: "DIFF_OCC", reason: "distinct_launch_subject" };
     }
     const sharedPv = hasSharedSpecificSlot(sa, sb, ["PV:"]);
     if (
@@ -681,7 +783,7 @@ export function hardConflictCheck(sa: CanonicalSignature, sb: CanonicalSignature
       && !setsIntersect(sa.factObjTokens, sb.factObjTokens)
       && !sharedPv && !sharedAdapter
     ) {
-      return { level: "HARD_D", reason: "disjoint_fact_object" };
+      return { level: "DIFF_OCC", reason: "disjoint_fact_object" };
     }
   }
 

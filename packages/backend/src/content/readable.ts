@@ -6,7 +6,7 @@ import { stripTags } from "../lib/text.ts";
 import { isVideoPageUrl } from "../lib/video-url.ts";
 import { articleUtcOffset, readPublicationDate, type PublicationDate } from "../sources/dates.ts";
 import type { SourceRow } from "../sources/types.ts";
-import { sanitizeBody, trimTrailingChrome } from "./sanitize.ts";
+import { sanitizeBody, srcsetCandidates, trimTrailingChrome, widestCandidate } from "./sanitize.ts";
 import { declaredCover, hasPicture, type Cover } from "./cover.ts";
 
 export interface ExtractedBody {
@@ -441,7 +441,7 @@ function addressesIn(el: El, names: string[]): string[] {
   return images.flatMap((img) => names.flatMap((name) => {
     const value = img.getAttribute(name)?.trim() ?? "";
     // A data: URI holds commas of its own; only a srcset lists addresses separated by them.
-    return name.endsWith("srcset") ? value.split(",").map((entry: string) => entry.trim().split(/\s+/)[0] ?? "") : [value];
+    return name.endsWith("srcset") ? srcsetCandidates(value).map((c) => c.url) : [value];
   })).filter((address) => address && !/^data:/i.test(address));
 }
 /** Every address an image shows, or loads once a script runs. */
@@ -473,12 +473,13 @@ function repairedAddress(img: El): string | null {
 
 /**
  * The addresses a stored body keeps for an image: the lazy address sanitizeBody puts in src (data-src,
- * data-original), its src, or the one Readability's lazy-image repair gives it. A srcset is not kept.
+ * data-original, the widest of data-srcset), its src, or the one Readability's lazy-image repair gives it.
+ * A srcset is not kept.
  */
 function keptAddresses(el: El): string[] {
   const img = el.localName === "img" ? el : el.querySelector("img");
   if (!img) return [];
-  const kept = addressesIn(img, ["data-src", "data-original", "src"]);
+  const kept = [...addressesIn(img, ["data-src", "data-original"]), widestCandidate(img.getAttribute("data-srcset") ?? undefined), ...addressesIn(img, ["src"])].filter(Boolean);
   if (kept.length) return kept;
   const repaired = repairedAddress(img);
   return repaired ? [repaired] : [];

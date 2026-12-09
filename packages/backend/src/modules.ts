@@ -175,6 +175,8 @@ export interface SourceUse {
    * already gave whether fetching the article page or X Article is worth the cost. Omit to read every post whole.
    */
   needsBody?: (post: SourceBodyCheck) => boolean;
+  /** Optional source config keys owned by this module (validated in `sources/config-keys.ts` across all source kinds). */
+  configKeys?: Record<string, (value: unknown) => boolean>;
 }
 
 /** Input for a module's deterministic pre-model feedback guard (operations/feedback.ts). */
@@ -347,6 +349,7 @@ export function installModules(modules: readonly ServerModule[]): void {
   assertUniqueKeys("model step", modules.flatMap((m) => Object.keys(m.models ?? {}).map((k) => [k, m.name] as const)));
   assertUniqueKeys("provider", modules.flatMap((m) => Object.keys(m.providers ?? {}).map((k) => [k, m.name] as const)));
   assertUniqueKeys("source use", modules.flatMap((m) => Object.keys(m.sourceUses ?? {}).map((k) => [k, m.name] as const)));
+  assertUniqueKeys("source config key", modules.flatMap((m) => Object.values(m.sourceUses ?? {}).flatMap((u) => Object.keys(u.configKeys ?? {}).map((k) => [k, m.name] as const))));
   assertUniqueKeys("source kind", modules.flatMap((m) => Object.keys(m.sourceKinds ?? {}).map((k) => [k, m.name] as const)));
   assertUniqueKeys("schedule", modules.flatMap((m) => (m.schedules ?? []).map((s) => [s.name, m.name] as const)));
   assertUniqueKeys("queue", modules.flatMap((m) => (m.queues ?? []).map((q) => [q.name, m.name] as const)));

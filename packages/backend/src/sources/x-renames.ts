@@ -42,7 +42,11 @@ export async function followXRenames(opts: { now?: number; pauseMs?: number } = 
     SELECT s.id, s.name, s.config->>'query' AS query, s.config->>'xUserId' AS x_user_id, a.tweet_ids
     FROM sources s CROSS JOIN LATERAL (
       SELECT array_agg(tweet_id ORDER BY discovered_at DESC, published_at DESC NULLS LAST) AS tweet_ids, max(discovered_at) AS discovered_at FROM (
-        SELECT x_post->>'tweetId' AS tweet_id, discovered_at, published_at FROM articles WHERE source_id = s.id AND x_post ? 'tweetId'
+        SELECT coalesce(
+          x_post->>'tweetId',
+          CASE WHEN starts_with(identity_key, 'x:') THEN substring(identity_key FROM 3) END
+        ) AS tweet_id, discovered_at, published_at
+        FROM articles WHERE source_id = s.id AND (x_post ? 'tweetId' OR starts_with(identity_key, 'x:'))
         ORDER BY discovered_at DESC, published_at DESC NULLS LAST LIMIT 3) newest) a
     WHERE s.enabled AND s.kind = 'x_search' AND s.config->>'query' ~* ${X_HANDLE.source} AND a.discovered_at < ${new Date(now - QUIET_AFTER_MS)}
     ORDER BY s.id`;

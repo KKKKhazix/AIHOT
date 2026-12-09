@@ -318,6 +318,80 @@ test("a report from a page a module takes itself stays out of the chat; its scre
   }
 });
 
+test("a module's feedbackGuard protects valid reports from model auto-drop, settles clear spam at zero model cost, and defers ambiguous ones", async () => {
+  pointModels(MODEL_URL, ["qwen3.7-flash"]);
+  const previousModelCalls = process.env.MODEL_CALLS_ENABLED;
+  process.env.MODEL_CALLS_ENABLED = "true";
+  installModules([defineServerModule({
+    name: "deals",
+    feedbackPages: ["/deals"],
+    feedbackGuard: ({ content, hasScreenshot }) => {
+      if (hasScreenshot || /免费|额度/.test(content)) return { action: "keep" };
+      if (/^test$|ref=/.test(content.trim())) return { action: "spam", reason: "自动识别为无效推广" };
+      return null;
+    },
+  })]);
+  try {
+    const queue = async (content: string, pageUrl: string | null, screenshot = false) => {
+      delete process.env.FEISHU_INTERNAL_ENABLED;
+      const { id } = await submitFeedback({
+        content,
+        pageUrl,
+        ...(screenshot ? { screenshot: { mime: "image/png", data: await sharp({ create: { width: 4, height: 4, channels: 3, background: { r: ++n % 255, g: 50, b: 90 } } }).png().toBuffer() } } : {}),
+        ip: `198.51.100.${180 + (++n % 60)}`,
+        userAgent: "Firefox",
+      });
+      process.env.FEISHU_INTERNAL_ENABLED = "true";
+      await olderBy(id, "10 minutes");
+      return id;
+    };
+    const rowOf = async (id: number) =>
+      (await sql<{ status: string; kind: string | null; note: string | null; forward_error: string | null; screenshot_key: string | null }[]>`
+        SELECT status, kind, note, forward_error, screenshot_key FROM feedback WHERE id = ${id}`)[0]!;
+
+    // Even when the model would falsely mark everything as noise, protected reports survive without calling the model.
+    model.noise = true;
+    const keptText = await queue(`新平台免费送额度 ${T}`, "/deals");
+    const keptShot = await queue(`111 ${T}`, "/deals", true);
+    const autoSpam = await queue(`https://example.test/signup?ref=spam-${T}`, "/deals");
+    await forwardPendingFeedback();
+    const skippedReceipts = await sql<{ subject: string }[]>`
+      SELECT subject FROM receipts WHERE purpose = 'judge_feedback'
+        AND subject IN (${`feedback:${keptText}`}, ${`feedback:${keptShot}`}, ${`feedback:${autoSpam}`})`;
+    assert.deepEqual([...skippedReceipts], [], "deterministic keep and spam verdicts skip the noise model entirely");
+
+    const rKeptText = await rowOf(keptText);
+    assert.deepEqual([rKeptText.status, rKeptText.forward_error], ["new", null], "protected text stays open");
+    const rKeptShot = await rowOf(keptShot);
+    assert.deepEqual([rKeptShot.status, rKeptShot.forward_error, rKeptShot.screenshot_key], ["new", null, `feishu:img_${T}`], "protected screenshot uploads and stays open");
+    const rSpam = await rowOf(autoSpam);
+    assert.deepEqual([rSpam.status, rSpam.kind, rSpam.forward_error], ["spam", "other", null], "unambiguous spam settles automatically");
+    assert.match(rSpam.note!, /自动识别为无效推广/);
+    const [logged] = await sql<{ actor: string; reason: string }[]>`SELECT actor, reason FROM audit_log WHERE subject = ${`feedback:${autoSpam}`} AND action = 'feedback.update'`;
+    assert.deepEqual({ ...logged }, { actor: "feedback-auto", reason: "自动识别为无效推广" });
+
+    // Ambiguous report on /deals falls through to the noise model as before.
+    const ambiguous = await queue(`看不出是什么 ${T}`, "/deals");
+    await forwardPendingFeedback();
+    const ambiguousReceipts = await sql<{ status: string }[]>`
+      SELECT status FROM receipts WHERE purpose = 'judge_feedback' AND subject = ${`feedback:${ambiguous}`}`;
+    assert.deepEqual(ambiguousReceipts.map((r) => r.status), ["completed"], "null verdict falls through to the model");
+    assert.equal((await rowOf(ambiguous)).status, "spam");
+    assert.match((await rowOf(ambiguous)).note!, /模型判断没有内容/);
+
+    // Other pages are unaffected by /deals's guard.
+    const elsewhere = await queue(`https://example.test/signup?ref=other-${T}`, "/other");
+    model.noise = false;
+    await forwardPendingFeedback();
+    assert.equal((await rowOf(elsewhere)).status, "new");
+    assert.ok(sentFor(elsewhere));
+  } finally {
+    installModules([]);
+    if (previousModelCalls === undefined) delete process.env.MODEL_CALLS_ENABLED;
+    else process.env.MODEL_CALLS_ENABLED = previousModelCalls;
+  }
+});
+
 /** Handles one feedback as the admin would: against the version it was read at. */
 async function handle(id: number, change: { status?: string; kind?: string | null; idea?: string | null; note?: string | null }) {
   const [row] = (await listFeedback({ id })).rows;

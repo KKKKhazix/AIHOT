@@ -62,7 +62,7 @@ export interface QuietSource extends SourceHealthRow {
   quiet_days: number | null;
 }
 
-export const SOURCE_USE_NAMES: Record<string, string> = { editorial: "编辑内容", hot_signal: "热度信号" };
+export const SOURCE_USE_NAMES: Record<string, string> = { editorial: "编辑内容", hot_signal: "热度信号", isolated: "模块专用" };
 
 /** A fixable source problem. */
 export type SourceProblem = "failing" | "unstable" | "undated" | "revisions" | "details";
@@ -132,7 +132,8 @@ export async function sourceHealth(now = Date.now()) {
         OR EXISTS (SELECT 1 FROM article_discoveries history WHERE history.source_id = s.id)) AS ever_output
     FROM sources s LEFT JOIN runs r ON r.source_id = s.id LEFT JOIN discoveries d ON d.source_id = s.id
       LEFT JOIN items a ON a.source_id = s.id LEFT JOIN repeated e ON e.source_id = s.id
-    WHERE s.enabled AND s.kind NOT IN ('external','mp_account') AND s.participation_mode IN ('editorial','hot_signal')
+    WHERE s.enabled AND s.kind NOT IN ('external','mp_account')
+      AND (s.participation_mode IN ('editorial','hot_signal') OR (s.participation_mode = 'isolated' AND cardinality(s.uses) > 0))
     ORDER BY s.name,s.id`;
   // Quiet is the old seven-day signal, kept as the trigger. Whether it is late is now read from the
   // source itself: a monthly blog is quiet for a month between posts without being broken, and a

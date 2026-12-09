@@ -4,7 +4,7 @@
 // source (its publisher), so a module looks in article_discoveries too, and reads a post once its text is
 // settled (content/materials.ts textSettled).
 import { z } from "zod";
-import { serverModules, type SourceUse } from "../modules.ts";
+import { serverModules, type SourceBodyCheck, type SourceUse } from "../modules.ts";
 
 /** Every declared use by name; the first module to declare a name keeps it. */
 export function sourceUses(): Record<string, SourceUse> {
@@ -20,6 +20,30 @@ export function useLabels(): Record<string, string> {
 
 /** Whether a source's posts are wanted whole, not only as the feed gives them: the news judges an editorial source's, a module reads a used one's. */
 export const readsWhole = (s: { participation_mode: string; uses: readonly string[] }) => s.participation_mode === "editorial" || s.uses.length > 0;
+
+/** Whether any of a source's declared uses asks for unfiltered, real-time X reads on hot_signal accounts. */
+export function wantsUnfilteredX(uses: readonly string[]): boolean {
+  const declared = sourceUses();
+  return uses.some((u) => declared[u]?.unfilteredX === true);
+}
+
+/**
+ * Whether this specific post needs remote full-body extraction: always for editorial sources, never for
+ * unused non-editorial sources, and for module-used non-editorial sources only when at least one use either
+ * defines no pre-filter or says the post may matter.
+ */
+export function readsWholePost(
+  s: { participation_mode: string; uses: readonly string[] },
+  post: SourceBodyCheck,
+): boolean {
+  if (s.participation_mode === "editorial") return true;
+  if (s.uses.length === 0) return false;
+  const declared = sourceUses();
+  return s.uses.some((u) => {
+    const check = declared[u]?.needsBody;
+    return !check || check(post);
+  });
+}
 
 /** Whether a source is configured to fetch each article's own page body (not just feed excerpts). */
 export function sourceFetchesBody(kind: string, config: Record<string, unknown> | null | undefined): boolean {

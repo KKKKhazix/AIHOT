@@ -2,7 +2,6 @@ import { useEffect, useRef } from "react";
 import { useLocation } from "react-router";
 import { IntentLink } from "../ui/IntentLink";
 import { useContainedScroll } from "../ui/Page";
-import { ENGLISH } from "@aihot/contracts/english";
 import { SITE } from "@aihot/site";
 import { RingMark, Wordmark } from "@aihot/site/brand/Logo.tsx";
 import { useHydrated } from "../../lib/hydration";
@@ -10,11 +9,10 @@ import { getReadIds, setChangelogSeen, useChangelogSeen } from "../../lib/local-
 import { activeSidebarItem, rail, railIsActive, sidebar, type NavItem } from "./nav";
 import { useScreen } from "./screens";
 import { MoreMenu } from "./MoreMenu";
-import { dismissEnglishHint } from "./EnglishHint";
 import { Filings } from "./Filings";
 import { IconGithub } from "../icons";
 import { Link } from "../../lib/link";
-import { pagePath, useLocale, useT, zh } from "../../lib/i18n";
+import { pagePath, useLocale, useT } from "../../lib/i18n";
 
 /**
  * True while the changelog has an entry newer than the one this reader last opened. A first visit (nothing read in
@@ -152,17 +150,6 @@ export function Sidebar({ changelogVersion }: { changelogVersion: string | null 
           </div>
           {/* Centred under the buttons; the full width keeps the longer public-security number on one line. */}
           <div className="-mx-1 flex flex-col items-center gap-1.5">
-            {ENGLISH && (
-              <a
-                href={locale === "en" ? "/" : "/en"}
-                lang={locale === "en" ? SITE.locale : "en"}
-                hrefLang={locale === "en" ? SITE.locale : "en"}
-                onClick={locale === "en" ? dismissEnglishHint : undefined}
-                className="whitespace-nowrap text-ui-micro-6 leading-[1.3] text-ink-4 transition-colors hover:text-ink-2"
-              >
-                {locale === "en" ? zh("中文版") : "English"}
-              </a>
-            )}
             {SITE.poweredBy && (
               <a href={SITE.poweredBy.url} target="_blank" rel="noopener" className="whitespace-nowrap text-ui-micro-6 leading-[1.3] text-ink-4 hover:text-ink-3">
                 {t(<>由 {SITE.poweredBy.name} 驱动</>, <>Powered by {SITE.poweredBy.name}</>)}

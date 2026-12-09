@@ -333,12 +333,6 @@ export default function HotPage() {
           </p>
         )}
       </header>
-      <div className="mb-4 flex items-center justify-between gap-3 text-ui-caption-lg text-ink-4">
-        <span>{t("只看 48 小时内最热的事件；完整历史见事件档案。", "Showing the hottest stories of the last 48 hours.")}</span>
-        <IntentLink viewTransition to="/stories" className="shrink-0 font-medium text-accent hover:underline">
-          {t("全部事件档案 →", "All stories archive →")}
-        </IntentLink>
-      </div>
 
       {!lead ? (
         <div className="card rounded-sheet">

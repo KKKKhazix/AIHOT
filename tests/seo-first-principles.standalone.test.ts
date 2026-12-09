@@ -350,9 +350,8 @@ test("Gate 4: JSON-LD, H1 hygiene and metadata uniqueness hold across home, dail
   // Story emits NewsArticle when summary exists even without a digest.
   assert.ok(structured($story).some((n) => n["@type"] === "NewsArticle"), "indexable story with summary must emit NewsArticle");
 
-  // Homepage has descriptive H1 (>2 chars) and clean h1 -> h2 -> h3 hierarchy.
-  const h1Text = $home("h1").text().trim();
-  assert.ok(h1Text.length >= 4 && h1Text !== "精选", `homepage h1 must be descriptive (got "${h1Text}")`);
+  // Homepage keeps its original H1 and clean h1 -> h2 -> h3 hierarchy.
+  assert.equal($home("h1").text().trim(), "精选", "homepage h1 keeps original copy");
   assert.ok($home("main h2").length >= 1, "homepage timeline must render h2 day headings");
   assert.ok($home("main h3").length >= 1, "homepage cards must render h3 headings under h2");
 
@@ -367,7 +366,7 @@ test("Gate 4: JSON-LD, H1 hygiene and metadata uniqueness hold across home, dail
     assert.equal($enDaily("h1 svg").length, 0, "/en/daily h1 must not embed SVG nameplate text");
     assert.ok(!/AI DAILY|\)[A-Za-z]/.test(enDailyH1), `/en/daily h1 must not concatenate SVG nameplate text (got "${enDailyH1}")`);
     assert.equal(structured($enDaily).find((n) => n["@type"] === "NewsArticle"), undefined, "/en/daily must not duplicate dated NewsArticle");
-    assert.ok($enHome("h1").text().trim().length >= 8, "EN homepage h1 must be descriptive");
+    assert.equal($enHome("h1").text().trim(), "Top Picks", "EN homepage h1 keeps original copy");
     const enTopicDesc = $enTopic('meta[name="description"]').attr("content") ?? "";
     assert.ok(enTopicDesc.includes("OpenAI launches o4 reasoning"), `EN topic meta description must include translated headline (got "${enTopicDesc}")`);
   }
@@ -465,13 +464,11 @@ test("Gate 6: crawlers see identical SSR main content, withdrawn items cache 410
   await rotated.text();
 });
 
-// Gate 7: SSR link-graph reachability & public trailing-slash/uppercase canonicalization.
-test("Gate 7: /en is Depth 1 in SSR HTML, utility links are nofollow, and trailing-slash/case routes 301 cleanly", async () => {
+// Gate 7: utility links are nofollow, sidebar stays clean, and trailing-slash/case routes 301 cleanly.
+test("Gate 7: utility links are nofollow, sidebar omits unsolicited language footer link, and trailing-slash/case routes 301 cleanly", async () => {
   const $zhHome = cheerio.load(await (await fetch(`${web.origin}/`)).text());
   if (ENGLISH) {
-    assert.ok($zhHome('a[href="/en"]').length >= 1, "/ must include an SSR <a href=\"/en\"> link at Depth 1");
-    const $enHome = cheerio.load(await (await fetch(`${web.origin}/en`)).text());
-    assert.ok($enHome('a[href="/"]').length >= 1, "/en must include an SSR <a href=\"/\"> link back to primary edition");
+    assert.equal($zhHome('aside a[href="/en"]').length, 0, "sidebar footer must not inject visible English link");
   }
   for (const utility of ["/starred", "/feedback"]) {
     const links = $zhHome(`aside a[href="${utility}"]`);

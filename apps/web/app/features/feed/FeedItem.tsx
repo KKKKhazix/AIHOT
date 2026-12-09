@@ -8,7 +8,7 @@ import { IntentLink } from "../../components/ui/IntentLink";
 import type { GroupInfo, GroupReport, FeedItemSummary, TimelineFilters } from "@aihot/contracts/site";
 import { categoryLabel, displayTagIn } from "@aihot/contracts/taxonomy";
 import { ITEM_COPY } from "@aihot/site";
-import { ENGLISH, needsEnglish } from "@aihot/contracts/english";
+import { ENGLISH } from "@aihot/contracts/english";
 import { SameEventBadge, SelectedBadge } from "../../components/ui/Badge";
 import { ScoreLabel } from "../../components/ui/Score";
 import { beijingTime } from "@aihot/contracts/time";
@@ -57,23 +57,6 @@ export const FeedItem = memo(function FeedItem({ item, group, developments, filt
         })
         .slice(0, 3)
     : [];
-  const homeTopics = !showTags && tagTopics
-    ? (() => {
-        const seen = new Set<string>();
-        const out: Array<{ slug: string; label: string }> = [];
-        for (const tag of item.tags) {
-          const slug = tagTopics[tag];
-          if (!slug || seen.has(slug)) continue;
-          const label = displayTagIn(tag, locale);
-          if (!label) continue;
-          seen.add(slug);
-          out.push({ slug, label });
-          if (out.length >= 2) break;
-        }
-        return out;
-      })()
-    : [];
-  const storyLink = item.story?.indexable && (locale !== "en" || !needsEnglish(item.story.title)) ? item.story : null;
 
   return (
     <article className="relative min-w-0 lg:card lg:card-hover lg:px-[18px] lg:pb-[14px] lg:pt-[15px]" data-item-id={item.id}>
@@ -135,26 +118,6 @@ export const FeedItem = memo(function FeedItem({ item, group, developments, filt
               #{label}
             </Link>
           ))}
-        </div>
-      )}
-
-      {!showTags && (homeTopics.length > 0 || storyLink) && (
-        <div className="relative z-10 mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-ui-caption text-ink-4">
-          {homeTopics.map(({ slug, label }) => (
-            <IntentLink key={slug} viewTransition to={`/topics/${slug}`} className="transition-colors hover:text-accent">
-              #{label}
-            </IntentLink>
-          ))}
-          {storyLink && (
-            <IntentLink
-              viewTransition
-              to={`/story/${storyLink.publicId}`}
-              className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-full border border-line-soft bg-bg-sunk/60 px-2 py-0.5 text-ink-3 transition-colors hover:border-accent/40 hover:text-accent"
-            >
-              <span className="shrink-0 text-accent">{t("事件", "Story")}</span>
-              <span className="truncate">{storyLink.title}</span>
-            </IntentLink>
-          )}
         </div>
       )}
 

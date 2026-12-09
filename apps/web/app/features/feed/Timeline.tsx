@@ -8,7 +8,6 @@ import { Collapse } from "../../components/ui/Presence";
 import { ToggleChip } from "../../components/ui/Controls";
 import type { TimelineCard, TimelineFilters, TimelineResponse } from "@aihot/contracts/site";
 import { FeedItem } from "./FeedItem";
-import { IntentLink } from "../../components/ui/IntentLink";
 import { IconChevronDown } from "../../components/icons";
 import { SITE } from "@aihot/site";
 import { RingMark } from "@aihot/site/brand/Logo.tsx";
@@ -30,7 +29,6 @@ const STAGGER_MAX = 8;
 interface ListState {
   version: 2;
   cards: TimelineCard[];
-  tagTopics?: Record<string, string>;
   nextCursor: string | null;
   dayCounts: Record<string, number>;
   collapsed: string[];
@@ -41,7 +39,7 @@ interface ListState {
 const readNow = () => new Set(getReadIds());
 
 function fromResponse(r: TimelineResponse): ListState {
-  return { version: 2, cards: r.cards, tagTopics: r.tagTopics, nextCursor: r.nextCursor, dayCounts: r.dayCounts, collapsed: [], batches: 1 };
+  return { version: 2, cards: r.cards, nextCursor: r.nextCursor, dayCounts: r.dayCounts, collapsed: [], batches: 1 };
 }
 
 /**
@@ -262,7 +260,6 @@ export function Timeline({ initial, filters }: { initial: TimelineResponse; filt
         return {
           ...prev,
           cards: [...prev.cards, ...added],
-          tagTopics: prev.tagTopics || page.tagTopics ? { ...prev.tagTopics, ...page.tagTopics } : undefined,
           nextCursor: page.nextCursor,
           dayCounts: { ...prev.dayCounts, ...page.dayCounts },
           batches: prev.batches + 1,
@@ -399,7 +396,7 @@ export function Timeline({ initial, filters }: { initial: TimelineResponse; filt
                     const delay = fresh ? Math.min(order++, STAGGER_MAX) * STAGGER_MS : 0;
                     return (
                       <TimelineSlot key={c.key} dataKey={c.key} at={c.anchorAt} fresh={fresh} delay={delay}>
-                        <FeedItem item={c.item} group={c.group} developments={c.developments} filters={filters} tagTopics={state.tagTopics} read={readSet.has(c.item.id) && !(unreadOnly && unreadMember(c))} onOpen={markRead} at={c.anchorAt} />
+                        <FeedItem item={c.item} group={c.group} developments={c.developments} filters={filters} read={readSet.has(c.item.id) && !(unreadOnly && unreadMember(c))} onOpen={markRead} at={c.anchorAt} />
                       </TimelineSlot>
                     );
                   })}
@@ -415,12 +412,12 @@ export function Timeline({ initial, filters }: { initial: TimelineResponse; filt
   );
 }
 
-/** The foot of a paged list: loading, retry, "加载更多" after a few automatic pages, or the end, plus crawlable archive links. */
+/** The foot of a paged list: loading, retry, "加载更多" after a few automatic pages, or the end. */
 function FeedEnd({ loading, error, hasMore, manual, empty, onMore }: { loading: boolean; error: boolean; hasMore: boolean; manual: boolean; empty: boolean; onMore: () => void }) {
   const t = useT();
   return (
     // One height for every state, so the page does not move as the foot turns from loading to the button or the end.
-    <div className="flex min-h-[84px] flex-col items-center justify-center gap-3 py-3">
+    <div className="flex min-h-[84px] items-center justify-center">
       {loading ? (
         <span className="anim-fade-in inline-flex items-center gap-2 text-ui-caption-lg text-ink-4">
           <RingMark className="size-4 text-accent" spinning /> {t("加载中…", "Loading…")}
@@ -438,15 +435,6 @@ function FeedEnd({ loading, error, hasMore, manual, empty, onMore }: { loading: 
       ) : (
         !empty && <span className="text-ui-caption text-ink-4">{t("已经到底了", "That's everything")}</span>
       )}
-      <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1 text-ui-caption-lg text-ink-4">
-        <IntentLink viewTransition to="/stories" className="transition-colors hover:text-accent">
-          {t("浏览全部事件档案 →", "Browse stories archive →")}
-        </IntentLink>
-        <span aria-hidden="true" className="text-line-strong">·</span>
-        <IntentLink viewTransition to="/daily/archive" className="transition-colors hover:text-accent">
-          {t("历史日报存档 →", "Daily reports archive →")}
-        </IntentLink>
-      </div>
     </div>
   );
 }

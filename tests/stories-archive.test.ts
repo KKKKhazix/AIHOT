@@ -1,12 +1,11 @@
 // DB-backed tests for the multi-source stories archive (/api/site/stories, /api/site/en/stories),
-// sitemap registration (/stories & /en/stories in pages.xml / en-pages.xml), /en/llms.txt HTTP serving,
-// and timeline indexable story + tagTopics enrichment.
+// sitemap registration (/stories & /en/stories in pages.xml / en-pages.xml), and /en/llms.txt HTTP serving.
 import { tag } from "./setup.ts";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
 import { ENGLISH, needsEnglish } from "@aihot/contracts/english";
-import type { StoriesArchiveResponse, TimelineResponse } from "@aihot/contracts/site";
+import type { StoriesArchiveResponse } from "@aihot/contracts/site";
 import { closeDb, sql } from "@aihot/backend/db";
 import { sha256 } from "@aihot/backend/lib/ids";
 import { loadStoriesArchive } from "@aihot/backend/publication/stories";
@@ -181,15 +180,4 @@ test("pages.xml and en-pages.xml register /stories and /en/stories with accurate
     const notMod = await app.inject({ method: "GET", url: "/en/llms.txt", headers: { "if-none-match": etag } });
     assert.equal(notMod.statusCode, 304);
   }
-});
-
-test("timeline enriches cards with tagTopics and indexable multi-source story links only", async () => {
-  const res = await app.inject("/api/site/timeline?limit=40");
-  assert.equal(res.statusCode, 200);
-  const body = res.json() as TimelineResponse;
-  assert.ok(body.tagTopics && body.tagTopics.Agent === "agent", "timeline must include tagTopics");
-  const multiCard = body.cards.find((c) => c.item.story?.publicId === STORY_EN_READY);
-  assert.ok(multiCard?.item.story?.indexable === true, "multi-source story card exposes indexable story ref");
-  const singleCard = body.cards.find((c) => c.item.id === `${T}-single-0`);
-  assert.equal(singleCard?.item.story, undefined, "single-source story must not attach story link on timeline card");
 });

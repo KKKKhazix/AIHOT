@@ -138,6 +138,9 @@ const STORY_OR_FULL_FEED = /^\/(?:en\/)?(?:stories(?:\/|\.data|$)|story\/|feed\/
 const STORIES_ONLY = /^\/(?:en\/)?(?:stories(?:\/|\.data|$)|story\/|sitemap)|^\/api\/(?:v1|site)\/(?:en\/)?(?:agent\/)?stories(?:\/|$)/;
 const TOPIC_PATH = /^\/(?:en\/)?topics(?:\/|\.data|$)|^\/api\/site\/(?:en\/)?topics(?:\/|$)/;
 
+/** The model leaderboard's own hide/unhide scopes for a withdrawn article or source: leaderboard exits only. */
+export const LEADERBOARD_NEWS_SCOPE = /^lb-(?:un)?hide-(?:article|source):/;
+
 /**
  * Decides whether a cached response at `pathname` (without query string) must be evicted for `scope`.
  * Unknown scopes fail closed (evict everything).
@@ -180,7 +183,7 @@ export function shouldEvictPath(pathname: string, scope: string): boolean {
   if (scope === "free-tokens") {
     return path.includes("free-tokens") || path.startsWith("/sitemap");
   }
-  if (scope === "leaderboard") {
+  if (scope === "leaderboard" || LEADERBOARD_NEWS_SCOPE.test(scope)) {
     return path.includes("leaderboard") || path.startsWith("/sitemap") || TOPIC_PATH.test(path);
   }
   return true;

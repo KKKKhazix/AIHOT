@@ -2,11 +2,11 @@
 // surfaces show in Chinese and have no English for yet, translated from that Chinese (as editors and the
 // compliance review left it), never from the originals, whose titles only lend names their spelling.
 // Background pre-translation focuses on what readers and search engines reach most: source names, selected
-// and indexable reports, multi-source indexable events (plus events carrying a selected report), the hot
-// ranking and its leading events, recent/latest issues, topics, changelog and site modules; historical
-// selected/indexable items, high-value events and older issues advance once via cursors. Cold unselected
-// items and isolated single-source stories are translated on demand (translateEnglishDemand) with strict
-// daily caps when an English reader opens them.
+// and indexable reports, the last days of 全部动态 (what /en/all, the English all-feed, v1 and MCP list), multi-source
+// indexable events (plus events carrying a selected report), the hot ranking and its leading events, recent/latest
+// issues, topics, changelog and site modules; historical selected/indexable items, high-value events and older
+// issues advance once via cursors. Older unselected items and isolated single-source stories are translated on
+// demand (translateEnglishDemand) with strict daily caps when an English reader opens them.
 // Every source reads what readers see now, as they see it, so nothing hidden or withdrawn is sent.
 // A text is its own key, so an edited one is translated again and an unchanged one never. A text the model leaves
 // out or answers unusably goes alone the next time a source still shows it; one whose request may have been billed
@@ -30,7 +30,7 @@ import { emit, serverModules } from "../modules.ts";
 import { latestHotRanking } from "../publication/hot.ts";
 import { listReports, loadReport, type ReportKind } from "../publication/reports.ts";
 import { publicSourceName } from "../publication/rules.ts";
-import { storyReportCondition } from "../publication/scope.ts";
+import { browsedCondition, storyReportCondition } from "../publication/scope.ts";
 import { loadHot, loadStoryDetail } from "../publication/stories.ts";
 import { storyOriginSummaries, storyTexts } from "../publication/story-text.ts";
 import { listTopicSummaries } from "../publication/topics.ts";
@@ -52,6 +52,8 @@ const REQUEST_MS = 90_000;
 const RECENT_DAYS = 3;
 /** High-value (selected / indexable) reports from the last week stay covered without full-table scans. */
 const RECENT_ITEM_DAYS = 7;
+/** 全部动态 lists reach back this far: edits to its items are translated again within it. */
+const POOL_DAYS = 30;
 /** Safety overlap when scanning publications by persisted updated_at watermark. */
 const UPDATED_OVERLAP_MS = 2 * 60_000;
 /** Initial updated_at lookback before a persisted watermark exists. */
@@ -100,8 +102,9 @@ const shownFact = () => sql`EXISTS (
   WHERE fa.fact_id = f.id AND fa.role <> 'mention' AND ${storyReportCondition(new Date())})`;
 
 /**
- * Recent high-value reports (last 7 days): selected items and editor-indexed items only, queried strictly via
- * partial timeline indexes (no full-table scan or SQL SHA-256).
+ * Recent reports: selected and editor-indexed items of the last 7 days, and what 全部动态 lists from the last 3 days
+ * (every list, feed, v1 and MCP exit shows them, and none asks for English on demand), queried strictly via partial
+ * timeline indexes (no full-table scan or SQL SHA-256).
  */
 async function recentTimelineItems(): Promise<Text[]> {
   const rows = await sql<{ id: string; title: string; summary: string | null; reason: string | null }[]>`
@@ -111,16 +114,17 @@ async function recentTimelineItems(): Promise<Text[]> {
       AND (
         (p.visibility = 'public' AND p.selected AND p.timeline_at > now() - make_interval(days => ${RECENT_ITEM_DAYS}))
         OR (p.visibility = 'public' AND p.indexable AND p.timeline_at > now() - make_interval(days => ${RECENT_ITEM_DAYS}))
+        OR (${browsedCondition(new Date())} AND p.timeline_at > now() - make_interval(days => ${RECENT_DAYS}))
       )
     ORDER BY p.selected DESC, p.timeline_at DESC
-    LIMIT 400`;
+    LIMIT 1200`;
   return rows.flatMap(itemTexts);
 }
 
 const ITEMS_UPDATED_CURSOR = "english.items_updated";
 
 /**
- * One ascending page of updated high-value (selected / indexable, including summary-only) reports starting from
+ * One ascending page of updated reports (selected / indexable, including summary-only, and 全部动态 of the last 30 days) starting from
  * the persisted `english.items_updated` watermark via `publications_updated_idx`. Because rows are ordered by
  * `(updated_at ASC, article_id ASC)`, edits to historical items are never evicted behind recent items and survive
  * arbitrarily long worker downtime. When paginating across >200 rows sharing a timestamp, keyset resumption
@@ -143,7 +147,7 @@ async function nextUpdatedItemsPage(fallbackSince: Date): Promise<{
     FROM publications p JOIN sources s ON s.id = p.source_id
     WHERE s.participation_mode = 'editorial'
       AND p.visibility IN ('public', 'summary-only')
-      AND (p.selected OR p.indexable)
+      AND (p.selected OR p.indexable OR (${browsedCondition(new Date())} AND p.timeline_at > now() - make_interval(days => ${POOL_DAYS})))
       AND ${resumeId !== null
         ? sql`(p.updated_at, p.article_id) > (${cursor!.value.at}::timestamptz, ${resumeId})`
         : sql`p.updated_at >= ${since}`}

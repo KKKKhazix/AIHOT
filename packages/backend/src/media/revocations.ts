@@ -4,6 +4,7 @@
 // Recording revoked upstream URL hashes here makes origin return 410 Cache-Control: no-store at once
 // and removes disk/RAM copies so withdrawn or licence-revoked media can never be re-served.
 import { sql, type Db } from "../db.ts";
+import { emit } from "../modules.ts";
 import { isNonArticleImage } from "../lib/image-url.ts";
 import { sha256 } from "../lib/ids.ts";
 import {
@@ -162,11 +163,15 @@ export async function revokeMediaUrls(
   if (unique.length === 0) return 0;
   const hashes = unique.map(mediaUrlHash);
   const expiresAt = new Date(nowMs + REVOCATION_TTL_MS);
-  const changed = await db`
+  const changed = await db<{ url_hash: string; inserted: boolean }[]>`
     INSERT INTO media_revocations (url_hash, expires_at)
     SELECT h, ${expiresAt} FROM unnest(${hashes}::text[]) AS t(h)
     ON CONFLICT (url_hash) DO UPDATE SET expires_at = GREATEST(media_revocations.expires_at, EXCLUDED.expires_at)
-    WHERE media_revocations.expires_at < EXCLUDED.expires_at`;
+    WHERE media_revocations.expires_at < EXCLUDED.expires_at
+    RETURNING url_hash, (xmax = 0) AS inserted`;
+  // Only a URL that was not revoked yet can still have live copies at the edge.
+  const inserted = new Set(changed.filter((row) => row.inserted).map((row) => row.url_hash));
+  if (inserted.size > 0) await emit("mediaRevoked", { urls: unique.filter((u) => inserted.has(mediaUrlHash(u))) }, db);
   if (changed.count > 0) {
     if (opts.notify !== false) await notifyPublicCache("media-revocations", db);
     revokedCache.invalidate();

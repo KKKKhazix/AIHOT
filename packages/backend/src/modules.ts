@@ -126,6 +126,11 @@ export interface EngineHooks {
   articleChanged: (change: { id: string; kind: "detail" | "body" | "content"; reduced?: boolean; reason: string; previousStoryIds?: number[]; extraMediaUrls?: string[] }, tx: Db) => Promise<void>;
   /** A source's articles were published again after changing its public metadata or permissions. */
   sourceRepublished: (change: { sourceId: string }) => Promise<void>;
+  /**
+   * Upstream media newly revoked at origin (media_revocations rows inserted, not just extended): their signed
+   * /api/img-proxy copies must leave the edge. Committed with the revocation, so a retried job never loses one.
+   */
+  mediaRevoked: (change: { urls: string[] }, tx: Db) => Promise<void>;
   /** A source left `editorial` participation mode inside the admin edit transaction (before async republish finishes). */
   sourceLeftEditorial: (change: { sourceId: string }, tx: Db) => Promise<void>;
   /** A report was published, or what one shows changed. */

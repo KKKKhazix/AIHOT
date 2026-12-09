@@ -165,7 +165,7 @@ export const usableCopy = sql`(c.original_of IS NULL OR EXISTS (SELECT 1 FROM pu
 
 let translations = new Map<string, { at: number; en: string | null }>();
 registerLocalCacheInvalidator(scope => {
-  if (matchesCacheScope(scope, ["lists", "reports"])) translations = new Map();
+  if (matchesCacheScope(scope, ["lists", "reports", "stories"])) translations = new Map();
   if (matchesCacheScope(scope, ["lists", "hot", "stories"])) enStoriesArchiveIndex.clear();
 });
 

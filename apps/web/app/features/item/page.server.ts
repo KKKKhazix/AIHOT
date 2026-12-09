@@ -1,7 +1,7 @@
 import { redirect } from "react-router";
 import { WAITING_ENGLISH_SECONDS } from "@aihot/contracts/english";
 import type { SiteItemDetail, StoryFollowupsResponse } from "@aihot/contracts/site";
-import { apiGet, cachedPage, loadOr404, pagePathname } from "../../lib/api.server";
+import { apiGet, cachedPage, englishDemandHeaders, loadOr404, pagePathname } from "../../lib/api.server";
 import { apiIn, localeOf, localizePath, type Locale } from "../../lib/i18n";
 import { titleCacheSeconds } from "../../lib/seo";
 import { attachServerBody } from "./ssr-body";
@@ -30,7 +30,11 @@ export async function loadItemPage(request: Request, id: string, edition: "defau
   const suffix = edition === "original" && locale === "zh" ? "/original" : "";
   const path = apiIn(`/items/${encodeURIComponent(id)}${suffix}`, locale);
   const upstream = new Headers();
-  const rawItem = await loadOr404<SiteItemDetail>(path, { responseHeaders: upstream, signal: request.signal });
+  const rawItem = await loadOr404<SiteItemDetail>(path, {
+    responseHeaders: upstream,
+    signal: request.signal,
+    headers: englishDemandHeaders(request, locale),
+  });
   const { followups: inlinedFollowups, ...detail } = rawItem;
   const followups = inlinedFollowups !== undefined
     ? inlinedFollowups

@@ -208,10 +208,11 @@ export async function itemFeed(kind: ItemFeedKind, category: PublicApiCategoryKe
         AND coalesce(p.published_at, p.discovered_at) <= ${now}`
     : sql`${seatedCondition(now)} ${publicCategoryCondition(category)}
         ${category ? sql`AND coalesce(p.published_at, p.discovered_at) >= ${new Date(now.getTime() - 7 * 86400_000)}` : sql``}`;
+  const candidateLimit = kind === "all" && lang === "en" ? ITEMS_KEPT * 6 : ITEMS_KEPT;
   const rows = await sql<FeedRow[]>`
     WITH page AS MATERIALIZED (
       SELECT p.article_id FROM publications p WHERE ${scope}
-      ORDER BY coalesce(p.published_at, p.discovered_at) DESC, p.article_id DESC LIMIT ${ITEMS_KEPT}
+      ORDER BY coalesce(p.published_at, p.discovered_at) DESC, p.article_id DESC LIMIT ${candidateLimit}
     )
     SELECT ${PUBLIC_ITEM_COLUMNS}
       ${includeContent ? sql`, p.channel, p.syndicate, a.language, a.x_post, a.x_article,
@@ -223,8 +224,11 @@ export async function itemFeed(kind: ItemFeedKind, category: PublicApiCategoryKe
       LEFT JOIN quote_translations qt ON p.channel = 'x' AND qt.tweet_id = ${quotedTweetIdSql()}` : sql``}
     ORDER BY coalesce(p.published_at, p.discovered_at) DESC, p.article_id DESC`;
   const named = rows.map((r) => ({ ...r, source_name: publicSourceName(r.source_name) }));
-  // In English, an article whose title or summary is not yet is left out.
-  const shown = lang === "en" ? (await english.inEnglish(named, feedRows)).filter((r) => !needsEnglish(r.title) && !needsEnglish(r.summary)) : named;
+  // In English, an article whose title or summary is not yet is left out; /en/feed/all.xml draws from a wider
+  // candidate slice so unselected items awaiting on-demand translation never leave the 50-item feed sparse.
+  const shown = lang === "en"
+    ? (await english.inEnglish(named, feedRows)).filter((r) => !needsEnglish(r.title) && !needsEnglish(r.summary)).slice(0, ITEMS_KEPT)
+    : named;
   const m = feedMeta(kind, lang);
   let meta = { title: m.title, description: m.description, homePath: m.homePath, selfPath: m.path, ttl: m.pollHintMinutes };
   if (category) {

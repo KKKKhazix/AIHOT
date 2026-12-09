@@ -20,6 +20,7 @@ let supervising = false;
 export interface JobData {
   "content.analyze": { articleId: string; attemptTag?: string };
   "content.extract-body": { articleId: string };
+  "content.english-demand": { kind: "item"; id: string } | { kind: "story"; storyId: number };
   "events.group": { articleId: string; signalOnly?: boolean; regroup?: boolean };
   "events.group-signal": { articleId: string; signalOnly?: boolean; regroup?: boolean };
   "events.rematch": RematchTask;
@@ -36,6 +37,7 @@ export type QueueName = keyof JobData;
 export const QUEUES = {
   analyze: "content.analyze",
   extractBody: "content.extract-body",
+  englishDemand: "content.english-demand",
   group: "events.group",
   groupSignal: "events.group-signal",
   digest: "events.digest",
@@ -84,6 +86,7 @@ export const MIN_QUEUE_DELETE_AFTER_SECONDS = 86_400;
 export const QUEUE_OPTIONS: Record<QueueName, QueueOptions> = {
   [QUEUES.analyze]: { notify: true, policy: "short", retryLimit: 4, retryDelay: 30, retryBackoff: true, expireInSeconds: 600 },
   [QUEUES.extractBody]: { notify: true, policy: "short", retryLimit: 2, retryDelay: 120, expireInSeconds: 300 },
+  [QUEUES.englishDemand]: { notify: true, policy: "short", retryLimit: 1, retryDelay: 60, expireInSeconds: 180, deleteAfterSeconds: MIN_QUEUE_DELETE_AFTER_SECONDS },
   [QUEUES.group]: { notify: true, policy: "short", retryLimit: 4, retryDelay: 20, retryBackoff: true, expireInSeconds: 600 },
   [QUEUES.groupSignal]: { notify: true, policy: "short", retryLimit: 4, retryDelay: 20, retryBackoff: true, expireInSeconds: 600 },
   [QUEUES.rematch]: { notify: true, retryLimit: 2, retryDelay: 30, expireInSeconds: 600, deleteAfterSeconds: MIN_QUEUE_DELETE_AFTER_SECONDS },

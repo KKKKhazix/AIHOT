@@ -1,8 +1,12 @@
-// English for the English edition (publication/english.ts): every few minutes, what the site shows in Chinese and
-// has no English for yet, translated from that Chinese (as editors and the compliance review left it), never from
-// the originals, whose titles only lend names their spelling. Newest first: the last days' reports and events, the
-// hot ranking and its leading events, the latest issues, topics and source names; then, as time allows, the rest
-// readers reach (every selected report, 30 days of 全部动态, the reports of every event, older events and issues).
+// English for the English edition (publication/english.ts): every few minutes, what the high-value public
+// surfaces show in Chinese and have no English for yet, translated from that Chinese (as editors and the
+// compliance review left it), never from the originals, whose titles only lend names their spelling.
+// Background pre-translation focuses on what readers and search engines reach most: source names, selected
+// and indexable reports, multi-source indexable events (plus events carrying a selected report), the hot
+// ranking and its leading events, recent/latest issues, topics, changelog and site modules; historical
+// selected/indexable items, high-value events and older issues advance once via cursors. Cold unselected
+// items and isolated single-source stories are translated on demand (translateEnglishDemand) with strict
+// daily caps when an English reader opens them.
 // Every source reads what readers see now, as they see it, so nothing hidden or withdrawn is sent.
 // A text is its own key, so an edited one is translated again and an unchanged one never. A text the model leaves
 // out or answers unusably goes alone the next time a source still shows it; one whose request may have been billed
@@ -11,7 +15,11 @@
 import { forEachConcurrent } from "../lib/http-fetch.ts";
 import { z } from "zod";
 import { ENGLISH } from "@aihot/contracts/english";
+import { STORY_INDEX_MIN_SOURCES } from "@aihot/contracts/site";
+import { beijingDate } from "@aihot/contracts/time";
+import { modelCallsEnabled } from "../config.ts";
 import { sql, type Db } from "../db.ts";
+import { notifyPublicCache } from "../lib/cache-notify.ts";
 import { chatJson } from "../providers/llm.ts";
 import { completeReceipt, failedReceiptId, failureKind, stopsBatchRun } from "../providers/receipts.ts";
 import { shutdownSignal } from "../lib/shutdown.ts";
@@ -24,7 +32,7 @@ import { listReports, loadReport, type ReportKind } from "../publication/reports
 import { publicSourceName } from "../publication/rules.ts";
 import { storyReportCondition } from "../publication/scope.ts";
 import { loadHot, loadStoryDetail } from "../publication/stories.ts";
-import { storyTexts } from "../publication/story-text.ts";
+import { storyOriginSummaries, storyTexts } from "../publication/story-text.ts";
 import { listTopicSummaries } from "../publication/topics.ts";
 import { modelFor } from "./models.ts";
 import { promptText, promptVersion } from "./prompts.ts";
@@ -40,12 +48,23 @@ const BATCH_TEXTS = 24;
 const MAX_FAILURES = 3;
 /** A request's longest wait: a run starts none it could not finish within its budget. */
 const REQUEST_MS = 90_000;
-/** Reports found in the last days are translated first, whatever list they are in. */
+/** High-value events changed in the last days are checked every active run. */
 const RECENT_DAYS = 3;
-/** 全部动态 as far back as readers page through it. */
-const POOL_DAYS = 30;
+/** High-value (selected / indexable) reports from the last week stay covered without full-table scans. */
+const RECENT_ITEM_DAYS = 7;
+/** Safety overlap when scanning publications by persisted updated_at watermark. */
+const UPDATED_OVERLAP_MS = 2 * 60_000;
+/** Initial updated_at lookback before a persisted watermark exists. */
+const INITIAL_UPDATED_WINDOW_MS = 24 * 3600_000;
+const UPDATED_ITEMS_STEP = 200;
 /** The leading events of the hot ranking, whose pages readers open most. */
 const HOT_STORIES = 10;
+/** Recent daily issues (last week) plus latest weekly and monthly issues are always kept fresh. */
+const RECENT_ISSUES: Record<ReportKind, number> = { daily: 7, weekly: 1, monthly: 1 };
+/** On-demand cold page translation hard guardrails (persisted per Beijing day in settings). */
+const DEMAND_BUDGET_KEY = "english.demand_budget";
+export const ENGLISH_DEMAND_DAILY_CALL_LIMIT = 60;
+const MAX_DEMAND_TEXTS = 16;
 
 const Output = z.object({ t: z.array(z.object({ id: z.number().int(), en: z.string() })) });
 
@@ -60,10 +79,6 @@ interface Text extends WantedText {
  */
 const NOT_DUE: ReturnType<typeof sql> = sql`((c.en IS NOT NULL AND ${usableCopy}) OR c.failures >= ${MAX_FAILURES}
   OR EXISTS (SELECT 1 FROM receipts r WHERE r.id = c.held_by AND r.status = 'unknown'))`;
-
-/** A text shown in Chinese that is due: never tried, or failed and due again. */
-const missing = (text: ReturnType<typeof sql>) => sql`(${text} ~ ${HAN} AND NOT EXISTS (
-  SELECT 1 FROM english_copy c WHERE c.zh_hash = encode(sha256(convert_to(${text}, 'UTF8')), 'hex') AND ${NOT_DUE}))`;
 
 const fromWanted = (wanted: Map<string, Wanted>): Text[] => [...wanted].map(([zh, w]) => ({ zh, kind: w.kind, item: w.item }));
 
@@ -84,19 +99,62 @@ const shownFact = () => sql`EXISTS (
   SELECT 1 FROM fact_articles fa JOIN publications p ON p.article_id = fa.article_id JOIN sources s ON s.id = p.source_id
   WHERE fa.fact_id = f.id AND fa.role <> 'mention' AND ${storyReportCondition(new Date())})`;
 
-async function items(window: "recent" | "reachable", limit: number): Promise<Text[]> {
-  const scope = window === "recent"
-    ? sql`p.discovered_at > now() - make_interval(days => ${RECENT_DAYS})`
-    : sql`(p.selected OR (p.eligible AND p.discovered_at > now() - make_interval(days => ${POOL_DAYS}))
-        OR EXISTS (SELECT 1 FROM fact_articles fa JOIN facts f ON f.id = fa.fact_id JOIN stories st ON st.id = f.story_id AND st.merged_into IS NULL
-                   WHERE fa.article_id = p.article_id AND fa.role <> 'mention'))`;
+/**
+ * Recent high-value reports (last 7 days): selected items and editor-indexed items only, queried strictly via
+ * partial timeline indexes (no full-table scan or SQL SHA-256).
+ */
+async function recentTimelineItems(): Promise<Text[]> {
   const rows = await sql<{ id: string; title: string; summary: string | null; reason: string | null }[]>`
     SELECT p.article_id AS id, p.title, p.summary, ${SHOWN_REASON} AS reason
     FROM publications p JOIN sources s ON s.id = p.source_id
-    WHERE p.visibility IN ('public', 'summary-only') AND s.participation_mode = 'editorial' AND ${scope}
-      AND (${missing(sql`p.title`)} OR ${missing(sql`p.summary`)} OR ${missing(SHOWN_REASON)})
-    ORDER BY p.selected DESC, p.discovered_at DESC LIMIT ${limit}`;
+    WHERE s.participation_mode = 'editorial'
+      AND (
+        (p.visibility = 'public' AND p.selected AND p.timeline_at > now() - make_interval(days => ${RECENT_ITEM_DAYS}))
+        OR (p.visibility = 'public' AND p.indexable AND p.timeline_at > now() - make_interval(days => ${RECENT_ITEM_DAYS}))
+      )
+    ORDER BY p.selected DESC, p.timeline_at DESC
+    LIMIT 400`;
   return rows.flatMap(itemTexts);
+}
+
+const ITEMS_UPDATED_CURSOR = "english.items_updated";
+
+/**
+ * One ascending page of updated high-value (selected / indexable, including summary-only) reports starting from
+ * the persisted `english.items_updated` watermark via `publications_updated_idx`. Because rows are ordered by
+ * `(updated_at ASC, article_id ASC)`, edits to historical items are never evicted behind recent items and survive
+ * arbitrarily long worker downtime. When paginating across >200 rows sharing a timestamp, keyset resumption
+ * (`cursor.id !== ""`) uses strict `>` so pagination always terminates.
+ */
+async function nextUpdatedItemsPage(fallbackSince: Date): Promise<{
+  texts: Text[];
+  hasMore: boolean;
+  nextCursor: { at: string; id: string };
+  sawRows: boolean;
+}> {
+  const [cursor] = await sql<{ value: { at: string; id?: string } }[]>`SELECT value FROM settings WHERE key = ${ITEMS_UPDATED_CURSOR}`;
+  const queryStarted = new Date();
+  const savedAt = cursor?.value?.at ? Date.parse(cursor.value.at) : NaN;
+  const hasSaved = Number.isFinite(savedAt);
+  const resumeId = hasSaved && typeof cursor?.value?.id === "string" && cursor.value.id.length > 0 ? cursor.value.id : null;
+  const since = new Date(hasSaved ? savedAt - UPDATED_OVERLAP_MS : fallbackSince.getTime());
+  const rows = await sql<{ id: string; title: string; summary: string | null; reason: string | null; updated_at: Date }[]>`
+    SELECT p.article_id AS id, p.title, p.summary, ${SHOWN_REASON} AS reason, p.updated_at
+    FROM publications p JOIN sources s ON s.id = p.source_id
+    WHERE s.participation_mode = 'editorial'
+      AND p.visibility IN ('public', 'summary-only')
+      AND (p.selected OR p.indexable)
+      AND ${resumeId !== null
+        ? sql`(p.updated_at, p.article_id) > (${cursor!.value.at}::timestamptz, ${resumeId})`
+        : sql`p.updated_at >= ${since}`}
+    ORDER BY p.updated_at ASC, p.article_id ASC
+    LIMIT ${UPDATED_ITEMS_STEP}`;
+  const hasMore = rows.length >= UPDATED_ITEMS_STEP;
+  const last = rows.at(-1);
+  const nextCursor = hasMore && last
+    ? { at: last.updated_at.toISOString(), id: last.id }
+    : { at: queryStarted.toISOString(), id: "" };
+  return { texts: rows.flatMap(itemTexts), hasMore, nextCursor, sawRows: rows.length > 0 };
 }
 
 /** The hot ranking, the hot strip and search suggestions, and the leading events' pages. */
@@ -114,14 +172,16 @@ async function hot(): Promise<Text[]> {
 
 const KINDS: ReportKind[] = ["daily", "weekly", "monthly"];
 
-/** Each kind's archive (every issue's headline) and its latest issue. */
-async function latestIssues(): Promise<Text[]> {
+/** Each kind's archive (every issue's headline), the last 7 daily issues, and the latest weekly/monthly issue. */
+async function recentIssues(): Promise<Text[]> {
   const out: Text[] = [];
   for (const kind of KINDS) {
     const index = await listReports(kind);
     out.push(...fromWanted(await wantedIn({ kind, items: index }, english.reportIndex)));
-    const latest = index[0] ? await loadReport(kind, index[0].key) : null;
-    if (latest) out.push(...fromWanted(await wantedIn(latest, english.report)));
+    for (const entry of index.slice(0, RECENT_ISSUES[kind])) {
+      const issue = await loadReport(kind, entry.key);
+      if (issue) out.push(...fromWanted(await wantedIn(issue, english.report)));
+    }
   }
   return out;
 }
@@ -145,38 +205,90 @@ async function sourceNames(): Promise<Text[]> {
 
 /**
  * What these event pages show of their own: the title, the digest and summary as the page shows them (a digest whose
- * reports changed since, or a summary no current report says, is not), and the developments they list.
+ * reports changed since, or a summary no current report says, is not), the fallback origin excerpt when neither
+ * digest nor summary is present (needed for atomic EN readiness in /en/stories and en-stories.xml), and the
+ * developments they list.
  */
 async function storyPages(ids: number[]): Promise<Text[]> {
   if (!ids.length) return [];
   const own = await sql<{ id: number; title: string }[]>`SELECT id, title FROM stories WHERE id = ANY(${ids}::bigint[]) AND merged_into IS NULL`;
-  const shown = await storyTexts(own.map((s) => Number(s.id)));
+  const ownIds = own.map((s) => Number(s.id));
+  const shown = await storyTexts(ownIds);
+  const needOrigin = ownIds.filter((id) => {
+    const page = shown.get(id);
+    return !page?.digest && !page?.summary;
+  });
+  const origins = needOrigin.length ? await storyOriginSummaries(needOrigin) : new Map<number, string>();
   const facts = await sql<{ title: string }[]>`
     SELECT f.title FROM facts f WHERE f.story_id = ANY(${ids}::bigint[]) AND ${shownFact()} ORDER BY f.id DESC`;
   return [
     ...own.flatMap((s) => {
-      const page = shown.get(Number(s.id));
+      const id = Number(s.id);
+      const page = shown.get(id);
+      const excerpt = !page?.digest && !page?.summary ? origins.get(id) : undefined;
       return [
         { zh: s.title, kind: "headline" as const, item: null },
         ...(page?.digest ? [{ zh: page.digest, kind: "text" as const, item: null }] : []),
         ...(page?.summary ? [{ zh: page.summary, kind: "text" as const, item: null }] : []),
+        ...(excerpt ? [{ zh: excerpt, kind: "text" as const, item: null }] : []),
       ];
     }),
     ...facts.map((f) => ({ zh: f.title, kind: "headline" as const, item: null })),
   ];
 }
 
-/** An event (`st`) readers reach: not merged, with a development listed. */
-const storyPage = () => sql`st.merged_into IS NULL AND EXISTS (SELECT 1 FROM facts f WHERE f.story_id = st.id AND ${shownFact()})`;
+/**
+ * A high-value event (`st`) pre-translated in background: either an indexable multi-source story matching
+ * sitemap.ts / stories.ts (has at least one non-mention public report and `>= STORY_INDEX_MIN_SOURCES` distinct
+ * public editorial sources including public mentions), or a story linked from a selected / indexable report.
+ * Isolated single-source unselected stories wait for on-demand English visits.
+ */
+const highValueStory = (now: Date) => sql`st.merged_into IS NULL AND EXISTS (
+  SELECT 1 FROM facts f JOIN fact_articles fa ON fa.fact_id = f.id
+  JOIN publications p ON p.article_id = fa.article_id JOIN sources s ON s.id = p.source_id
+  WHERE f.story_id = st.id AND fa.role <> 'mention'
+    AND p.visibility IN ('public', 'summary-only') AND s.participation_mode = 'editorial'
+) AND (
+  (SELECT count(DISTINCT p.source_id)
+   FROM facts f JOIN fact_articles fa ON fa.fact_id = f.id
+   JOIN publications p ON p.article_id = fa.article_id JOIN sources s ON s.id = p.source_id
+   WHERE f.story_id = st.id AND ${storyReportCondition(now)}) >= ${STORY_INDEX_MIN_SOURCES}
+  OR EXISTS (
+    SELECT 1 FROM facts f JOIN fact_articles fa ON fa.fact_id = f.id
+    JOIN publications p ON p.article_id = fa.article_id JOIN sources s ON s.id = p.source_id
+    WHERE f.story_id = st.id AND fa.role <> 'mention'
+      AND p.visibility IN ('public', 'summary-only') AND s.participation_mode = 'editorial'
+      AND (p.selected OR p.indexable)
+  )
+)`;
 
-/** The event pages changed in the last days (a new report or development, a rewritten digest), whatever was done before. */
+/** High-value event pages changed in the last days (single-pass CTE aggregation, skipping isolated single-source stories). */
 async function recentStories(): Promise<Text[]> {
+  const now = new Date();
   const since = sql`now() - make_interval(days => ${RECENT_DAYS})`;
   const rows = await sql<{ id: number }[]>`
-    SELECT st.id FROM stories st
-    WHERE ${storyPage()} AND (greatest(st.updated_at, st.latest_at) > ${since}
-      OR EXISTS (SELECT 1 FROM facts f WHERE f.story_id = st.id AND f.updated_at > ${since}))
-    ORDER BY st.id DESC LIMIT 500`;
+    WITH cand AS (
+      SELECT st.id FROM stories st
+      WHERE st.merged_into IS NULL AND (st.latest_at > ${since} OR st.updated_at > ${since})
+      UNION
+      SELECT f.story_id FROM facts f
+      JOIN stories st ON st.id = f.story_id AND st.merged_into IS NULL
+      WHERE f.created_at > ${since} OR f.updated_at > ${since}
+    )
+    SELECT c.id
+    FROM cand c
+    JOIN facts f ON f.story_id = c.id
+    JOIN fact_articles fa ON fa.fact_id = f.id
+    JOIN publications p ON p.article_id = fa.article_id
+    JOIN sources s ON s.id = p.source_id AND s.participation_mode = 'editorial'
+    WHERE p.visibility IN ('public', 'summary-only')
+    GROUP BY c.id
+    HAVING bool_or(fa.role <> 'mention')
+      AND (
+        count(DISTINCT p.source_id) FILTER (WHERE ${storyReportCondition(now)}) >= ${STORY_INDEX_MIN_SOURCES}
+        OR bool_or(fa.role <> 'mention' AND (p.selected OR p.indexable))
+      )
+    ORDER BY c.id DESC LIMIT 500`;
   return storyPages(rows.map((r) => Number(r.id)));
 }
 
@@ -191,18 +303,43 @@ async function saveCursor(key: string, value: Record<string, unknown>) {
             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`;
 }
 
+const ITEMS_CURSOR = "english.items";
+const ITEM_STEP = 50;
+
+/** Historical selected / indexable reports, newest first, each checked once via partial timeline indexes. */
+async function olderItems(): Promise<Older | null> {
+  const [cursor] = await sql<{ value: { at: string; id: string } }[]>`SELECT value FROM settings WHERE key = ${ITEMS_CURSOR}`;
+  const after = cursor?.value;
+  const rows = await sql<{ id: string; title: string; summary: string | null; reason: string | null; at: Date }[]>`
+    SELECT p.article_id AS id, p.title, p.summary, ${SHOWN_REASON} AS reason, p.timeline_at AS at
+    FROM publications p JOIN sources s ON s.id = p.source_id
+    WHERE s.participation_mode = 'editorial' AND p.visibility = 'public' AND (p.selected OR p.indexable)
+      ${after ? sql`AND (p.timeline_at, p.article_id) < (${after.at}::timestamptz, ${after.id})` : sql``}
+    ORDER BY p.timeline_at DESC, p.article_id DESC
+    LIMIT ${ITEM_STEP}`;
+  if (!rows.length) return null;
+  const last = rows.at(-1)!;
+  return {
+    texts: rows.flatMap(itemTexts),
+    done: () => saveCursor(ITEMS_CURSOR, { at: last.at.toISOString(), id: last.id }),
+  };
+}
+
 const STORIES_CURSOR = "english.stories";
+/** Bumped when storyPages() coverage expands (v2 adds fallback storyOriginSummaries for multi-source stories). */
+const STORIES_CURSOR_VERSION = 2;
 const STORY_STEP = 50;
 
-/** Every event page, newest first, a few at a time, each once; a page changed since is a recent one again. */
+/** Older high-value event pages, newest first, a few at a time, each once; a page changed since is a recent one again. */
 async function olderStories(): Promise<Older | null> {
-  const [cursor] = await sql<{ value: { id: number } }[]>`SELECT value FROM settings WHERE key = ${STORIES_CURSOR}`;
+  const [cursor] = await sql<{ value: { id: number; v?: number } }[]>`SELECT value FROM settings WHERE key = ${STORIES_CURSOR}`;
+  const afterId = cursor?.value?.v === STORIES_CURSOR_VERSION ? cursor.value.id : null;
   const rows = await sql<{ id: number }[]>`
-    SELECT st.id FROM stories st WHERE ${storyPage()} ${cursor ? sql`AND st.id < ${cursor.value.id}` : sql``}
+    SELECT st.id FROM stories st WHERE ${highValueStory(new Date())} ${afterId !== null ? sql`AND st.id < ${afterId}` : sql``}
     ORDER BY st.id DESC LIMIT ${STORY_STEP}`;
   if (!rows.length) return null;
   const last = Number(rows.at(-1)!.id);
-  return { texts: await storyPages(rows.map((r) => Number(r.id))), done: () => saveCursor(STORIES_CURSOR, { id: last }) };
+  return { texts: await storyPages(rows.map((r) => Number(r.id))), done: () => saveCursor(STORIES_CURSOR, { id: last, v: STORIES_CURSOR_VERSION }) };
 }
 
 const REPORTS_CURSOR = "english.reports";
@@ -270,22 +407,72 @@ interface Totals {
   calls: number;
 }
 
+type NameGlossary = Array<[string, string]>;
+
+interface NameCache {
+  pending: Promise<NameGlossary> | null;
+}
+
 /**
  * The source names these texts mention that have English: a Chinese name the model would otherwise leave as written
- * goes with the texts, so it reads the same as on the source's own label.
+ * goes with the texts, so it reads the same as on the source's own label. Loaded once per run via the partial
+ * `english_copy_names_idx` index (~300 rows) with singleflight coalescing across concurrent batches.
  */
-async function namesIn(texts: Text[]): Promise<Array<[string, string]>> {
+async function namesIn(texts: Text[], cache: NameCache): Promise<Array<[string, string]>> {
   const passages = texts.filter((t) => t.kind !== "name").map((t) => t.zh);
   if (!passages.length) return [];
-  const rows = await sql<{ zh: string; en: string }[]>`
+  cache.pending ??= sql<{ zh: string; en: string }[]>`
     SELECT c.zh, c.en FROM english_copy c
-    WHERE c.kind = 'name' AND c.en IS NOT NULL AND c.en !~ ${HAN}
-      AND EXISTS (SELECT 1 FROM unnest(${passages}::text[]) AS t(zh) WHERE strpos(t.zh, c.zh) > 0)`;
-  return rows.map((r) => [r.zh, r.en]);
+    WHERE c.kind = 'name' AND c.en IS NOT NULL AND c.en !~ ${HAN}`
+    .then((rows) => rows.map((r) => [r.zh, r.en] as [string, string]))
+    .catch((err) => { cache.pending = null; throw err; });
+  const entries = await cache.pending;
+  return entries.filter(([zh]) => passages.some((p) => p.includes(zh)));
+}
+
+/**
+ * Per-text in-flight locks shared across background (`translateEnglish`) and on-demand (`translateEnglishDemand`)
+ * runs inside the worker process: two overlapping batches can never send the same `zh_hash` to the model in
+ * parallel under different prompts/receipts, even when one fails with an unknown-outcome receipt.
+ */
+const inFlightTexts = new Map<string, Promise<void>>();
+
+async function translateBatchExclusive(
+  batch: Text[],
+  totals: Totals,
+  nameCache: NameCache,
+  beforeCall?: () => Promise<boolean>,
+): Promise<boolean> {
+  let current = batch;
+  while (true) {
+    const keys = current.map((t) => copyKey(t.zh));
+    const waits = [...new Set(keys.map((k) => inFlightTexts.get(k)).filter((p): p is Promise<void> => !!p))];
+    if (waits.length === 0) {
+      let release!: () => void;
+      const done = new Promise<void>((resolve) => { release = resolve; });
+      for (const k of keys) inFlightTexts.set(k, done);
+      try {
+        // Re-check once we hold the lock only if a concurrent run could have landed while we were scheduled.
+        const fresh = await due(current);
+        if (!fresh.length) return true;
+        for (const sub of batches(fresh)) {
+          if (beforeCall && !(await beforeCall())) return false;
+          await translateBatch(sub, totals, nameCache);
+        }
+        return true;
+      } finally {
+        for (const k of keys) if (inFlightTexts.get(k) === done) inFlightTexts.delete(k);
+        release();
+      }
+    }
+    await Promise.all(waits);
+    current = await due(current);
+    if (!current.length) return true;
+  }
 }
 
 /** One request: the texts that came back usable are stored, the others counted as failed; the receipt is closed with them. */
-async function translateBatch(texts: Text[], totals: Totals): Promise<void> {
+async function translateBatch(texts: Text[], totals: Totals, nameCache: NameCache): Promise<void> {
   const ids = [...new Set(texts.map((t) => t.item).filter((id): id is string => !!id))];
   const context = new Map((ids.length ? await sql<{ id: string; original_title: string | null; source_name: string }[]>`
     SELECT p.article_id AS id, CASE WHEN ${originalShown("p")} THEN p.original_title END AS original_title, s.name AS source_name
@@ -295,7 +482,7 @@ async function translateBatch(texts: Text[], totals: Totals): Promise<void> {
     const original = c?.original_title && !needsEnglish(c.original_title) ? c.original_title : undefined;
     return { id, kind: t.kind, zh: t.zh, ...(original ? { original } : {}), ...(c ? { source: publicSourceName(c.source_name) } : {}) };
   });
-  const names = await namesIn(texts);
+  const names = await namesIn(texts, nameCache);
   const chars = texts.reduce((n, t) => n + t.zh.length, 0);
   const retry = texts.find((t) => t.attempts)?.attempts;
   totals.calls += 1;
@@ -325,6 +512,7 @@ async function translateBatch(texts: Text[], totals: Totals): Promise<void> {
     return;
   }
   const answers = new Map(res.data.t.map((a) => [a.id, a.en]));
+  let wroteName = false;
   await sql.begin(async (tx) => {
     const acceptedRows = texts.flatMap((t, i) => {
       const en = accepted(t, answers.get(i));
@@ -332,6 +520,7 @@ async function translateBatch(texts: Text[], totals: Totals): Promise<void> {
     });
     const saved = new Set(acceptedRows.map(r => r.zh));
     const rejected = texts.filter(t => !saved.has(t.zh));
+    wroteName = acceptedRows.some((r) => r.kind === "name");
     if (acceptedRows.length) await tx`
       INSERT INTO english_copy (zh_hash, zh, kind, en, original_of, failures, held_by, updated_at)
       SELECT v.hash, v.zh, v.kind, v.en, nullif(v.original, ''), 0, NULL, now() FROM unnest(${acceptedRows.map(t => copyKey(t.zh))}::text[],
@@ -344,6 +533,7 @@ async function translateBatch(texts: Text[], totals: Totals): Promise<void> {
     totals.stored += acceptedRows.length;
     await completeReceipt(tx, res.receiptId);
   });
+  if (wroteName) nameCache.pending = null;
 }
 
 /**
@@ -382,6 +572,69 @@ function batches(texts: Text[]): Text[][] {
   return out;
 }
 
+/** Atomically claims one on-demand translation call against the persistent Beijing-day hard cap. */
+async function claimDemandCall(): Promise<boolean> {
+  const day = beijingDate(new Date());
+  const rows = await sql<{ calls: number }[]>`
+    INSERT INTO settings (key, value, updated_by)
+    VALUES (${DEMAND_BUDGET_KEY}, ${sql.json({ day, calls: 1 })}, 'english')
+    ON CONFLICT (key) DO UPDATE SET
+      value = CASE
+        WHEN settings.value->>'day' = ${day}
+          THEN jsonb_build_object('day', ${day}::text, 'calls', coalesce((settings.value->>'calls')::int, 0) + 1)
+        ELSE jsonb_build_object('day', ${day}::text, 'calls', 1)
+      END,
+      updated_by = 'english',
+      updated_at = now()
+    WHERE settings.value->>'day' IS DISTINCT FROM ${day}
+       OR coalesce((settings.value->>'calls')::int, 0) < ${ENGLISH_DEMAND_DAILY_CALL_LIMIT}
+    RETURNING (value->>'calls')::int AS calls`;
+  return rows.length > 0;
+}
+
+export type EnglishDemandTarget = { kind: "item"; id: string } | { kind: "story"; storyId: number };
+
+/**
+ * On-demand translation for a cold English page opened by a human reader (unselected item or isolated/cold
+ * story whose reports were skipped by background pre-translation). Runs strictly inside the worker through
+ * `paidRequest` + per-text in-flight locks, capped per job and per Beijing day, re-throws on worker shutdown
+ * so pg-boss retries after restart, and always invalidates public caches when any translation was stored.
+ */
+export async function translateEnglishDemand(target: EnglishDemandTarget): Promise<Totals> {
+  const totals: Totals = { stored: 0, failed: 0, calls: 0 };
+  if (!ENGLISH || !modelCallsEnabled()) return totals;
+  let texts: Text[] = [];
+  if (target.kind === "item") {
+    const rows = await sql<{ id: string; title: string; summary: string | null; reason: string | null }[]>`
+      SELECT p.article_id AS id, p.title, p.summary, ${SHOWN_REASON} AS reason
+      FROM publications p JOIN sources s ON s.id = p.source_id
+      WHERE p.article_id = ${target.id} AND p.visibility IN ('public', 'summary-only') AND s.participation_mode = 'editorial'`;
+    texts = rows.flatMap(itemTexts);
+  } else {
+    const story = await loadStoryDetail(target.storyId);
+    if (story) texts = fromWanted(await wantedIn(story, english.story));
+  }
+  const pending = (await due(texts)).slice(0, MAX_DEMAND_TEXTS);
+  if (!pending.length) return totals;
+  const nameCache: NameCache = { pending: null };
+  try {
+    for (const batch of batches(pending)) {
+      if (shutdownSignal.signal.aborted) throw new Error("english demand interrupted by worker shutdown");
+      const ok = await translateBatchExclusive(batch, totals, nameCache, claimDemandCall);
+      if (!ok) break;
+    }
+  } catch (error) {
+    if (shutdownSignal.signal.aborted) throw error;
+    if (stopsBatchRun(error)) return totals;
+    throw error;
+  } finally {
+    if (totals.stored > 0) {
+      await notifyPublicCache(target.kind === "item" ? `article:${target.id}` : "stories").catch(() => {});
+    }
+  }
+  return totals;
+}
+
 let idleMark: string | null = null;
 let lastFullScan = 0;
 let idleGeneration = 0;
@@ -393,9 +646,9 @@ export function invalidateEnglishIdleMark(): void {
 }
 
 /**
- * One run (content.english, every five minutes on a site with an English edition): the sources of texts in order,
- * each translated before the next is read, until the time budget is spent (no request starts that could outlast it).
- * Model calls switched off, a full budget or an outage end the run; the next one carries on.
+ * One run (content.english, every five minutes on a site with an English edition): the high-value sources of
+ * texts in order, each translated before the next is read, until the time budget is spent (no request starts
+ * that could outlast it). Model calls switched off, a full budget or an outage end the run; the next one carries on.
  */
 export async function translateEnglish(opts: { budgetMs?: number } = {}): Promise<Totals> {
   const totals: Totals = { stored: 0, failed: 0, calls: 0 };
@@ -418,12 +671,13 @@ export async function translateEnglish(opts: { budgetMs?: number } = {}): Promis
     (SELECT md5(coalesce(jsonb_agg(jsonb_build_array(id, name, enabled) ORDER BY id)::text, '')) FROM sources) AS sources`)[0]);
   // A text goes once a run, whichever sources show it: one that failed is tried again next run.
   const sent = new Set<string>();
+  const nameCache: NameCache = { pending: null };
   const send = async (texts: Text[]) => {
     let exhausted = false;
     await forEachConcurrent(batches((await due(texts)).filter(t => !sent.has(t.zh))), 3, async batch => {
       if (!left()) { exhausted = true; return; }
       for (const t of batch) sent.add(t.zh);
-      await translateBatch(batch, totals);
+      await translateBatchExclusive(batch, totals, nameCache);
     });
     if (exhausted) return false;
     return true;
@@ -435,23 +689,38 @@ export async function translateEnglish(opts: { budgetMs?: number } = {}): Promis
     return totals;
   }
   idleMark = null;
+  const fallbackUpdatedSince = new Date(started - INITIAL_UPDATED_WINDOW_MS);
+  const runUpdatedItems = async () => {
+    // Advance the persisted updated_at cursor page by page in ascending order so historical edits are never skipped.
+    while (left()) {
+      const page = await nextUpdatedItemsPage(fallbackUpdatedSince);
+      const failedBefore = totals.failed;
+      if (!(await send(page.texts))) return false;
+      if (totals.failed > failedBefore || await unfinished(page.texts)) break;
+      if (page.sawRows) await saveCursor(ITEMS_UPDATED_CURSOR, page.nextCursor);
+      if (!page.hasMore) break;
+    }
+    return true;
+  };
   // Source names first: a new source's English is there for the texts that mention it (namesIn).
   const sources: Array<() => Promise<Text[]>> = [
     sourceNames,
-    () => items("recent", 200),
+    recentTimelineItems,
     recentStories,
     hot,
-    latestIssues,
+    recentIssues,
     topics,
     () => english.textsIn(loadChangelog(), english.changelog),
     moduleTexts,
-    () => items("reachable", 100),
   ];
   try {
-    for (const read of sources) {
+    if (!left() || !(await send(await sources[0]!()))) return totals;
+    if (!left() || !(await send(await sources[1]!()))) return totals;
+    if (!left() || !(await runUpdatedItems())) return totals;
+    for (const read of sources.slice(2)) {
       if (!left() || !(await send(await read()))) return totals;
     }
-    for (const older of [olderStories, olderIssues]) {
+    for (const older of [olderItems, olderStories, olderIssues]) {
       while (left()) {
         const step = await older();
         if (!step) break;

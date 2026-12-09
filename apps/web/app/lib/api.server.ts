@@ -2,6 +2,7 @@
 // process never touches the database; SSR reads the api over loopback with keep-alive, one or two
 // requests per page.
 import { createContext, data, redirect, type HeadersArgs } from "react-router";
+import { isbot } from "isbot";
 import { logError } from "./errors.server.ts";
 
 /** Where the api listens (API_BASE_URL, set by the deployment); development uses the default. */
@@ -97,13 +98,29 @@ export async function apiGet<T>(path: string, init?: { signal?: AbortSignal; hea
 }
 
 /**
+ * Forwarded only on loopback SSR requests for non-bot English page visits so the API can trigger
+ * bounded on-demand translation for cold items/stories without allowing crawlers or prefresh to do so.
+ */
+export function englishDemandHeaders(request: Request, locale: string): Record<string, string> | undefined {
+  if (locale !== "en") return undefined;
+  if (request.headers.get("x-aihot-internal-prefresh")) return undefined;
+  const ua = request.headers.get("user-agent")?.trim();
+  if (!ua || isbot(ua)) return undefined;
+  const ip = request.headers.get("x-real-ip")?.trim();
+  return {
+    "x-aihot-client-ua": ua.slice(0, 200),
+    ...(ip ? { "x-aihot-client-ip": ip.slice(0, 64) } : {}),
+  };
+}
+
+/**
  * Maps API failures to route responses: real 404s, the redirect of a page whose content is elsewhere
  * (`merged` gives the page of the id the api names: for good when the api says so with 308, a merged story;
  * for now with 307, a topic page past its end), the search-busy page, otherwise 503.
  */
-export async function loadOr404<T>(path: string, opts: { busyRedirect?: string; merged?: (id: string) => string; responseHeaders?: Headers; signal?: AbortSignal } = {}): Promise<T> {
+export async function loadOr404<T>(path: string, opts: { busyRedirect?: string; merged?: (id: string) => string; responseHeaders?: Headers; signal?: AbortSignal; headers?: Record<string, string> } = {}): Promise<T> {
   try {
-    return await apiGet<T>(path, { responseHeaders: opts.responseHeaders, signal: opts.signal });
+    return await apiGet<T>(path, { responseHeaders: opts.responseHeaders, signal: opts.signal, headers: opts.headers });
   } catch (error) {
     if (opts.signal?.aborted) throw error;
     if (error instanceof ApiError) {

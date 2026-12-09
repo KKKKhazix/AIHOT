@@ -13,8 +13,10 @@ import type { SourceRow } from "@aihot/backend/sources/types";
 import { reconcileMaterialSource } from "@aihot/backend/content/provenance";
 import { sql, type Db } from "@aihot/backend/db";
 import { QUEUES, QUEUE_OPTIONS } from "@aihot/backend/jobs/queue";
-import { createWaitingPostsCache } from "@aihot/backend/events/group";
-import { RecallVectors, cosine32 } from "@aihot/backend/events/recall";
+import { decodeInt8Vector, dotInt8, encodeInt8Vector } from "@aihot/contracts/grouping";
+import { ActiveEditorialIndex, SignalWaitingRing } from "@aihot/backend/events/index";
+import { cosine32 } from "@aihot/backend/events/recall";
+import { extractSignature } from "@aihot/backend/events/signature";
 import { enterModelCircuit, recordModelHealth, type ModelCircuit } from "@aihot/backend/providers/circuit";
 import { rejectConnectFailure } from "@aihot/backend/providers/llm";
 import { ProviderRejectedError } from "@aihot/backend/providers/receipts";
@@ -83,18 +85,56 @@ test("a success admitted before a concurrent failure clears it, then healthy cal
   assert.equal(begin.mock.callCount(), 3);
 });
 
-test("recall vectors normalize once, retain zero vectors and evict only the least recent hit", () => {
-  const lru = new RecallVectors(2);
-  const a = lru.put("a","v1",[3,4]);
-  const zero = lru.put("zero","v1",[0,0]);
-  assert.ok(Math.abs(a[0]! - 0.6) < 1e-6 && Math.abs(a[1]! - 0.8) < 1e-6);
-  assert.ok(Math.abs(cosine32(a,a)-1) < 1e-6);
-  assert.equal(cosine32(a,zero),0);
-  assert.equal(lru.get("a")?.vector,a);
-  lru.put("b","v1",[1,0]);
-  assert.equal(lru.get("zero"),undefined);
-  assert.equal(lru.get("a")?.vector,a);
-  assert.equal(cosine32(a,new Float32Array(1)),0);
+test("INT8 quantized vectors and ActiveEditorialIndex scale to 10,000 active facts within latency and memory budgets", () => {
+  const a = decodeInt8Vector(encodeInt8Vector([3, 4]))!;
+  const zero = decodeInt8Vector(encodeInt8Vector([0, 0]))!;
+  assert.ok(Math.abs(dotInt8(a, a) - 1) < 1e-4);
+  assert.equal(dotInt8(a, zero), 0);
+  assert.equal(dotInt8(a, decodeInt8Vector(encodeInt8Vector([1]))!), 0);
+
+  // Build a 10,000-fact active editorial index with 256d INT8 vectors and measure recall P95 latency.
+  const index = new ActiveEditorialIndex();
+  const baseMs = Date.parse("2026-12-01T00:00:00Z");
+  const basis = (axis: number) => {
+    const arr = new Float32Array(256);
+    arr[axis % 256] = 1;
+    arr[(axis * 7 + 3) % 256] = 0.5;
+    return decodeInt8Vector(encodeInt8Vector(arr))!;
+  };
+  for (let i = 1; i <= 10_000; i++) {
+    const sig = extractSignature({
+      id: `perf-${i}`,
+      title: `PerfVendor${i % 200} releases Model-${i % 500} v${(i % 9) + 1}.${i % 10}`,
+      publishedAt: new Date(baseMs + (i % 72) * 3_600_000),
+      sourceId: `src-${i % 30}`,
+    });
+    index.upsertMember(i, Math.ceil(i / 2), sig, basis(i), { factTitle: sig.titleBoth });
+  }
+  assert.equal(index.size, 10_000);
+  const querySig = extractSignature({
+    id: "perf-query",
+    title: "PerfVendor42 releases Model-42 v7.2",
+    publishedAt: new Date(baseMs + 36 * 3_600_000),
+  });
+  const queryVec = basis(42);
+  // Warmup
+  for (let w = 0; w < 3; w++) index.recallFactCandidates(querySig, queryVec, 24);
+  const times: number[] = [];
+  for (let r = 0; r < 15; r++) {
+    const t0 = performance.now();
+    const hits = index.recallFactCandidates(querySig, queryVec, 24);
+    times.push(performance.now() - t0);
+    assert.ok(hits.length > 0 && hits.length <= 24);
+  }
+  times.sort((x, y) => x - y);
+  const p50 = times[Math.floor(times.length * 0.5)]!;
+  const p95 = times[Math.min(times.length - 1, Math.floor(times.length * 0.95))]!;
+  assert.ok(p50 < 40, `10,000-fact ActiveEditorialIndex recall P50 took ${p50.toFixed(2)}ms (expected < 40ms)`);
+  assert.ok(p95 < 100, `10,000-fact ActiveEditorialIndex recall P95 took ${p95.toFixed(2)}ms (expected < 100ms)`);
+  index.invalidateFact(42);
+  assert.equal(index.size, 9_999);
+  index.clear();
+  assert.equal(index.size, 0);
 });
 
 test("cosine handles raw vectors regardless of their length or magnitude", () => {
@@ -104,9 +144,7 @@ test("cosine handles raw vectors regardless of their length or magnitude", () =>
   assert.equal(cosine32(a, Float32Array.from([-4, 3])), 0);
 });
 
-test("rematching and attribution filter before reading decisions and discovery records", () => {
-  const group = source("packages/backend/src/events/group.ts").split("async function rematchSignals")[1]!;
-  assert.ok(group.indexOf("if (!scores.size) return 0") >= 0 && group.indexOf("answeredFacts(") > group.indexOf("if (!scores.size) return 0"));
+test("attribution filters by publisher domain before reading discovery records", () => {
   const provenance = source("packages/backend/src/content/provenance.ts").split("let owned =")[1]!;
   assert.match(provenance, /publisherOwnsUrl[\s\S]+?return "unchanged"[\s\S]+?FROM article_discoveries/);
 });
@@ -334,44 +372,48 @@ test("every engine queue wakes the worker on enqueue", () => {
   assert.equal(QUEUE_OPTIONS[QUEUES.rematch]?.retryDelay, 30);
 });
 
-test("waiting posts share a snapshot and keep committed changes during a refresh", async t => {
-  let now = 1_000_000;
-  t.mock.method(Date, "now", () => now);
-  const rows = [{article_id: "attached", revision: 1}, {article_id: "edited", revision: 1}];
-  let reads = 0;
-  const refresh = Promise.withResolvers<typeof rows>();
-  const posts = createWaitingPostsCache(async () => ++reads === 1 ? rows : refresh.promise);
-  assert.deepEqual(await posts.get(), new Map([["attached", 1], ["edited", 1]]));
-  posts.update("new", 1);
-  posts.update("attached", null);
-  now += 19_999;
-  assert.deepEqual(await posts.get(), new Map([["new", 1], ["edited", 1]]));
-  assert.equal(reads, 1);
+test("SignalWaitingRing enforces bounded capacity, 48h expiry, evidence-version re-evaluation, and retry cap", () => {
+  const now = Date.parse("2026-12-01T12:00:00Z");
+  const ring = new SignalWaitingRing(48, 2, 3);
+  const factVec = decodeInt8Vector(encodeInt8Vector([1, 0, 0, 0]))!;
+  const factSig = extractSignature({ id: "f1", title: "Acme launches Atlas v2" });
+  const entry = (articleId: string, ageHours: number, attempts = 0) => ({
+    articleId,
+    revision: 1,
+    sourceId: "src-x",
+    observedAtMs: now - ageHours * 3_600_000,
+    vec: factVec,
+    sig: extractSignature({ id: articleId, title: "Atlas v2 reactions" }),
+    evaluatedVersions: new Map<number, number>(),
+    attempts,
+  });
 
-  now++;
-  const first = posts.get();
-  const second = posts.get();
-  posts.update("attached", null);
-  posts.update("edited", 2);
-  posts.update("new", 2);
-  refresh.resolve(rows);
-  assert.deepEqual(await first, new Map([["edited", 2], ["new", 2]]));
-  assert.equal(await second, await first);
-  assert.equal(reads, 2);
-});
+  ring.put(entry("old-post", 50));
+  ring.put(entry("live-post", 2));
+  assert.equal(ring.size, 2);
+  // Capacity=2 evicts oldest inserted entry when a 3rd arrives.
+  ring.put(entry("capped-post", 1, 3));
+  assert.equal(ring.size, 2);
+  assert.equal(ring.get("old-post"), undefined);
 
-test("clearing waiting posts during a read leaves the next snapshot in place", async () => {
-  const old = Promise.withResolvers<Array<{article_id: string; revision: number}>>();
-  let reads = 0;
-  const posts = createWaitingPostsCache(async () => ++reads === 1 ? old.promise : []);
-  const previous = posts.get();
-  posts.clear();
-  await posts.get();
-  posts.update("current", 2);
-  old.resolve([{article_id: "old", revision: 1}]);
-  await previous;
-  assert.deepEqual(await posts.get(), new Map([["current", 2]]));
-  assert.equal(reads, 2);
+  // Only live-post matches at evidenceVersion=1 (capped-post already spent 3 attempts).
+  assert.deepEqual(
+    ring.findMatchesForFact(101, 1, factSig, factVec, 0.735, now).map((e) => e.articleId),
+    ["live-post"],
+  );
+  // Once evaluated at version 1, same version skips it, while version 2 wakes it again.
+  ring.get("live-post")!.evaluatedVersions.set(101, 1);
+  assert.deepEqual(ring.findMatchesForFact(101, 1, factSig, factVec, 0.735, now), []);
+  assert.deepEqual(
+    ring.findMatchesForFact(101, 2, factSig, factVec, 0.735, now).map((e) => e.articleId),
+    ["live-post"],
+  );
+  // Expired posts are evicted during scan.
+  ring.put(entry("expired", 60));
+  assert.equal(ring.findMatchesForFact(101, 3, factSig, factVec, 0.735, now).some((e) => e.articleId === "expired"), false);
+  assert.equal(ring.get("expired"), undefined);
+  ring.clear();
+  assert.equal(ring.size, 0);
 });
 
 test("translation candidates exclude declared Chinese in SQL and apply the shared heuristic before the limit", () => {

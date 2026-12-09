@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { after, test } from "node:test";
 import { promisify } from "node:util";
+import { decodeInt8ToFloat, decodeInt8Vector } from "@aihot/contracts/grouping";
 import { closeDb, sql } from "@aihot/backend/db";
 import { sha256 } from "@aihot/backend/lib/ids";
 
@@ -33,11 +34,24 @@ const item = () => ({ id: `${T}-${++serial}`, text: `${T} text ${serial}` });
 async function stored(it: { id: string; text: string }, vector: number[]) {
   await sql`INSERT INTO embeddings (kind, ref_id, model, text_hash, vector) VALUES ('article', ${it.id}, ${EMBEDDING_MODEL}, ${sha256(it.text)}, ${vector})`;
 }
-const persisted = async (id: string) =>
-  (await sql<{ vector: number[] }[]>`SELECT vector FROM embeddings WHERE kind = 'article' AND ref_id = ${id} AND model = ${EMBEDDING_MODEL}`)[0]?.vector;
+const persisted = async (id: string) => {
+  const [row] = await sql<{ vec_i8: Buffer | null; vector: number[] }[]>`
+    SELECT vec_i8, vector FROM embeddings WHERE kind = 'article' AND ref_id = ${id} AND model = ${EMBEDDING_MODEL}`;
+  if (!row) return undefined;
+  assert.deepEqual(row.vector, [], "persisted rows write empty legacy vector for 0 TOAST");
+  const decoded = decodeInt8Vector(row.vec_i8);
+  return decoded ? decodeInt8ToFloat(decoded) : undefined;
+};
+function assertUnitFirstAxis(vec: readonly number[] | undefined, dims: number, msg = "vec") {
+  assert.ok(vec, msg);
+  assert.equal(vec.length, dims, msg);
+  assert.ok(Math.abs(vec[0]! - 1) < 1e-5, `${msg}[0]=${vec[0]}`);
+  for (let i = 1; i < dims; i++) assert.equal(vec[i], 0, `${msg}[${i}]`);
+}
 async function freshProcess(dimensions: number, code: string) {
   const { stdout } = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", `
-    const { ensureEmbeddings } = await import('@aihot/backend/providers/embeddings');
+    const { ensureEmbeddings, ensureInt8Embeddings } = await import('@aihot/backend/providers/embeddings');
+    const { dotInt8 } = await import('@aihot/contracts/grouping');
     const { cosine32 } = await import('@aihot/backend/events/recall');
     const { closeDb } = await import('@aihot/backend/db');
     try { ${code} } finally { await closeDb(); }
@@ -49,10 +63,10 @@ for (const oldLength of [2, 8]) test(`a stored vector of ${oldLength} dimensions
   const it = item();
   await stored(it, Array.from({ length: oldLength }, (_, i) => Number(i === 0)));
   const before = requests.length;
-  assert.deepEqual((await ensureEmbeddings([it])).get(it.id), [1, 0, 0, 0], "a stale vector is replaced, never reused or cropped");
+  assertUnitFirstAxis((await ensureEmbeddings([it])).get(it.id), 4, "a stale vector is replaced, never reused or cropped");
   assert.equal(requests.length, before + 1);
   assert.equal(requests.at(-1)!.dimensions, 4);
-  assert.deepEqual(await persisted(it.id), [1, 0, 0, 0]);
+  assertUnitFirstAxis(await persisted(it.id), 4);
 });
 
 test("a cold read loads more than 65535 stored vectors without making a provider request", async () => {
@@ -65,7 +79,7 @@ test("a cold read loads more than 65535 stored vectors without making a provider
   const before = requests.length;
   const vectors = await ensureEmbeddings(items);
   assert.equal(vectors.size, count);
-  for (const { id } of items) assert.deepEqual(vectors.get(id), [1, 0, 0, 0]);
+  for (const { id } of items) assertUnitFirstAxis(vectors.get(id), 4);
   assert.equal(requests.length, before, "stored vectors are reused after a process starts with an empty recall cache");
 });
 
@@ -87,11 +101,13 @@ test("the provider's own size keeps stored vectors, asks for no dimensions and n
   await stored(old, [1, 0]);
   const before = requests.length;
   const got = await freshProcess(0, `
+    const oldI8 = (await ensureInt8Embeddings([${JSON.stringify(old)}])).get(${JSON.stringify(old.id)});
+    const freshI8 = (await ensureInt8Embeddings([${JSON.stringify(fresh)}])).get(${JSON.stringify(fresh.id)});
     const old = Float32Array.from((await ensureEmbeddings([${JSON.stringify(old)}])).get(${JSON.stringify(old.id)}));
     const fresh = Float32Array.from((await ensureEmbeddings([${JSON.stringify(fresh)}])).get(${JSON.stringify(fresh.id)}));
-    console.log(JSON.stringify({ old: old.length, fresh: fresh.length, score: cosine32(old, fresh) }));
+    console.log(JSON.stringify({ old: old.length, fresh: fresh.length, score: cosine32(old, fresh), i8Score: dotInt8(oldI8, freshI8) }));
   `);
-  assert.deepEqual(got, { old: 2, fresh: 6, score: 0 }, "the first two coordinates agree, but different sizes are not similar");
+  assert.deepEqual(got, { old: 2, fresh: 6, score: 0, i8Score: 0 }, "the first two coordinates agree, but different sizes are not similar");
   assert.equal(requests.length, before + 1);
   assert.equal(Object.hasOwn(requests.at(-1)!, "dimensions"), false);
 });

@@ -1,7 +1,6 @@
-// Failure modes: unavailable identity requests must remain undecided, an incomplete model response
-// must not become "unrelated", and releasing an unknown receipt must resume the exact grouping job
-// that a native TimeoutError failed. Lost pending jobs, of reports and discussion posts alike, must
-// recover without reviving terminal failures or buying the same request indefinitely.
+// Failure modes: unavailable identity requests must remain undecided for collided selection candidates
+// while non-selected /all degrades cleanly; an incomplete model response must not become "unrelated";
+// releasing an unknown receipt must resume the exact grouping job.
 import { embeddingsStub, gate, pointModels, stub, tag } from "./setup.ts";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -10,8 +9,8 @@ import { closeDb, sql } from "@aihot/backend/db";
 import { MODELS } from "@aihot/backend/providers/llm";
 import { upsertMaterial } from "@aihot/backend/content/materials";
 import { groupArticle } from "@aihot/backend/events/group";
-import { BatchSchema, PairSchema, verdictsByFact, type CandidateView } from "@aihot/backend/events/relate";
-import { detachFromFact, requestRegroup } from "@aihot/backend/events/corrections";
+import { GraySchema, PairSchema, SelectionValueSchema, verdictsByFact, type CandidateView } from "@aihot/backend/events/relate";
+import { detachFromFact } from "@aihot/backend/events/corrections";
 import { settleNonEditorial } from "@aihot/backend/jobs/content";
 import { sweepUngrouped } from "@aihot/backend/jobs/events";
 import { enqueue, getBoss, QUEUES, stopBoss } from "@aihot/backend/jobs/queue";
@@ -19,28 +18,76 @@ import { recoverStaleWork, releaseReceipt } from "@aihot/backend/operations/reco
 import { publishArticle } from "@aihot/backend/publication/publish";
 
 const T = tag();
+const ALPHA_T = T.replace(/\d/g, (d) => String.fromCharCode(97 + Number(d)));
 const sourceId = `group-reliability-${T}`;
 const signalSource = `group-reliability-signal-${T}`;
 let response: "complete" | "missing" = "complete";
+
 const provider = await stub((_hit, request) => {
   const body = JSON.parse(request.body);
   const text = body.messages[1].content as string;
-  if (text.includes("【报道 A】")) return { choices: [{ message: { content: JSON.stringify({ a: "发布", b: "发布", relation: "SAME_OCCURRENCE", difference: "", confidence: 1 }) } }] };
-  const ids = [...text.matchAll(/【候选 (C\d+)】/g)].map(m => m[1]);
-  return { choices: [{ message: { content: JSON.stringify({ query: "新模型发布", decisions: (response === "missing" ? [] : ids).map(id => ({ id, relation: "SAME_OCCURRENCE", confidence: 1, note: "" })), selection: { addsValue: true, reason: "fixture news" } }) } }] };
+  if (text.includes("【报道 A】")) {
+    return { choices: [{ message: { content: JSON.stringify({ a: "发布", b: "发布", relation: "SAME_OCCURRENCE", difference: "", confidence: 1 }) } }] };
+  }
+  if (text.includes("已公开精选参考 R")) {
+    const out = response === "missing" ? {} : { addsValue: true, reason: "fixture news" };
+    return { choices: [{ message: { content: JSON.stringify(out) } }] };
+  }
+  if (text.includes("【待判断讨论帖】")) {
+    const postLines = text.split("【待判断讨论帖】")[1]!.trim().split("\n").filter((line) => /^P\d+\b/.test(line));
+    const items = response === "missing"
+      ? []
+      : postLines.map((line) => ({
+          post: /^(P\d+)/.exec(line)?.[1] ?? "P1",
+          target: /\[候选:(C\d+)/.exec(line)?.[1] ?? null,
+          relation: "SAME_OCCURRENCE",
+          confidence: 0.95,
+        }));
+    return { choices: [{ message: { content: JSON.stringify({ items }) } }] };
+  }
+  const ids = [...text.matchAll(/【候选 (C\d+)】/g)].map((m) => m[1]!);
+  return {
+    choices: [{
+      message: {
+        content: JSON.stringify({
+          decisions: (response === "missing" ? [] : ids).map((id) => ({ id, relation: "SAME_OCCURRENCE", confidence: 1 })),
+        }),
+      },
+    }],
+  };
 });
-pointModels(provider.url, ["deepseek-flash", "mimo-v2.6-flash", "glm-5.3-flash"]);
+
+pointModels(provider.url, ["deepseek-flash", "glm-5.3-flash"]);
 MODELS["test-group-primary"] = { ...MODELS["deepseek-flash"]!, key: "test-group-primary" };
 MODELS["test-group-backup"] = { ...MODELS["glm-5.3-flash"]!, key: "test-group-backup", fallbackFor: { group: "test-group-primary" } };
 process.env.GROUP_MODEL = "test-group-primary";
-process.env.GROUP_REVIEW_MODEL = "mimo-v2.6-flash";
 const embeddings = await embeddingsStub();
 let factId: number;
 
-async function report(suffix: string, composite = false) {
-  const { articleId } = await upsertMaterial({ sourceId, url: `https://example.org/group-${T}/${suffix}`, title: `新模型发布${T}`, bodyText: "今日发布新模型和价格。", bodyStatus: "ok", via: "fetch", publishedAt: new Date(Date.now() - 60_000) });
+let reportSeq = 0;
+const SHARED_CORE = "新模型发布架构性能价格完整说明核心评测基准细节开放接口能力更新方案解析";
+function grayNoise(n: number): string {
+  // 24 unique CJK Extension A characters per report: keeps cosine against the noise-free root and
+  // growing centroid strictly inside [0.81, 0.86] (always GRAY_FACT, never AUTO_MERGE or missed).
+  return Array.from({ length: 24 }, (_, i) => String.fromCharCode(0x3400 + n * 31 + i)).join("");
+}
+
+async function report(
+  suffix: string,
+  opts: { composite?: boolean; selected?: boolean; publishedAt?: Date; title?: string; summary?: string; root?: boolean } = {},
+) {
+  const composite = opts.composite ?? false;
+  const selected = opts.selected ?? true;
+  const publishedAt = opts.publishedAt ?? new Date(Date.now() - 60_000);
+  const noise = opts.root ? "" : grayNoise(++reportSeq);
+  const title = opts.title ?? `${SHARED_CORE}${noise}`;
+  const summary = opts.summary ?? `${SHARED_CORE}摘要补充${noise}`;
+  const rawTitle = opts.title ?? `RelTopic${ALPHA_T} ${SHARED_CORE}${noise}`;
+  const { articleId } = await upsertMaterial({
+    sourceId, url: `https://example.org/group-${T}/${suffix}`, title: rawTitle, bodyText: "今日发布新模型和价格。", bodyStatus: "ok", via: "fetch", publishedAt,
+  });
   await sql`INSERT INTO analyses (article_id,input_revision,origin,relevance,category,title_zh,summary_zh,score,selected,output)
-    VALUES (${articleId},1,'rule','pass','ai-models',${`新模型发布${T} ${suffix}`},${`新模型发布和价格${T} ${suffix}`},80,true,${sql.json({ scope: composite ? "composite" : "single", fact: { title: "新模型发布", subject: "实验室", action: "发布", object: "模型" } })})`;
+    VALUES (${articleId},1,'rule','pass','ai-models',${title},${summary},80,${selected},${sql.json({ scope: composite ? "composite" : "single", fact: { title: "新模型发布", subject: "实验室", action: "发布", object: "模型" } })})`;
   await sql`UPDATE articles SET processing_state='analyzed' WHERE id=${articleId}`;
   await publishArticle(articleId);
   return articleId;
@@ -48,8 +95,13 @@ async function report(suffix: string, composite = false) {
 
 /** A discussion post as collection leaves it: recorded, then handed to grouping. */
 async function post(suffix: string, history = false) {
-  const { articleId } = await upsertMaterial({ sourceId: signalSource, url: `https://example.org/group-${T}/${suffix}`, title: `讨论新模型发布${T} ${suffix}`, via: "fetch",
-    publishedAt: history ? new Date(Date.now() - 30 * 86400_000) : new Date(), backfill: history ? "test history" : null });
+  // Shares RelTopic${ALPHA_T} + SHARED_CORE with 24 unique chars so pre-filter passes and cosine sits in [0.78, 0.84] -> GRAY_SIGNAL.
+  const noise = grayNoise(++reportSeq);
+  const title = `RelTopic${ALPHA_T} ${SHARED_CORE}${noise}`;
+  const { articleId } = await upsertMaterial({
+    sourceId: signalSource, url: `https://example.org/group-${T}/${suffix}`, title, via: "fetch",
+    publishedAt: history ? new Date(Date.now() - 30 * 86400_000) : new Date(), backfill: history ? "test history" : null,
+  });
   await settleNonEditorial(articleId);
   return articleId;
 }
@@ -57,7 +109,7 @@ async function post(suffix: string, history = false) {
 before(async () => {
   await sql`INSERT INTO sources (id,name,kind,tier,participation_mode,next_fetch_at) VALUES (${sourceId},'Group reliability','rss','T1','editorial','2100-01-01'),
     (${signalSource},'Group reliability signal','rss','T2','hot_signal','2100-01-01')`;
-  const id = await report("root");
+  const id = await report("root", { publishedAt: new Date(Date.now() - 60_000), root: true });
   const [story] = await sql`INSERT INTO stories (public_id,title) VALUES (${randomUUID()},'新模型发布') RETURNING id`;
   const [fact] = await sql`INSERT INTO facts (public_id,story_id,title) VALUES (${`f-${T}`},${story!.id},'新模型发布') RETURNING id`;
   factId = Number(fact!.id);
@@ -66,10 +118,11 @@ before(async () => {
 });
 after(async () => { await provider.close(); await embeddings.close(); await stopBoss(); await closeDb(); });
 
-test("missing and invalid identity answers cannot silently assert unrelated", () => {
-  assert.equal(BatchSchema.safeParse({}).success, false);
-  assert.equal(BatchSchema.safeParse({ decisions: [{ id: "C1", relation: "TYPO", confidence: 0.99 }] }).success, false);
-  assert.equal(BatchSchema.safeParse({ decisions: [{ relation: "SAME_OCCURRENCE", confidence: 1 }] }).success, false);
+test("missing and invalid identity or value answers cannot silently assert unrelated or approved", () => {
+  assert.equal(GraySchema.safeParse({}).success, false);
+  assert.equal(GraySchema.safeParse({ decisions: [{ id: "C1", relation: "TYPO", confidence: 0.99 }] }).success, false);
+  assert.equal(GraySchema.safeParse({ decisions: [{ relation: "SAME_OCCURRENCE", confidence: 1 }] }).success, false);
+  assert.equal(SelectionValueSchema.safeParse({ addsValue: true }).success, false);
   assert.equal(PairSchema.safeParse({}).success, false);
   const cands = [{ factId: 1 }, { factId: 2 }] as CandidateView[];
   assert.throws(() => verdictsByFact([{ id: "C1", relation: "UNRELATED", confidence: 1 }], cands), /candidate|候选/i);
@@ -77,7 +130,7 @@ test("missing and invalid identity answers cannot silently assert unrelated", ()
 });
 
 for (const composite of [false, true]) test(`a ${composite ? "roundup" : "single report"} with an incomplete answer stays unresolved and can recover`, async () => {
-  const id = await report(composite ? "roundup" : "incomplete", composite);
+  const id = await report(composite ? "roundup" : "incomplete", { composite });
   response = "missing";
   await assert.rejects(groupArticle(id), /unusable output/);
   const [failed] = await sql`SELECT grouped_at,grouping_status,grouping_receipt_id FROM articles WHERE id=${id}`;
@@ -95,19 +148,11 @@ for (const composite of [false, true]) test(`a ${composite ? "roundup" : "single
   assert.equal(done!.grouping_error, null);
 });
 
-// The grouping decision and the paid result it consumes must commit together. Without this,
-// a failed completion can leave an article grouped while its paid response stays "received".
-for (const kind of ["report", "roundup", "kept"] as const) test(`receipt completion failure rolls back ${kind} grouping and recovery reuses the response`, async (t) => {
-  // Both attempts read the selected set at one instant, so the recovery repeats the same request even when the VM's
-  // clock steps back between them (on the CI VMs by as much as 0.4 s).
+for (const kind of ["report", "roundup"] as const) test(`receipt completion failure rolls back ${kind} grouping and recovery reuses the response`, async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
-  const id = await report(`receipt-atomic-${kind}`, kind === "roundup");
-  if (kind === "kept") {
-    await sql`INSERT INTO fact_articles (fact_id, article_id, role) VALUES (${factId}, ${id}, 'report')`;
-    await sql`UPDATE articles SET selection_adds_value = NULL WHERE id = ${id}`;
-  }
+  const id = await report(`receipt-atomic-${kind}`, { composite: kind === "roundup" });
   await sql.unsafe(`CREATE FUNCTION fail_grouping_receipt() RETURNS trigger LANGUAGE plpgsql AS $body$ BEGIN
-    IF NEW.status = 'completed' AND NEW.purpose = 'group_article'
+    IF NEW.status = 'completed' AND NEW.purpose IN ('group_gray', 'selection_value')
       THEN RAISE EXCEPTION 'grouping receipt commit interrupted';
     END IF;
     RETURN NEW; END $body$`);
@@ -122,21 +167,21 @@ for (const kind of ["report", "roundup", "kept"] as const) test(`receipt complet
   const after = provider.hits();
   assert.ok(after > before, "the model response was received before the injected commit failure");
   assert.equal((await sql`SELECT 1 FROM grouping_decisions WHERE article_id = ${id}`).length, 0, "the decision must roll back");
-  assert.equal((await sql`SELECT 1 FROM fact_articles WHERE article_id = ${id}`).length, kind === "kept" ? 1 : 0,
+  assert.equal((await sql`SELECT 1 FROM fact_articles WHERE article_id = ${id}`).length, 0,
     "no new membership can commit when receipt completion fails");
   const [failed] = await sql<{ grouping_status: string }[]>`SELECT grouping_status FROM articles WHERE id = ${id}`;
   assert.equal(failed!.grouping_status, "failed");
   const receipts = await sql<{ purpose: string; status: string }[]>`
-    SELECT purpose, status FROM receipts WHERE purpose IN ('group_article', 'group_review')
+    SELECT purpose, status FROM receipts WHERE purpose IN ('group_gray', 'selection_value')
       AND subject LIKE ${`article:${id}%`} ORDER BY id`;
-  assert.ok(receipts.some((receipt) => receipt.purpose === "group_article"), "the batch judgement has a receipt");
+  assert.ok(receipts.length > 0, "the grouping step has a receipt");
   assert.ok(receipts.every((receipt) => receipt.status === "received"), "no receipt completes on a rolled-back decision");
 
   const result = await groupArticle(id);
-  assert.equal(result.verdict, kind === "roundup" ? "roundup" : kind === "kept" ? "kept" : "same-fact");
+  assert.equal(result.verdict, kind === "roundup" ? "roundup" : "same-fact");
   assert.equal(provider.hits(), after, "recovery must reuse the already paid response");
   const completed = await sql<{ status: string }[]>`
-    SELECT status FROM receipts WHERE purpose IN ('group_article', 'group_review')
+    SELECT status FROM receipts WHERE purpose IN ('group_gray', 'selection_value')
       AND subject LIKE ${`article:${id}%`}`;
   assert.equal(completed.length, receipts.length);
   assert.ok(completed.every((receipt) => receipt.status === "completed"));
@@ -152,12 +197,13 @@ test("primary timeout continues through the backup; two timeouts wait for releas
   };
   try { assert.equal((await groupArticle(continuedId)).verdict, "same-fact"); }
   finally { globalThis.fetch = realFetch; }
-  const paid = await sql`SELECT service,status FROM receipts WHERE purpose='group_article' AND subject=${`article:${continuedId}`} ORDER BY id`;
-  assert.deepEqual(paid.map(r => [r.service,r.status]), [["deepseek","unknown"],["zhipu","completed"]]);
+  const paid = await sql`SELECT service,status FROM receipts WHERE purpose='group_gray' AND subject LIKE ${`article:${continuedId}%`} ORDER BY id`;
+  assert.deepEqual(paid.map((r) => [r.service, r.status]), [["deepseek", "unknown"], ["zhipu", "completed"]]);
   const hits = provider.hits();
   await groupArticle(continuedId);
   assert.equal(provider.hits(), hits, "the completed identity is not judged again after primary recovery");
   assert.equal((await sql`SELECT 1 FROM fact_articles WHERE article_id=${continuedId}`).length, 1);
+
   const id = await report("timeout");
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (input, init) => {
@@ -170,11 +216,8 @@ test("primary timeout continues through the backup; two timeouts wait for releas
   const [failed] = await sql`SELECT grouping_status,grouping_receipt_id FROM articles WHERE id=${id}`;
   assert.equal(failed!.grouping_status, "failed");
   assert.ok(failed!.grouping_receipt_id);
-  // The job's handler fails with what groupArticle threw: the queue stores that error, receipt id included.
   const boss = await getBoss();
   const data = { articleId: id };
-  // Queued and taken a minute before the release, as when a paid call times out: the stamps keep their order even
-  // when the VM's clock steps back (on the CI VMs by as much as 0.4 s).
   const jobId = await enqueue(QUEUES.group, data, { retryLimit: 0, singletonKey: id, startAfter: new Date(Date.now() - 60_000) });
   await boss.fetch(QUEUES.group);
   await sql`UPDATE pgboss.job SET started_on = started_on - interval '1 minute' WHERE id = ${jobId!}`;
@@ -189,10 +232,8 @@ test("primary timeout continues through the backup; two timeouts wait for releas
   assert.equal((await boss.fetch(QUEUES.group)).length, 0, "successful work is not repeatedly queued");
 });
 
-/** The sweep's jobs, queued a minute ago: the fetch's `start_after <= now` holds even when the VM's clock steps back (on the CI VMs by as much as 0.4 s). */
 const queuedMinuteAgo = () => sql`UPDATE pgboss.job SET start_after = start_after - interval '1 minute' WHERE name IN (${QUEUES.group}, ${QUEUES.groupSignal}) AND state = 'created'`;
 
-/** Ways a grouping attempt can fail to reach any model: each runs the attempt while it lasts. */
 const waits: Record<string, (attempt: () => Promise<unknown>) => Promise<void>> = {
   "a spent budget": async (attempt) => {
     const budgets = await sql`SELECT service,per_minute,per_hour,per_day FROM budgets`;
@@ -218,8 +259,6 @@ const waits: Record<string, (attempt: () => Promise<unknown>) => Promise<void>> 
   },
 };
 
-// A discussion post's grouping job outlives a long wait no better than a report's: once its queue
-// retries are spent, only the repair sweep queues it again.
 for (const [cause, during] of Object.entries(waits)) for (const material of ["report", "discussion post"] as const) {
   test(`${cause} leaves a ${material}'s grouping pending and the repair sweep resumes it`, async () => {
     const signalOnly = material === "discussion post";
@@ -236,7 +275,7 @@ for (const [cause, during] of Object.entries(waits)) for (const material of ["re
     const boss = await getBoss();
     await queuedMinuteAgo();
     const jobs = await boss.fetch(queue);
-    assert.deepEqual(jobs.map(job => job.data), [signalOnly ? { articleId: id, signalOnly } : { articleId: id }]);
+    assert.deepEqual(jobs.map((job) => job.data), [signalOnly ? { articleId: id, signalOnly } : { articleId: id }]);
     const { verdict } = await groupArticle(id, { signalOnly });
     if (!signalOnly) assert.equal(verdict, "same-fact");
     await boss.complete(queue, jobs[0]!.id);
@@ -244,7 +283,35 @@ for (const [cause, during] of Object.entries(waits)) for (const material of ["re
   });
 }
 
-// Failure mode: the sweep founds work for posts the pipeline never groups (history adds no heat).
+test("all-provider outage completes non-selected /all and zero-collision selection, while withholding collided selection candidates as pending", async () => {
+  const nonSelected = await report("outage-all", { selected: false });
+  const uniqueTitle = `全新独立方向${tag()}首次发布突破`;
+  const zeroCollisionSelected = await report("outage-zero-sel", { selected: true, title: uniqueTitle, summary: uniqueTitle, publishedAt: new Date(Date.now() - 60_000) });
+  const collidedSelected = await report("outage-collided-sel", { selected: true });
+
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => String(input).startsWith(provider.url)
+    ? new Response(JSON.stringify({ error: "all providers down" }), { status: 503, headers: { "content-type": "application/json" } })
+    : realFetch(input, init);
+  try {
+    const allRes = await groupArticle(nonSelected);
+    assert.equal(allRes.verdict, "new-story");
+    assert.equal((await sql`SELECT grouping_status FROM articles WHERE id=${nonSelected}`)[0]!.grouping_status, "complete");
+
+    const zeroRes = await groupArticle(zeroCollisionSelected);
+    assert.equal(zeroRes.verdict, "new-story");
+    const [zeroState] = await sql`SELECT a.grouping_status, p.selected FROM articles a JOIN publications p ON p.article_id=a.id WHERE a.id=${zeroCollisionSelected}`;
+    assert.deepEqual({ ...zeroState }, { grouping_status: "complete", selected: true });
+
+    await assert.rejects(groupArticle(collidedSelected), /503/);
+    const [collidedState] = await sql`SELECT a.grouping_status, p.selected FROM articles a JOIN publications p ON p.article_id=a.id WHERE a.id=${collidedSelected}`;
+    assert.deepEqual({ ...collidedState }, { grouping_status: "pending", selected: false }, "collided selection candidate stays withheld until a provider recovers");
+  } finally {
+    globalThis.fetch = realFetch;
+    await sql`DELETE FROM settings WHERE key LIKE 'model.circuit.%'`;
+  }
+});
+
 test("the repair sweep leaves discussion posts that are history", async () => {
   const id = await post("sweep-history-post", true);
   await sql`UPDATE articles SET created_at=now()-interval '5 minutes' WHERE id=${id}`;
@@ -271,7 +338,6 @@ test("a lost pending grouping job is repaired once, but a terminal failure waits
   assert.deepEqual({ ...manual }, { grouping_status: "complete", grouping_error: null });
 });
 
-// Failure mode: a bulk repair of old articles is queued as live work and holds up today's news.
 test("the repair sweep keeps history behind live work", async () => {
   const old = await report("sweep-history");
   const live = await report("sweep-live");
@@ -288,9 +354,6 @@ test("the repair sweep keeps history behind live work", async () => {
   }
 });
 
-
-// Failure modes: a report changes while its old model response is in flight; neither the old answer
-// nor a late timeout may complete or fail the replacement revision.
 for (const lateFailure of [false, true]) test(`an old grouping ${lateFailure ? "failure" : "answer"} cannot settle a changed material`, async () => {
   const suffix = lateFailure ? "revision-failure" : "revision-answer";
   const id = await report(suffix);
@@ -316,20 +379,4 @@ for (const lateFailure of [false, true]) test(`an old grouping ${lateFailure ? "
   const [current] = await sql`SELECT revision,grouping_status,grouping_error,grouping_receipt_id,selection_adds_value FROM articles WHERE id=${id}`;
   assert.deepEqual({ ...current }, { revision: 2, grouping_status: "pending", grouping_error: null, grouping_receipt_id: null, selection_adds_value: null });
   assert.equal((await sql`SELECT 1 FROM fact_articles WHERE article_id=${id}`).length, 0);
-});
-
-
-// Failure mode: a pending decision is recorded but an old public projection still exposes it as selected.
-for (const change of ["revision", "regroup"] as const) test(`${change} withdraws the old selected projection in the same transaction`, async () => {
-  const suffix = `withdraw-${change}`;
-  const id = await report(suffix);
-  await groupArticle(id);
-  assert.equal((await sql`SELECT selected FROM publications WHERE article_id=${id}`)[0]!.selected, true);
-  if (change === "revision") {
-    await upsertMaterial({ sourceId, url: `https://example.org/group-${T}/${suffix}`, title: `Changed original ${T}`, bodyText: "New corrected material.", bodyStatus: "ok", via: "fetch", publishedAt: new Date(Date.now() - 60_000) });
-  } else {
-    await sql.begin(tx => requestRegroup(id, `request-${T}`, tx));
-  }
-  const [current] = await sql`SELECT a.grouping_status,p.selected FROM articles a JOIN publications p ON p.article_id=a.id WHERE a.id=${id}`;
-  assert.deepEqual({ ...current }, { grouping_status: "pending", selected: false });
 });

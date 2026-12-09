@@ -1,11 +1,11 @@
 // Merging stories: facts and heat evidence move into the surviving story, and the old
-// public id keeps answering as an alias. Editors merge from the admin; grouping merges when two
-// stories turn out to be one (consolidate in group.ts). Merging facts: one happening that grew two
-// facts becomes one, so its reports share one card (cards.ts).
+// public id keeps answering as an alias. Editors merge from the admin; grouping redirects emptied
+// stories and folds complete-link conflict-free delayed bridge facts.
 import { sql, type Tx } from "../db.ts";
 import { audit } from "../audit.ts";
 import { enqueue, QUEUES } from "../jobs/queue.ts";
 import { republishTx } from "../publication/publish.ts";
+import { activeEditorialIndex } from "./index.ts";
 
 /** The moves of a story merge, in the caller's transaction. Null when missing/already merged, or when grouping would change an editor-confirmed identity. */
 async function mergeStoryTx(tx: Tx, fromId: number, intoId: number, actor: string): Promise<true | null> {
@@ -37,7 +37,7 @@ async function mergeStoryTx(tx: Tx, fromId: number, intoId: number, actor: strin
 /** Null when missing/already merged, or when grouping would change an editor-confirmed identity. */
 export async function mergeStoryInto(fromId: number, intoId: number, reason: string, actor: string): Promise<{ moved: number } | null> {
   if (fromId === intoId) throw new Error("cannot merge a story into itself");
-  return sql.begin(async (tx) => {
+  const result = await sql.begin(async (tx) => {
     // Locks in mergeFactInto's order, facts, then their reports, then the stories: corrections and
     // grouping take an article's row lock before its story's, a single publication before its fact's
     // seat, and each republication below holds its seat until commit. NO KEY UPDATE leaves the key
@@ -52,6 +52,8 @@ export async function mergeStoryInto(fromId: number, intoId: number, reason: str
     await audit(actor, "story.merge", `story:${fromId}`, reason, null, { into: intoId }, { db: tx });
     return { moved: articles.length };
   });
+  if (result) activeEditorialIndex.mergeStory(fromId, intoId);
+  return result;
 }
 
 /**
@@ -62,7 +64,7 @@ export async function mergeStoryInto(fromId: number, intoId: number, reason: str
  */
 export async function mergeFactInto(fromId: number, intoId: number, reason: string, actor: string): Promise<{ moved: number } | null> {
   if (fromId === intoId) throw new Error("cannot merge a fact into itself");
-  return sql.begin(async (tx) => {
+  const outcome = await sql.begin(async (tx) => {
     const facts = await tx<{ id: number; story_id: number | null }[]>`SELECT id, story_id FROM facts WHERE id IN (${fromId}, ${intoId}) ORDER BY id FOR UPDATE`;
     const fromStory = facts.find((f) => Number(f.id) === fromId)?.story_id ?? null;
     const intoStory = facts.find((f) => Number(f.id) === intoId)?.story_id ?? null;
@@ -103,6 +105,7 @@ export async function mergeFactInto(fromId: number, intoId: number, reason: stri
           AND NOT EXISTS (SELECT 1 FROM fact_articles m WHERE m.article_id = d.article_id AND m.manual)
         ORDER BY d.article_id, d.id DESC)
       UPDATE grouping_decisions d SET fact_id = ${intoId}, story_id = ${intoStory} FROM latest WHERE d.id = latest.id AND latest.fact_id = ${fromId} RETURNING d.article_id`;
+    let storyMerged = false;
     if (fromStory && fromStory !== intoStory) {
       const evidence = [...moved.filter((m) => m.role !== "mention").map((m) => m.article_id), ...posts.map((p) => p.article_id)];
       // A report with evidence in both stories keeps one row: (story, article) is unique.
@@ -120,12 +123,24 @@ export async function mergeFactInto(fromId: number, intoId: number, reason: stri
         await tx`UPDATE facts SET story_id = ${intoStory}, updated_at = now() WHERE id = ${fromId}`;
         await enqueue(QUEUES.digest, { storyId: fromStory }, { singletonKey: `story:${fromStory}` }, tx);
       } else if (await mergeStoryTx(tx, fromStory, intoStory, actor)) {
+        storyMerged = true;
         await audit(actor, "story.merge", `story:${fromStory}`, `报道已全部并入另一个事实，旧地址跳到报道所在事件（事实 ${fromId}）`, null, { into: intoStory }, { db: tx });
       }
     }
     for (const { article_id } of moved) await republishTx(tx, article_id);
     await enqueue(QUEUES.digest, { storyId: intoStory }, { singletonKey: `story:${intoStory}` }, tx);
     await audit(actor, "fact.merge", `fact:${fromId}`, reason, null, { into: intoId, moved: moved.length }, { db: tx });
-    return { moved: moved.length };
+    return { moved: moved.length, fromStory: fromStory === null ? null : Number(fromStory), intoStory: Number(intoStory), storyMerged };
   });
+  if (!outcome) return null;
+  activeEditorialIndex.invalidateFact(fromId);
+  activeEditorialIndex.invalidateFact(intoId);
+  if (outcome.fromStory !== null && outcome.fromStory !== outcome.intoStory) {
+    if (outcome.storyMerged) activeEditorialIndex.mergeStory(outcome.fromStory, outcome.intoStory);
+    else {
+      activeEditorialIndex.invalidateStory(outcome.fromStory);
+      activeEditorialIndex.invalidateStory(outcome.intoStory);
+    }
+  }
+  return { moved: outcome.moved };
 }

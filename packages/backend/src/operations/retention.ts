@@ -79,8 +79,9 @@ export async function pruneOperationalData(now: Date) {
   // Derived caches (proxied images, share cards and posters) are rebuilt on demand.
   const prunedCache = (await removeOlderThan(path.join(config.dataDir, "imgcache"), derivedCacheMs, now.getTime())) + (await removeOlderThan(path.join(config.dataDir, "ogcache"), derivedCacheMs, now.getTime()));
   const prunedReceiptPayloads = await pruneCompletedReceiptResponses(new Date(now.getTime() - RECEIPT_PAYLOAD_DAYS * DAY_MS));
+  // Keep 65 days of editorial article vectors (60d active/reading window + 5d buffer) and prune any legacy kind='fact' rows.
   const prunedEmbeddings = await pruneExpiredEmbeddings({
-    candidateBefore: new Date(now.getTime() - (RECALL_DAYS + 7) * DAY_MS),
+    candidateBefore: new Date(now.getTime() - (RECALL_DAYS + 5) * DAY_MS),
     selectedBefore: new Date(now.getTime() - (READING_DAYS + 5) * DAY_MS),
   });
   return {

@@ -3,6 +3,7 @@ import { enqueue, QUEUES } from "../jobs/queue.ts";
 import { collapseWhitespace } from "../lib/text.ts";
 import { editorialPolicy } from "../modules.ts";
 import { isAwaitingReview, isOriginalSuppressed } from "../publication/rules.ts";
+import { activeEditorialIndex } from "./index.ts";
 
 /**
  * Reconciles stored fact/story titles, conditions and raw evidence quotes after an article's
@@ -43,11 +44,15 @@ export async function syncArticleEventCopyTx(tx: Db, articleId: string): Promise
     || override?.visibility === "withdrawn"
     || (!override?.visibility && (analysis ? analysis.output?.withdrawn === true : pub?.visibility === "withdrawn"));
 
+  const dirtyFacts = new Set<number>();
   const dirtyStories = new Set<number>();
   if (suppressOriginal || withdrawn) {
     const cleared = await tx`UPDATE fact_articles SET evidence = NULL WHERE article_id = ${articleId} AND evidence IS NOT NULL`;
-    if (cleared.count) {
-      for (const m of memberships) if (m.story_id !== null) dirtyStories.add(Number(m.story_id));
+    if (cleared.count || withdrawn) {
+      for (const m of memberships) {
+        dirtyFacts.add(Number(m.fact_id));
+        if (m.story_id !== null) dirtyStories.add(Number(m.story_id));
+      }
     }
   }
 
@@ -99,6 +104,7 @@ export async function syncArticleEventCopyTx(tx: Db, articleId: string): Promise
             object = ${cleaned.object},
             updated_at = now()
         WHERE id = ${factId}`;
+      dirtyFacts.add(factId);
       if (m.story_id !== null && factEvidenceChanged) dirtyStories.add(Number(m.story_id));
     }
   }
@@ -132,7 +138,9 @@ export async function syncArticleEventCopyTx(tx: Db, articleId: string): Promise
     }
   }
 
+  for (const factId of dirtyFacts) activeEditorialIndex.invalidateFact(factId);
   for (const storyId of dirtyStories) {
+    activeEditorialIndex.invalidateStory(storyId);
     await enqueue(QUEUES.digest, { storyId }, { singletonKey: `story:${storyId}` }, tx);
   }
 }

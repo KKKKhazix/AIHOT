@@ -9,6 +9,7 @@ import { groupingReset } from "../content/provenance.ts";
 import { publishArticle, publishArticleTx } from "../publication/publish.ts";
 import { recordSignal, resetAutomatic } from "./group.ts";
 import { composeStoryDigest } from "./digest.ts";
+import { activeEditorialIndex, signalWaitingRing } from "./index.ts";
 import { mergeStoryInto } from "./merge.ts";
 import { emit } from "../modules.ts";
 
@@ -28,9 +29,13 @@ export async function detachFromFact(id: string, reason: string, actor: string) 
     const storyIds = [...new Set([...storyRows, ...signals].map((r) => r.story_id))];
     await tx`INSERT INTO grouping_overrides (article_id, reason, actor) VALUES (${id}, ${reason}, ${actor})
              ON CONFLICT (article_id) DO UPDATE SET reason = EXCLUDED.reason, actor = EXCLUDED.actor, created_at = now()`;
-    await tx`UPDATE articles SET grouped_at = now(), grouping_status = 'complete', grouping_receipt_id = NULL, grouping_error = NULL, selection_adds_value = true, selection_value_reason = NULL WHERE id = ${id}`;
+    await tx`UPDATE articles SET grouped_at = now(), grouping_status = 'complete', grouping_receipt_id = NULL, grouping_error = NULL,
+      selection_adds_value = true, selection_value_reason = NULL WHERE id = ${id}`;
     return { facts: factIds, stories: storyIds };
   });
+  for (const factId of facts) activeEditorialIndex.invalidateFact(Number(factId));
+  for (const storyId of stories) activeEditorialIndex.invalidateStory(Number(storyId));
+  signalWaitingRing.remove(id);
   await publishArticle(id);
   // The fact's other reports may take a new reading-group anchor.
   if (facts.length) {
@@ -68,10 +73,16 @@ export async function moveToFact(id: string, factPublicId: string, reason: strin
     await tx`DELETE FROM story_signals WHERE article_id = ${id} AND story_id <> ${target.story_id}`;
     const [source] = await tx<{ id: string; signal_group_id: string | null }[]>`SELECT id, signal_group_id FROM sources WHERE id = ${article.source_id}`;
     await recordSignal(tx, target.story_id, id, source!, "editorial", article.at);
-    await tx`UPDATE articles SET grouped_at = now(), grouping_status = 'complete', grouping_receipt_id = NULL, grouping_error = NULL, selection_adds_value = true, selection_value_reason = NULL WHERE id = ${id}`;
+    await tx`UPDATE articles SET grouped_at = now(), grouping_status = 'complete', grouping_receipt_id = NULL, grouping_error = NULL,
+      selection_adds_value = true, selection_value_reason = NULL WHERE id = ${id}`;
     return { fact: Number(target.id), story: Number(target.story_id), facts, stories };
   });
   if (!moved) return null;
+  activeEditorialIndex.invalidateFact(moved.fact);
+  for (const factId of moved.facts) activeEditorialIndex.invalidateFact(factId);
+  activeEditorialIndex.invalidateStory(moved.story);
+  for (const storyId of moved.stories) activeEditorialIndex.invalidateStory(storyId);
+  signalWaitingRing.remove(id);
   await publishArticle(id);
   // The old facts' other reports may take a new reading-group anchor.
   if (moved.facts.length) {
@@ -128,6 +139,8 @@ export async function requestRegroup(articleId: string, requestId: string, db: D
   await db`DELETE FROM grouping_overrides WHERE article_id = ${articleId}`;
   await resetAutomatic(db as Tx, articleId);
   await db`UPDATE articles SET ${groupingReset()} WHERE id = ${articleId}`;
+  for (const r of previous) activeEditorialIndex.invalidateStory(Number(r.story_id));
+  signalWaitingRing.remove(articleId);
   const published = await publishArticleTx(db as Tx, articleId);
   if (published?.changed || previous.length) await emit("articleChanged", {
     id: articleId, kind: "content", reduced: published?.reduced, reason: "regroup requested", previousStoryIds: previous.map((r) => r.story_id),

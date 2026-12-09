@@ -47,7 +47,7 @@ async function main() {
   const rows = parseRelationGoldJsonl(readFileSync(path.resolve(REPO_ROOT, values.gold!), "utf8"));
   const sample = sampleCases(rows, { split: values.split!, n, seed });
 
-  const models = await evalModels(values.models, "groupReview");
+  const models = await evalModels(values.models, "group");
 
   const report: Record<string, unknown> = {};
   for (const model of models) {

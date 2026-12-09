@@ -24,9 +24,9 @@ import { chatJson } from "../providers/llm.ts";
 import { completeReceipt, failedReceiptId, failureKind, stopsBatchRun } from "../providers/receipts.ts";
 import { shutdownSignal } from "../lib/shutdown.ts";
 import * as english from "../publication/english.ts";
-import { copyKey, HAN, needsEnglish, originalShown, usableCopy, wantedIn, type Wanted, type WantedText } from "../publication/english.ts";
+import { clearEnglishCopyCache, copyKey, HAN, needsEnglish, originalShown, usableCopy, wantedIn, type Wanted, type WantedText } from "../publication/english.ts";
 import { loadChangelog } from "../site/meta.ts";
-import { serverModules } from "../modules.ts";
+import { emit, serverModules } from "../modules.ts";
 import { latestHotRanking } from "../publication/hot.ts";
 import { listReports, loadReport, type ReportKind } from "../publication/reports.ts";
 import { publicSourceName } from "../publication/rules.ts";
@@ -682,11 +682,18 @@ export async function translateEnglish(opts: { budgetMs?: number } = {}): Promis
     if (exhausted) return false;
     return true;
   };
+  const finish = async (): Promise<Totals> => {
+    if (totals.stored > 0 && !shutdownSignal.signal.aborted) {
+      clearEnglishCopyCache();
+      await emit("englishStored", { stored: totals.stored });
+    }
+    return totals;
+  };
   if (mark && idleMark === mark && started - lastFullScan < 60 * 60_000) {
     // Modules can update their own text independently of the engine's tables.
     try { await send(await moduleTexts()); }
     catch (error) { if (!shutdownSignal.signal.aborted && !stopsBatchRun(error)) throw error; }
-    return totals;
+    return finish();
   }
   idleMark = null;
   const fallbackUpdatedSince = new Date(started - INITIAL_UPDATED_WINDOW_MS);
@@ -714,29 +721,29 @@ export async function translateEnglish(opts: { budgetMs?: number } = {}): Promis
     moduleTexts,
   ];
   try {
-    if (!left() || !(await send(await sources[0]!()))) return totals;
-    if (!left() || !(await send(await sources[1]!()))) return totals;
-    if (!left() || !(await runUpdatedItems())) return totals;
+    if (!left() || !(await send(await sources[0]!()))) return finish();
+    if (!left() || !(await send(await sources[1]!()))) return finish();
+    if (!left() || !(await runUpdatedItems())) return finish();
     for (const read of sources.slice(2)) {
-      if (!left() || !(await send(await read()))) return totals;
+      if (!left() || !(await send(await read()))) return finish();
     }
     for (const older of [olderItems, olderStories, olderIssues]) {
       while (left()) {
         const step = await older();
         if (!step) break;
-        if (!(await send(step.texts))) return totals;
+        if (!(await send(step.texts))) return finish();
         // A step with a text still to try stays the next one: a failed text is asked again only while a page shows it.
         if (await unfinished(step.texts)) break;
         await step.done();
       }
     }
   } catch (error) {
-    if (shutdownSignal.signal.aborted || stopsBatchRun(error)) return totals;
+    if (shutdownSignal.signal.aborted || stopsBatchRun(error)) return finish();
     throw error;
   }
   if (mark && generation === idleGeneration && left() && !totals.calls) {
     idleMark = mark;
     lastFullScan = started;
   }
-  return totals;
+  return finish();
 }

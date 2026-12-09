@@ -98,19 +98,32 @@ export class ResponseStore<T extends CachedResponse> {
     pending.resolve(entry);
   }
 
-  invalidate(scope: string) {
+  invalidate(scope: string, opts?: { preserve?: (pathname: string) => boolean }) {
+    const preserve = opts?.preserve;
     if (!scope || scope === "all") {
-      this.epoch++;
-      this.entries.clear();
-      this.inflight.clear();
-      this.bytes = 0;
+      if (!preserve) {
+        this.epoch++;
+        this.entries.clear();
+        this.inflight.clear();
+        this.bytes = 0;
+        return;
+      }
+      for (const [key, entry] of this.entries) {
+        if (!preserve(entry.pathname)) this.remove(key, entry);
+      }
+      for (const [key, pending] of this.inflight) {
+        if (!preserve(pending.pathname)) {
+          pending.invalidated = true;
+          this.inflight.delete(key);
+        }
+      }
       return;
     }
     for (const [key, entry] of this.entries) {
-      if (shouldEvictPath(entry.pathname, scope)) this.remove(key, entry);
+      if (shouldEvictPath(entry.pathname, scope) && !preserve?.(entry.pathname)) this.remove(key, entry);
     }
     for (const [key, pending] of this.inflight) {
-      if (shouldEvictPath(pending.pathname, scope)) {
+      if (shouldEvictPath(pending.pathname, scope) && !preserve?.(pending.pathname)) {
         pending.invalidated = true;
         this.inflight.delete(key);
       }

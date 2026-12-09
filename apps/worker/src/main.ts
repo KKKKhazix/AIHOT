@@ -6,7 +6,7 @@ import { setOriginConcurrencyLimit } from "@aihot/backend/lib/http-fetch";
 import { dispatchLocalCacheInvalidation, listenPublicCache } from "@aihot/backend/lib/cache-notify";
 import { closeDb, setDbSessionTimeouts } from "@aihot/backend/db";
 import { getBoss, stopBoss, workModuleQueues } from "@aihot/backend/jobs/queue";
-import { installModules, stopModules } from "@aihot/backend/modules";
+import { installModules, startModules, stopModules } from "@aihot/backend/modules";
 import { SERVER_MODULES } from "@aihot/site/modules/server";
 import { registerContentJobs } from "@aihot/backend/jobs/content";
 import { registerSourceJobs } from "@aihot/backend/jobs/sources";
@@ -37,6 +37,7 @@ await registerPublicationJobs(boss);
 await workModuleQueues(boss);
 await registerSchedules(boss);
 const heartbeat = startHeartbeat("worker");
+await startModules();
 const release = process.env.AIHOT_RELEASE ?? "dev";
 console.log(JSON.stringify({ level: "info", svc: "worker", release, msg: "worker started", pid: process.pid }));
 

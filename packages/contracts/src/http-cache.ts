@@ -229,3 +229,15 @@ export function pageCacheKey(path: string, search: string): string {
   const allow = route === "/" || route === "/_" ? HOME_PARAMS : route === "/all" ? POOL_PARAMS : undefined;
   return sortedKey(path, new URLSearchParams(search), allow, true);
 }
+
+const FAIL_OPEN_READ_PATH = /^\/(?:en\/)?leaderboard(?:\/|\.data|$)/;
+
+/**
+ * Public read-only snapshot pages backed by immutable disk bundles and periodic materialized indexes.
+ * They stay cached in SSR memory while PG LISTEN is paused or the SSE stream drops, and refresh via
+ * disk snapshot version broadcasts (`event: snapshot`) on switch or reconnect; all other routes stay
+ * strictly fail-closed.
+ */
+export function isFailOpenReadPath(pathname: string): boolean {
+  return FAIL_OPEN_READ_PATH.test(canonicalCachePath(pathname));
+}

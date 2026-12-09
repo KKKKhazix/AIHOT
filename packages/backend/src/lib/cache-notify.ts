@@ -53,6 +53,42 @@ export function dispatchLocalCacheInvalidation(scope: string): void {
   }
 }
 
+const localBroadcasters = new Set<(scope: string, snapshotVersion?: string) => void>();
+
+/** Register an SSE broadcaster for local snapshot version switches independent of PG LISTEN. */
+export function registerLocalCacheBroadcaster(fn: (scope: string, snapshotVersion?: string) => void): () => void {
+  localBroadcasters.add(fn);
+  return () => localBroadcasters.delete(fn);
+}
+
+/** Broadcast a scope invalidation (and optional new snapshot version) to local HTTP/SSR caches without DB access. */
+export function broadcastLocalCacheScope(scope: string, snapshotVersion?: string): void {
+  for (const fn of localBroadcasters) {
+    try { fn(scope, snapshotVersion); } catch { /* isolated */ }
+  }
+}
+
+const snapshotVersionProviders = new Map<string, () => string | null>();
+
+/** Expose the active immutable snapshot version for a scope over loopback SSE handshakes. */
+export function registerSnapshotVersionProvider(scope: string, read: () => string | null): () => void {
+  snapshotVersionProviders.set(scope, read);
+  return () => {
+    if (snapshotVersionProviders.get(scope) === read) snapshotVersionProviders.delete(scope);
+  };
+}
+
+export function currentSnapshotVersions(): Array<[string, string]> {
+  const out: Array<[string, string]> = [];
+  for (const [scope, read] of snapshotVersionProviders) {
+    try {
+      const version = read();
+      if (version) out.push([scope, version]);
+    } catch { /* isolated */ }
+  }
+  return out;
+}
+
 /** Emit a cache invalidation scope (atomically on COMMIT when `db` is a transaction). */
 export async function notifyPublicCache(scope: string, db: Db = sql): Promise<void> {
   await db`SELECT pg_notify(${PUBLIC_CACHE_CHANNEL}, ${scope})`;
@@ -63,6 +99,15 @@ export interface ListenCallbacks {
   onConnect?: () => void;
   /** Fired immediately if the dedicated LISTEN connection drops so caches pause and clear. */
   onDisconnect?: () => void;
+  /**
+   * When true, an initial connection failure does not reject startup: the listener stays
+   * disconnected (fail-closed for DB-backed caches) and reconnects in the background once PG recovers.
+   */
+  allowDegradedStart?: boolean;
+  /** Invoked when an initial degraded connect attempt fails before entering background retry. */
+  onConnectError?: (error: unknown) => void;
+  /** Optional PostgreSQL connection URL override (defaults to config.databaseUrl). */
+  databaseUrl?: string;
 }
 
 /**
@@ -113,7 +158,7 @@ export async function listenPublicCache(
     },
   } as postgres.Options<Record<string, never>>;
 
-  const listenSql = postgres(config.databaseUrl, listenOptions);
+  const listenSql = postgres(callbacks?.databaseUrl ?? config.databaseUrl, listenOptions);
 
   const subscribe = async (): Promise<void> => {
     if (stopped || subscribing) return;
@@ -136,7 +181,20 @@ export async function listenPublicCache(
     }
   };
 
-  await subscribe();
+  try {
+    await subscribe();
+  } catch (err) {
+    if (!callbacks?.allowDegradedStart) {
+      stopped = true;
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      await listenSql.end({ timeout: 2 }).catch(() => {});
+      throw err;
+    }
+    callbacks.onConnectError?.(err);
+  }
 
   return async () => {
     stopped = true;

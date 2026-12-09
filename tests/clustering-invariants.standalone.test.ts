@@ -178,12 +178,13 @@ test("7 adversarial hard-negative classes never auto-merge even at extreme embed
       b: makeItem({ id: "adv-4d", title: "本周 AI 焦点：Claude Opus 5.5 与多项新工具", scope: "composite", publishedAt: hoursAfter(1) }),
       expectedConflict: "HARD_M",
     },
-    // Class 5: Market / stock move vs product launch
+    // Class 5: Market / stock move vs product launch (DIFF_OCC: never auto-merges into Fact or auto-attaches to Story)
     {
       name: "market vs product launch: stock plunge vs chip launch",
       a: makeItem({ id: "adv-5a", title: "英伟达正式发布新一代 Blackwell Ultra 推理芯片" }),
       b: makeItem({ id: "adv-5b", title: "英伟达股价暴跌 8%，市值单日蒸发两千亿美元", publishedAt: hoursAfter(2) }),
-      expectedConflict: "HARD_D",
+      expectedConflict: "DIFF_OCC",
+      cos: 0.86,
     },
     // Class 6: Different host surfaces / platforms
     {
@@ -663,11 +664,198 @@ test("universal rule regressions: years excluded from PV, hyphenated int version
   });
   const sigBase = extractSignature(baseLaunch);
   const sigApp = extractSignature(thirdPartyApp);
-  assert.equal(hardConflictCheck(sigBase, sigApp).level, "HARD_D", "unrelated third-party product piggybacking on a base model must stay hard-blocked");
-  assert.equal(hardConflictCheck(sigApp, sigBase).level, "HARD_D");
+  assert.equal(hardConflictCheck(sigBase, sigApp).level, "DIFF_OCC", "unrelated third-party product piggybacking on a base model must block auto-merge via DIFF_OCC");
+  assert.equal(hardConflictCheck(sigApp, sigBase).level, "DIFF_OCC");
   const [vBase, vApp] = vecPair(0.86);
   const piggyFactPlan = evaluateFactAttach(sigApp, vApp, [factOf(5, 5, baseLaunch, vBase)]);
   assert.notEqual(piggyFactPlan.kind, "AUTO_MERGE", "third-party product powered by a base model must never auto-merge into the model launch");
   const piggyStoryPlan = evaluateStoryAttach(sigApp, vApp, [factOf(5, 5, baseLaunch, vBase)]);
   assert.notEqual(piggyStoryPlan.kind, "ATTACH_STORY", "third-party product powered by a base model must never auto-attach to the model launch story");
+});
+
+// ---------------------------------------------------------------------------
+// 10. Production hotfix regressions: URL artifact scoping + cos guard,
+//     single-side missing vector fallback, word-boundary MARKET, edition tier
+//     notation, roundup precision, and executive/entity alias unification
+// ---------------------------------------------------------------------------
+test("URL artifact extraction prevents HF blog & GitHub sub-page collisions and enforces artifactMinCos + time guard", () => {
+  const hfBlogA = extractSignature(makeItem({ id: "art-1", title: "Acme Robotics Sim2Real guide", url: "https://huggingface.co/blog/acme/sim2real-guide" }));
+  const hfBlogB = extractSignature(makeItem({ id: "art-2", title: "Acme Parse dataset release", url: "https://huggingface.co/blog/acme/parse-dataset" }));
+  assert.equal(hfBlogA.artifacts.size, 0, "HF org blog URLs must not collapse into hf:blog/<org>");
+  assert.equal(hfBlogB.artifacts.size, 0);
+
+  const hfDsA = extractSignature(makeItem({ id: "art-3", title: "Dataset A", url: "https://huggingface.co/datasets/acme/ds-alpha" }));
+  const hfDsB = extractSignature(makeItem({ id: "art-4", title: "Dataset B", url: "https://huggingface.co/datasets/acme/ds-beta" }));
+  assert.ok(hfDsA.artifacts.has("hf-dataset:acme/ds-alpha"));
+  assert.ok(hfDsB.artifacts.has("hf-dataset:acme/ds-beta"));
+  assert.equal(hfDsA.artifacts.has("hf:datasets/acme"), false);
+
+  const hfPaper = extractSignature(makeItem({ id: "art-5", title: "Paper via HF", url: "https://huggingface.co/papers/2612.04321" }));
+  const arxivPaper = extractSignature(makeItem({ id: "art-6", title: "Paper via arXiv", url: "https://arxiv.org/abs/2612.04321" }));
+  assert.ok(hfPaper.artifacts.has("arxiv:2612.04321"));
+  assert.ok(arxivPaper.artifacts.has("arxiv:2612.04321"));
+
+  const ghRel1 = extractSignature(makeItem({ id: "art-7", title: "Tool v1.0.0", url: "https://github.com/acme/cli/releases/tag/v1.0.0" }));
+  const ghRel2 = extractSignature(makeItem({ id: "art-8", title: "Tool v1.1.0", url: "https://github.com/acme/cli/releases/tag/v1.1.0" }));
+  const ghNested1 = extractSignature(makeItem({ id: "art-8a", title: "Monorepo v1", url: "https://github.com/acme/cli/releases/tag/release/v1" }));
+  const ghNested2 = extractSignature(makeItem({ id: "art-8b", title: "Monorepo v2", url: "https://github.com/acme/cli/releases/tag/release/v2" }));
+  const ghCaseUpper = extractSignature(makeItem({ id: "art-8c", title: "Upper tag", url: "https://github.com/acme/cli/releases/tag/Release-A" }));
+  const ghCaseLower = extractSignature(makeItem({ id: "art-8d", title: "Lower tag", url: "https://github.com/acme/cli/releases/tag/release-a" }));
+  const ghIssue = extractSignature(makeItem({ id: "art-9", title: "Bug report", url: "https://github.com/acme/cli/issues/42" }));
+  const ghBlob = extractSignature(makeItem({ id: "art-10", title: "Docs update", url: "https://github.com/acme/cli/blob/main/README.md" }));
+  const ghRoot = extractSignature(makeItem({ id: "art-11", title: "Repo launch", url: "https://github.com/acme/cli" }));
+  assert.ok(ghRel1.artifacts.has("github-release:acme/cli@v1.0.0"));
+  assert.ok(ghRel2.artifacts.has("github-release:acme/cli@v1.1.0"));
+  assert.ok(ghNested1.artifacts.has("github-release:acme/cli@release/v1"));
+  assert.ok(ghNested2.artifacts.has("github-release:acme/cli@release/v2"));
+  assert.notEqual([...ghCaseUpper.artifacts][0], [...ghCaseLower.artifacts][0], "case-distinct Git release tags must not collide");
+  assert.ok(ghIssue.artifacts.has("github-issues:acme/cli#42"));
+  assert.equal(ghBlob.artifacts.size, 0, "GitHub file blob URLs must not collapse into bare repo artifact");
+  assert.ok(ghRoot.artifacts.has("github:acme/cli"));
+  assert.equal(ghRel1.artifacts.has("github:acme/cli"), false);
+
+  // Even when two articles share an exact artifact URL, low cosine (< 0.60) must route to GRAY_FACT instead of blind AUTO_MERGE.
+  const artBase = makeItem({ id: "art-g1", title: "Acme releases Helios engine", url: "https://github.com/acme/helios", publishedAt: hoursAfter(0) });
+  const artUnrelated = makeItem({ id: "art-g2", title: "Security advisory on unrelated Linux dependency", url: "https://github.com/acme/helios", publishedAt: hoursAfter(4) });
+  const [vLowA, vLowB] = vecPair(0.46);
+  const lowPlan = evaluateFactAttach(extractSignature(artUnrelated), vLowB, [factOf(1, 1, artBase, vLowA)]);
+  assert.equal(lowPlan.kind, "GRAY_FACT", "sharedArtifact with cosine < 0.60 must defer to GRAY_FACT, never blind AUTO_MERGE");
+
+  const [vHiA, vHiB] = vecPair(0.75);
+  const hiPlan = evaluateFactAttach(extractSignature(artUnrelated), vHiB, [factOf(1, 1, artBase, vHiA)]);
+  assert.equal(hiPlan.kind, "AUTO_MERGE", "sharedArtifact with cosine >= 0.60 within fact window auto-merges");
+
+  // Offline CG-UF must distinguish real zero/negative cosine from missing vector (null) on sharedArtifact.
+  const offlineNeg = runOfflineCgUf([artBase, artUnrelated], () => -0.05);
+  assert.notEqual(offlineNeg.partition.get("art-g1"), offlineNeg.partition.get("art-g2"), "offline CG-UF must not merge negative cosine sharedArtifact");
+  assert.equal(offlineNeg.factGrayCount, 1);
+  const offlineZero = runOfflineCgUf([artBase, artUnrelated], () => 0);
+  assert.notEqual(offlineZero.partition.get("art-g1"), offlineZero.partition.get("art-g2"), "offline CG-UF must not treat numeric 0 cosine as missing vector");
+  const offlineMissing = runOfflineCgUf([artBase, artUnrelated], () => null);
+  assert.equal(offlineMissing.partition.get("art-g1"), offlineMissing.partition.get("art-g2"), "offline CG-UF merges sharedArtifact within 72h when vector is truly null");
+
+  // Shared artifact beyond factMaxHours (72h) but within factGrayMaxHours (96h) defers to GRAY_FACT.
+  const artLate = makeItem({ id: "art-g3", title: "Acme Helios follow-up report", url: "https://github.com/acme/helios", publishedAt: hoursAfter(84) });
+  const latePlan = evaluateFactAttach(extractSignature(artLate), vHiB, [factOf(1, 1, artBase, vHiA)]);
+  assert.equal(latePlan.kind, "GRAY_FACT", "sharedArtifact beyond factMaxHours must not blind auto-merge");
+});
+
+test("single-side missing vector falls back smoothly to bilingual sparse recall across Fact, Story, and Signal", () => {
+  const existing = makeItem({
+    id: "ss-1",
+    title: "Suno 推出 Visuals：为音乐生成视频画面",
+    titleZh: "Suno 推出 Visuals：为音乐生成视频画面",
+    publishedAt: hoursAfter(0),
+  });
+  const incoming = makeItem({
+    id: "ss-2",
+    title: "Suno 发布 Visuals 图像与视频生成工具",
+    titleZh: "Suno 发布 Visuals 图像与视频生成工具",
+    publishedAt: hoursAfter(2),
+  });
+  const [vQuery] = vecPair(1.0);
+  // Candidate fact lacks a vector (centroid=null, repVecs=[]), while incoming article has a real dense vector.
+  const unhydratedFact = factOf(10, 100, existing, null);
+  const sigIn = extractSignature(incoming);
+  assert.ok(bilingualSim(extractSignature(existing), sigIn) >= 0.45);
+
+  const factPlan = evaluateFactAttach(sigIn, vQuery, [unhydratedFact]);
+  assert.equal(factPlan.kind, "GRAY_FACT", "single-side missing vector must route to GRAY_FACT via sparse fallback");
+  assert.equal(factPlan.grayCandidates[0]?.factId, 10);
+
+  const storyPlan = evaluateStoryAttach(sigIn, vQuery, [unhydratedFact]);
+  assert.equal(storyPlan.kind, "GRAY_STORY", "single-side missing vector must route to GRAY_STORY rather than dropping to NEW_STORY");
+  assert.equal(storyPlan.grayCandidates[0]?.storyId, 100);
+
+  const sigPost = extractSignature(makeItem({ id: "ss-sig", title: "Suno Visuals 视频生成工具太强了，为音乐生成视频画面效果惊艳" }));
+  const signalPlan = evaluateSignalAttach(sigPost, vQuery, [unhydratedFact]);
+  assert.equal(signalPlan.kind, "GRAY_SIGNAL", "signal against unhydrated core must enter GRAY_SIGNAL and never lexical AUTO_ATTACH");
+  assert.equal(signalPlan.topCandidates[0]?.storyId, 100);
+
+  // Follow-up REVIEW sharing PV against a single-side unhydrated LAUNCH core must route to GRAY_STORY (never lexical ATTACH_STORY).
+  const pvLaunch = makeItem({ id: "ss-pv1", title: "Anthropic 正式发布 Claude Opus 5.5 旗舰推理模型", firstParty: true, publishedAt: hoursAfter(0) });
+  const pvReview = makeItem({ id: "ss-pv2", title: "实测 Claude Opus 5.5 旗舰推理模型编码与长上下文表现", publishedAt: hoursAfter(6) });
+  const unhydratedLaunch = factOf(20, 200, pvLaunch, null);
+  const pvStoryPlan = evaluateStoryAttach(extractSignature(pvReview), vQuery, [unhydratedLaunch]);
+  assert.equal(pvStoryPlan.kind, "GRAY_STORY", "single-side missing vector follow-up must route to GRAY_STORY rather than blind ATTACH_STORY");
+});
+
+test("P1-1 & P1-2 calibrations: earnings word boundary, hyphen/space edition versions, roundup precision, and entity aliases", () => {
+  // 1. "learnings" must not match MARKET via earnings substring; standalone "earnings" still does.
+  const learnings = extractSignature(makeItem({ id: "p1-1", title: "Key learnings from scaling frontier RL safety" }));
+  const realEarnings = extractSignature(makeItem({ id: "p1-2", title: "NVIDIA Q3 earnings beat expectations" }));
+  assert.notEqual(learnings.action, "MARKET", "'learnings' must not false-trigger MARKET");
+  assert.equal(realEarnings.action, "MARKET");
+
+  // MARKET signal post against a LAUNCH story core must defer to GRAY_SIGNAL even at cosine 0.95 (never AUTO_ATTACH),
+  // whereas an ordinary REVIEW reaction post may still AUTO_ATTACH.
+  const chipLaunch = makeItem({ id: "p1-m1", title: "英伟达正式发布新一代 Blackwell Ultra 推理芯片", firstParty: true });
+  const stockSignal = extractSignature(makeItem({ id: "p1-m2", title: "英伟达发布 Blackwell Ultra 后股价大涨 8%" }));
+  const reviewSignal = extractSignature(makeItem({ id: "p1-m3", title: "实测英伟达新一代 Blackwell Ultra 推理芯片吞吐翻倍" }));
+  const [vChip, vSig] = vecPair(0.95);
+  const chipCore = factOf(30, 300, chipLaunch, vChip);
+  assert.equal(evaluateSignalAttach(stockSignal, vSig, [chipCore]).kind, "GRAY_SIGNAL", "MARKET signal must never AUTO_ATTACH to LAUNCH core");
+  assert.equal(evaluateSignalAttach(reviewSignal, vSig, [chipCore]).kind, "AUTO_ATTACH", "REVIEW reaction signal may still AUTO_ATTACH");
+
+  // 2. Space vs hyphen edition notation is compatible, while distinct tiers / versions still hard-conflict (even space vs hyphen).
+  const dsSpace = extractSignature(makeItem({ id: "p1-3", title: "DeepSeek V4.1 Flash 正式发布" }));
+  const dsHyphen = extractSignature(makeItem({ id: "p1-4", title: "DeepSeek V4.1-Flash 正式发布" }));
+  const dsPro = extractSignature(makeItem({ id: "p1-5", title: "DeepSeek V4.1-Pro 正式发布" }));
+  const dsOld = extractSignature(makeItem({ id: "p1-6", title: "DeepSeek V4 Pro API 继续提供" }));
+  assert.equal(hardConflictCheck(dsSpace, dsHyphen).level, null, "V4.1 Flash vs V4.1-Flash must be compatible");
+  assert.equal(hardConflictCheck(dsHyphen, dsPro).level, "HARD_D", "V4.1-Flash vs V4.1-Pro distinct tiers must still conflict");
+  assert.equal(hardConflictCheck(dsSpace, dsPro).level, "HARD_D", "space-separated V4.1 Flash vs hyphenated V4.1-Pro must still conflict");
+  assert.equal(hardConflictCheck(dsHyphen, dsOld).level, "HARD_D", "V4.1-Flash vs V4 distinct versions must still conflict");
+
+  const mimoBase = extractSignature(makeItem({ id: "p1-7", title: "小米发布并开源 MiMo-V2.6 系列" }));
+  const mimoPro = extractSignature(makeItem({ id: "p1-8", title: "小米 MiMo-V2.6-Pro 发布" }));
+  assert.equal(hardConflictCheck(mimoBase, mimoPro).level, null, "MiMo-V2.6 series vs MiMo-V2.6-Pro must be compatible");
+
+  // 3. Roundup guards: identical title+titleZh with 1 semicolon or long raw post with semicolons is NOT roundup;
+  //    original-only roundup delimiters survive Chinese translation; multi-company joint safety pact is NOT roundup; IT早报 IS roundup.
+  const singleSemi = extractSignature(makeItem({
+    id: "p1-9",
+    title: "某厂发布新模型；同期下调 API 价格",
+    titleZh: "某厂发布新模型；同期下调 API 价格",
+  }));
+  assert.equal(singleSemi.isRoundup, false, "single semicolon duplicated across title and titleZh must not trigger roundup");
+
+  const origOnlySlash = extractSignature(makeItem({
+    id: "p1-9b",
+    title: "OpenAI / Anthropic / Google release weekly updates",
+    titleZh: "OpenAI、Anthropic 与 Google 同步发布本周动态",
+  }));
+  assert.equal(origOnlySlash.isRoundup, true, "roundup slashes present only in original title must still be detected when titleZh exists");
+
+  const origOnlySemi = extractSignature(makeItem({
+    id: "p1-9c",
+    title: "OpenAI 推新工具；Anthropic 降价；Google 更新搜索",
+    titleZh: "OpenAI 推新工具，Anthropic 降价，Google 更新搜索",
+  }));
+  assert.equal(origOnlySemi.isRoundup, true, "short original title semicolons must still be detected when titleZh replaces them with commas");
+
+  const longPost = extractSignature(makeItem({
+    id: "p1-10",
+    title: "Q3 results detailed breakdown: data center revenue up 90% year-over-year；networking growth accelerates strongly；gross margin stays above seventy percent across all cloud tiers worldwide",
+  }));
+  assert.equal(longPost.isRoundup, false, "long raw post > 120 chars with semicolons must not false-trigger roundup");
+
+  const jointPact = extractSignature(makeItem({
+    id: "p1-11",
+    title: "White House announces AI safety pact signed by Google, OpenAI, Anthropic, and Meta",
+  }));
+  assert.equal(jointPact.isRoundup, false, "multi-company joint safety pact must not be misclassified as a roundup");
+
+  const morningBrief = extractSignature(makeItem({
+    id: "p1-12",
+    title: "IT早报 0914：OpenAI 与 Anthropic 签署安全倡议；智谱宣布新一轮融资",
+  }));
+  assert.equal(morningBrief.isRoundup, true, "IT早报 morning digest must remain classified as roundup");
+
+  // 4. Executive & vendor alias unification in taxonomy pack (and NVIDIA SoL-Pi / SOL-ExecBench exclusion)
+  assert.ok(extractSignature(makeItem({ id: "p1-13", title: "黄仁勋宣布回归董事会" })).entities.has("nvidia"));
+  assert.ok(extractSignature(makeItem({ id: "p1-14", title: "Ai2 与 Allen AI 发布 Olmo 3" })).entities.has("ai2"));
+  assert.ok(extractSignature(makeItem({ id: "p1-15", title: "商汤发布 SenseNova U1.6" })).entities.has("sensetime"));
+  assert.ok(extractSignature(makeItem({ id: "p1-16", title: "TypeSafe 发布决策模型 Jev" })).entities.has("typesafe"));
+  assert.equal(extractSignature(makeItem({ id: "p1-17", title: "NVIDIA 发布 SOL-ExecBench 与 SoL-Pi 基准" })).entities.has("openai"), false);
 });

@@ -2,6 +2,7 @@
 // know would otherwise fall back silently to the generic parse (menus and sentence fragments as
 // articles, dates never found).
 import { isValidPublisherPrefix } from "../content/provenance.ts";
+import { serverModules } from "../modules.ts";
 import type { SourceRow } from "./types.ts";
 
 // Rules applied in collect.ts to every kind read through collectSource.
@@ -65,9 +66,18 @@ function utcInstant(value: unknown): boolean {
 /** The config entries a source of this kind would ignore or cannot run, e.g. ["adapter=site_cards", "detail.titleFoo"]. */
 export function unsupportedConfig(kind: SourceRow["kind"], config: Record<string, unknown>): string[] {
   const allowed = new Set(KEYS[kind] ?? []);
+  const moduleKeys = new Map<string, (value: unknown) => boolean>();
+  for (const mod of serverModules()) {
+    for (const use of Object.values(mod.sourceUses ?? {})) {
+      for (const [k, validate] of Object.entries(use.configKeys ?? {})) moduleKeys.set(k, validate);
+    }
+  }
   const out: string[] = [];
   for (const [key, value] of Object.entries(config ?? {})) {
-    if (!allowed.has(key)) out.push(key);
+    const moduleValidator = moduleKeys.get(key);
+    if (moduleValidator) {
+      if (!moduleValidator(value)) out.push(key);
+    } else if (!allowed.has(key)) out.push(key);
     else if (key === "publisherRequiresDiscovery" && (typeof value !== "boolean"
       || value && (!Array.isArray(config.publisherUrlPrefixes) || config.publisherUrlPrefixes.length === 0))) out.push(key);
     else if (key === "xUserId" && (typeof value !== "string" || !/^\d+$/.test(value))) out.push(key);

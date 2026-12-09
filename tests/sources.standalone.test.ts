@@ -574,6 +574,32 @@ test("a source's language is an Accept-Language value, refused by kinds that rea
   for (const kind of ["x_search", "mp_account", "external"] as const) assert.deepEqual(unsupportedConfig(kind, { acceptLanguage: "en" }), ["acceptLanguage"], kind);
 });
 
+test("module-declared sourceUse configKeys are accepted and validated across source kinds", async () => {
+  const { defineServerModule, installModules, serverModules } = await import("@aihot/backend/modules");
+  const prev = serverModules();
+  try {
+    installModules([
+      defineServerModule({
+        name: "test-source-cfg",
+        sourceUses: {
+          demo: {
+            label: "测试",
+            configKeys: {
+              demoPolicy: (v) => Boolean(v && typeof v === "object" && (v as { role?: unknown }).role === "corroboration_only"),
+            },
+          },
+        },
+      }),
+    ]);
+    for (const kind of ["rss", "x_search", "web_list", "json_list", "mp_account"] as const) {
+      assert.deepEqual(unsupportedConfig(kind, { demoPolicy: { role: "corroboration_only" } }), [], kind);
+      assert.deepEqual(unsupportedConfig(kind, { demoPolicy: { role: "invalid" } }), ["demoPolicy"], kind);
+    }
+  } finally {
+    installModules(prev);
+  }
+});
+
 const mdSource = source({ url: "https://publisher.example/blog", allowUrlPrefixes: ["https://publisher.example/blog/"] });
 const readRepeated = (labels: string[]) => fromMarkdown(labels.map(label => `[${label}](https://publisher.example/blog/new-release)`).join("\n\n"), "https://publisher.example", mdSource);
 

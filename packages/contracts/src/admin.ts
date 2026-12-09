@@ -230,6 +230,7 @@ export interface AdminPublication {
   visible_after: Timestamp | null;
   body_mode: string;
   suppress_original: boolean;
+  stripped_images?: string[];
   syndicate: boolean;
   indexable: boolean;
   seo_indexed_at: Timestamp | null;

@@ -4,7 +4,7 @@
 // digits (64 bits): the random digits cannot be compressed, and the full 64 made up about a tenth
 // of a compressed list page. A full-length signature from an older URL is still accepted. A mode with
 // the AVIF suffix (card-avif) is that rendition's AVIF variant and carries the rendition's signature.
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import * as cheerio from "cheerio";
 import { config, credential } from "../config.ts";
 import { normalizeVideos } from "../content/video.ts";
@@ -201,4 +201,131 @@ export function isGifUrl(url: string): boolean {
   if (!URL.canParse(url)) return false;
   const source = new URL(url);
   return /\.gif$/i.test(source.pathname) || source.searchParams.get("format") === "gif";
+}
+
+/** Stable key for a stripped image: exact URL for HTTP(S), or fixed-size digest for inline data URIs. */
+export function imageStripKey(url: string): string {
+  const trimmed = url.trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("data-sha256:")) return trimmed;
+  return /^data:/i.test(trimmed)
+    ? `data-sha256:${createHash("sha256").update(trimmed).digest("hex")}`
+    : trimmed;
+}
+
+/** Deduplicated, sorted list of stripped image keys for deterministic storage and comparisons. */
+export function normalizeStrippedImages(urls: readonly string[] | null | undefined): string[] {
+  if (!Array.isArray(urls) || urls.length === 0) return [];
+  const out = new Set<string>();
+  for (const raw of urls) {
+    if (typeof raw !== "string") continue;
+    const key = imageStripKey(raw);
+    if (key) out.add(key);
+  }
+  return [...out].sort();
+}
+
+function toStripSet(stripped: ReadonlySet<string> | readonly string[] | null | undefined): ReadonlySet<string> | null {
+  if (!stripped) return null;
+  if (stripped instanceof Set) return stripped.size > 0 ? stripped : null;
+  if (Array.isArray(stripped)) return stripped.length > 0 ? new Set(stripped) : null;
+  return null;
+}
+
+export function isStrippedImage(
+  url: string | null | undefined,
+  stripped: ReadonlySet<string> | readonly string[] | null | undefined,
+): boolean {
+  if (!url) return false;
+  const set = toStripSet(stripped);
+  if (!set) return false;
+  const key = imageStripKey(url);
+  return key !== "" && set.has(key);
+}
+
+/** Drops cover when its URL is in the stripped unverified image list. */
+export function filterCover<T extends { url: string }>(
+  cover: T | null | undefined,
+  stripped: ReadonlySet<string> | readonly string[] | null | undefined,
+): T | null {
+  if (!cover) return null;
+  return isStrippedImage(cover.url, stripped) ? null : cover;
+}
+
+/** Removes stripped image entries from a media array and clears stripped posters on retained videos. */
+export function filterMediaItems<T extends Record<string, any>>(
+  items: readonly T[] | null | undefined,
+  stripped: ReadonlySet<string> | readonly string[] | null | undefined,
+): T[] {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const set = toStripSet(stripped);
+  if (!set) return [...items];
+  const out: T[] = [];
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    const url = typeof item.url === "string" ? item.url : "";
+    const poster = typeof item.poster === "string" ? item.poster : null;
+    if (item.kind !== "video" && isStrippedImage(url, set)) continue;
+    if (poster && isStrippedImage(poster, set)) {
+      out.push({ ...item, poster: null });
+    } else {
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+/** Removes stripped images and posters from safe body HTML while keeping all surrounding prose and verified media intact. */
+export function stripBodyImages(
+  html: string,
+  stripped: ReadonlySet<string> | readonly string[] | null | undefined,
+): string {
+  const set = toStripSet(stripped);
+  if (!set || !/<(?:img|video)\b/i.test(html)) return html;
+  const $ = cheerio.load(html, null, false);
+  let changed = false;
+
+  $("video[poster]").each((_, el) => {
+    const video = $(el);
+    if (isStrippedImage(video.attr("poster"), set)) {
+      video.removeAttr("poster");
+      changed = true;
+    }
+  });
+
+  $("img[src]").each((_, el) => {
+    const img = $(el);
+    if (!isStrippedImage(img.attr("src"), set)) return;
+    changed = true;
+    let cur = img.parent();
+    img.remove();
+    while (cur.length) {
+      const tag = (cur[0] as { name?: string } | undefined)?.name?.toLowerCase();
+      if (tag === "picture" && !cur.find("img, video").length) {
+        const up = cur.parent();
+        cur.remove();
+        cur = up;
+        continue;
+      }
+      if ((tag === "a" || tag === "p") && !cur.text().trim() && !cur.find("img, video, picture").length) {
+        const up = cur.parent();
+        cur.remove();
+        cur = up;
+        continue;
+      }
+      if (tag === "figure" && !cur.find("img, video, picture, table, pre, blockquote").length) {
+        const nonCaption = cur.clone();
+        nonCaption.find("figcaption").remove();
+        if (!nonCaption.text().trim()) {
+          const up = cur.parent();
+          cur.remove();
+          cur = up;
+          continue;
+        }
+      }
+      break;
+    }
+  });
+
+  return changed ? $.html() : html;
 }

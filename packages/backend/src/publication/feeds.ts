@@ -13,7 +13,7 @@ import { EDITION_WHEN, REPORTS, SITE, subjectAfter } from "@aihot/site";
 import { config } from "../config.ts";
 import { sql } from "../db.ts";
 import { escapeXml } from "../lib/text.ts";
-import { LONGEST_CACHE_SECONDS, proxyBodyImages } from "../media/imgproxy.ts";
+import { filterCover, filterMediaItems, LONGEST_CACHE_SECONDS, proxyBodyImages, stripBodyImages } from "../media/imgproxy.ts";
 import { withCover, type Cover } from "../content/cover.ts";
 import { feedIssues, type FeedIssue } from "./reports.ts";
 import { textToHtml } from "../content/sanitize.ts";
@@ -122,7 +122,7 @@ ${items.join("\n")}
 }
 
 type FeedRow = Pick<ItemRow, "id" | "title" | "summary" | "url" | "category" | "published_at" | "source_name"> &
-  Partial<Pick<ItemRow, "channel" | "x_post" | "x_article" | "zh_text" | "quoted_zh" | "language"> & {
+  Partial<Pick<ItemRow, "channel" | "x_post" | "x_article" | "zh_text" | "quoted_zh" | "language" | "stripped_images"> & {
     syndicate: boolean; body_text: string | null; body_html: string | null; cover: Cover | null; tr_html: string | null; tr_complete: boolean | null;
   }>;
 
@@ -138,7 +138,7 @@ const FEED_IMAGE_SECONDS = LONGEST_CACHE_SECONDS;
 function fullContent(r: FeedRow, aihot: string, lang: FeedLanguage): string | null {
   const en = lang === "en";
   let html: string | null = null;
-  const x = r.channel === "x" ? xView({ x_post: r.x_post ?? null, x_article: r.x_article ?? null, zh_text: r.zh_text ?? null, quoted_zh: r.quoted_zh ?? null }) : null;
+  const x = r.channel === "x" ? xView({ x_post: r.x_post ?? null, x_article: r.x_article ?? null, zh_text: r.zh_text ?? null, quoted_zh: r.quoted_zh ?? null, stripped_images: r.stripped_images }) : null;
   if (x) {
     // A long X Article as its page shows it (after what the post says besides its link), in Chinese when
     // its translation is complete, as an article's body is.
@@ -150,7 +150,7 @@ function fullContent(r: FeedRow, aihot: string, lang: FeedLanguage): string | nu
       const quoted = en ? x.quoted.text : x.quoted.translation ?? x.quoted.text;
       html += `<blockquote><p>${en ? "Quoting" : "引用"} @${escapeXml(x.quoted.handle)}${en ? ":" : "："}</p>${textToHtml(quoted)}${x.quoted.url ? `<p><a href="${escapeXml(x.quoted.url)}">${escapeXml(x.quoted.url)}</a></p>` : ""}</blockquote>`;
     }
-    for (const media of r.x_post?.media ?? []) {
+    for (const media of filterMediaItems(r.x_post?.media, r.stripped_images)) {
       const url = String(media.url ?? "");
       if (!/^https?:\/\//i.test(url)) continue;
       html += media.kind === "video"
@@ -158,9 +158,10 @@ function fullContent(r: FeedRow, aihot: string, lang: FeedLanguage): string | nu
         : `<p><img src="${escapeXml(url)}" alt="${escapeXml(String(media.alt ?? ""))}"></p>`;
     }
   } else if (r.body_html) {
-    html = withCover((en ? null : exportTranslation(r)) ?? r.body_html, r.cover, r.body_html);
+    html = withCover((en ? null : exportTranslation(r)) ?? r.body_html, filterCover(r.cover, r.stripped_images), r.body_html);
   }
   if (!html) return null;
+  html = stripBodyImages(html, r.stripped_images);
   // In English, a body written in Chinese is not carried: judged by its words, as a declared language can be wrong.
   if (en && isChineseText(html.replace(/<[^>]+>/g, " "))) return null;
   const credit = en
@@ -215,7 +216,7 @@ export async function itemFeed(kind: ItemFeedKind, category: PublicApiCategoryKe
       ORDER BY coalesce(p.published_at, p.discovered_at) DESC, p.article_id DESC LIMIT ${candidateLimit}
     )
     SELECT ${PUBLIC_ITEM_COLUMNS}
-      ${includeContent ? sql`, p.channel, p.syndicate, a.language, a.x_post, a.x_article,
+      ${includeContent ? sql`, p.channel, p.syndicate, p.stripped_images, a.language, a.x_post, a.x_article,
         CASE WHEN p.channel = 'x' THEN tr.body_text END AS zh_text, qt.text_zh AS quoted_zh,
         a.body_text, a.body_html, a.cover, tr.body_html AS tr_html, tr.complete AS tr_complete` : sql``}
     FROM page JOIN publications p ON p.article_id = page.article_id JOIN sources s ON s.id = p.source_id

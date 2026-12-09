@@ -22,6 +22,7 @@ import { enterModelCircuit, recordModelHealth, type ModelCircuit } from "@aihot/
 import { rejectConnectFailure } from "@aihot/backend/providers/llm";
 import { ProviderRejectedError } from "@aihot/backend/providers/receipts";
 import { loadArticleImageParts } from "@aihot/backend/editorial/input";
+import { filterCover, filterMediaItems, imageStripKey, stripBodyImages } from "@aihot/backend/media/imgproxy";
 import { sanitizeBody, trimTrailingChrome } from "@aihot/backend/content/sanitize";
 
 const source = (path: string) => readFileSync(new URL("../" + path, import.meta.url), "utf8");
@@ -171,8 +172,53 @@ test("attribution filters by publisher domain before reading discovery records",
   assert.match(provenance, /publisherOwnsUrl[\s\S]+?return "unchanged"[\s\S]+?FROM article_discoveries/);
 });
 
-test("an oversized review needs no image reads", async () => {
-  assert.deepEqual(await loadArticleImageParts(Array.from({length:17}, (_,i) => String(i))), {parts:[],unverifiedCount:17});
+test("image review caps fetches at 16 and records unverified/overflow URLs for selective stripping", async () => {
+  const validSvgData = (i: number) =>
+    `data:image/svg+xml;base64,${Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24" fill="#${(i + 1).toString(16).padStart(6, "0")}"/></svg>`).toString("base64")}`;
+  const badData = "data:image/png;base64,INVALID_PAYLOAD";
+  const urls = Array.from({ length: 18 }, (_, i) => (i === 2 ? badData : validSvgData(i)));
+  const loaded = await loadArticleImageParts(urls);
+  // 15 valid images among the first 16 load into parts; #2 fails decoding and valid #17-#18 are never loaded past the cap.
+  assert.equal(loaded.parts.length, 15);
+  assert.equal(loaded.unverifiedCount, 3);
+  assert.deepEqual(loaded.unverifiedUrls, [badData, urls[16], urls[17]]);
+
+  const badUrl = "https://cdn.example/fail.png?a=1&b=2";
+  const goodUrl = "https://cdn.example/ok.png";
+  const stripped = [badUrl, imageStripKey(badData)];
+  assert.ok(stripped[1]!.startsWith("data-sha256:") && stripped[1]!.length < 80);
+
+  const html = [
+    `<figure><picture><img src="${badUrl.replace("&", "&amp;")}" alt="bad"></picture><figcaption>Broken</figcaption></figure>`,
+    `<figure><img src="${badUrl}" alt="bad"><p>Figure prose kept</p><a href="https://example.org/fig-link">Figure link kept</a></figure>`,
+    `<p><a href="https://example.org/x"><img src="${badData}"></a></p>`,
+    `<p><a href="https://example.org/keep">Keep link <img src="${badUrl}"></a></p>`,
+    `<figure><img src="${goodUrl}" alt="good"><img src="${badUrl}" alt="bad"></figure>`,
+    `<figure><table><tr><td>metric</td></tr></table><img src="${badUrl}"></figure>`,
+    `<video src="https://video.twimg.com/v.mp4" poster="${badUrl}"></video>`,
+    `<p>Verified prose.</p>`,
+  ].join("");
+  const cleaned = stripBodyImages(html, stripped);
+  assert.ok(!cleaned.includes("fail.png") && !cleaned.includes("INVALID_PAYLOAD"), "all stripped URLs and data URIs removed");
+  assert.ok(!cleaned.includes("Broken") && !cleaned.includes("https://example.org/x"), "empty figure and image-only link removed");
+  assert.ok(cleaned.includes("Figure prose kept") && cleaned.includes("https://example.org/fig-link") && cleaned.includes("Figure link kept"), "figure prose and text link survive image stripping");
+  assert.ok(cleaned.includes("Keep link") && cleaned.includes("https://example.org/keep"), "link with text preserved");
+  assert.ok(cleaned.includes(goodUrl) && cleaned.includes("<table>") && cleaned.includes("Verified prose."));
+  assert.ok(cleaned.includes("https://video.twimg.com/v.mp4") && !cleaned.includes("poster="), "video kept without unverified poster");
+
+  assert.equal(filterCover({ url: badUrl }, stripped), null);
+  assert.deepEqual(filterCover({ url: goodUrl }, stripped), { url: goodUrl });
+  assert.deepEqual(
+    filterMediaItems([
+      { kind: "image", url: badUrl },
+      { kind: "image", url: goodUrl },
+      { kind: "video", url: "https://video.twimg.com/v.mp4", poster: badUrl },
+    ], stripped),
+    [
+      { kind: "image", url: goodUrl },
+      { kind: "video", url: "https://video.twimg.com/v.mp4", poster: null },
+    ],
+  );
 });
 
 test("single-pass body cleanup preserves the existing normalization and footer rules", () => {

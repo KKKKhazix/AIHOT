@@ -1,5 +1,5 @@
 // What the judging steps read about an article: loaded once per analysis and rendered per step.
-import { forEachConcurrent, HttpStatusError } from "../lib/http-fetch.ts";
+import { forEachConcurrent } from "../lib/http-fetch.ts";
 import sharp from "sharp";
 import { describePublicationTime } from "../sources/dates.ts";
 import { sourceFetchesBody } from "../sources/uses.ts";
@@ -45,6 +45,8 @@ export interface AnalyzeInputArticle {
     ownerEntityId?: string | null;
     /** The source asks for the article page (fetchPublicContent, detail pages, web listings). */
     fetchesBody?: boolean;
+    /** Whether the source licence permits displaying full text on site (sources.site_fulltext). */
+    siteFulltext?: boolean;
   };
   /** Stored Chinese translation of the body (e.g. a full post whose original was truncated). */
   translationZh?: string | null;
@@ -56,11 +58,11 @@ export async function loadAnalyzeInput(articleId: string): Promise<AnalyzeInputA
     id: string; revision: number; title: string; url: string; author: string | null; published_at: Date | null; publication_time: string | null; discovered_at: Date;
     body_text: string | null; body_html: string | null; excerpt: string | null; body_status: string; x_post: Record<string, any> | null; x_article: { title?: string; text?: string; html?: string } | null;
     cover: Record<string, any> | null; media: Array<Record<string, any>>; source_name: string; source_kind: string; tier: string; selection_class: string | null; source_tags: string[]; owner_entity_id: string | null;
-    config: Record<string, any>; translation_zh: string | null;
+    site_fulltext: boolean; config: Record<string, any>; translation_zh: string | null;
   }[]>`
     SELECT a.id, a.revision, a.title, a.url, a.author, a.published_at, a.publication_time, a.discovered_at, a.body_text, a.excerpt, a.body_status, a.x_post, a.x_article, a.media,
            ${review ? sql`a.body_html, a.cover` : sql`NULL AS body_html, NULL AS cover`},
-           s.name AS source_name, s.kind AS source_kind, s.tier, s.selection_class, s.tags AS source_tags, s.owner_entity_id, s.config,
+           s.name AS source_name, s.kind AS source_kind, s.tier, s.selection_class, s.tags AS source_tags, s.owner_entity_id, s.site_fulltext, s.config,
            tr.body_text AS translation_zh
     FROM articles a JOIN sources s ON s.id = a.source_id
     LEFT JOIN translations tr ON tr.article_id = a.id AND tr.lang = 'zh' AND tr.revision >= a.revision
@@ -81,6 +83,7 @@ export async function loadAnalyzeInput(articleId: string): Promise<AnalyzeInputA
     source: {
       name: row.source_name, kind: row.source_kind, tier: row.tier, selectionClass: row.selection_class, firstParty: row.tier === "T1", tags: row.source_tags, ownerEntityId: row.owner_entity_id,
       fetchesBody: sourceFetchesBody(row.source_kind, row.config),
+      siteFulltext: row.site_fulltext,
     },
     translationZh: row.translation_zh,
   };
@@ -159,21 +162,25 @@ function decodeDataImage(url: string): { body: Buffer; type: string } | null {
   return { type: m[1]!.toLowerCase(), body: Buffer.from(m[2]!.replace(/\s+/g, ""), "base64") };
 }
 
-/** Loads all displayable article images as bitmap thumbnails for vision compliance review. */
+/**
+ * Loads up to MAX_REVIEW_IMAGES displayable article images as bitmap thumbnails for vision review.
+ * Individual fetch/decode failures and overflow images beyond the cap are recorded in `unverifiedUrls`
+ * instead of aborting verified siblings, so callers can verify what loaded and strip only unverified URLs.
+ */
 export async function loadArticleImageParts(urls: readonly string[]): Promise<EditorialLoadedImages> {
-  const unique = [...new Set(urls.filter(Boolean))];
-  if (unique.length > MAX_REVIEW_IMAGES) return { parts: [], unverifiedCount: unique.length };
-  const parts: ContentPart[] = [];
-  let unverifiedCount = 0;
-  await forEachConcurrent(unique, 4, async (url, index) => {
-    if (unverifiedCount) { unverifiedCount++; return; }
+  const unique = [...new Set(urls.map((u) => u.trim()).filter(Boolean))];
+  const toInspect = unique.slice(0, MAX_REVIEW_IMAGES);
+  const overflow = unique.slice(MAX_REVIEW_IMAGES);
+  const parts: Array<ContentPart | undefined> = new Array(toInspect.length);
+  const failed: Array<string | undefined> = new Array(toInspect.length);
+  await forEachConcurrent(toInspect, 4, async (url, index) => {
     try {
       let body: Buffer;
       let type: string;
       if (/^data:image\//i.test(url)) {
         const decoded = decodeDataImage(url);
         if (!decoded) {
-          unverifiedCount += 1;
+          failed[index] = url;
           return;
         }
         ({ body, type } = await rasterImage(decoded.body, decoded.type, "thumb"));
@@ -187,12 +194,16 @@ export async function loadArticleImageParts(urls: readonly string[]): Promise<Ed
       if (part) {
         parts[index] = part;
       } else {
-        unverifiedCount += 1;
+        failed[index] = url;
       }
-    } catch (error) {
-      if (error instanceof HttpStatusError && (error.status === 404 || error.status === 410)) return;
-      unverifiedCount += 1;
+    } catch {
+      failed[index] = url;
     }
   });
-  return { parts: unverifiedCount ? [] : parts.filter(Boolean), unverifiedCount };
+  const unverifiedUrls = [...failed.filter((u): u is string => u !== undefined), ...overflow];
+  return {
+    parts: parts.filter((p): p is ContentPart => p !== undefined),
+    unverifiedCount: unverifiedUrls.length,
+    unverifiedUrls,
+  };
 }

@@ -134,14 +134,18 @@ export function isAwaitingReview(input: { participationMode: string; revision: n
     && (input.analysisRevision == null || input.analysisRevision < input.revision);
 }
 
-/** Whether an article's original text and media are withheld by pending review, override, analysis verdict, or prior publication state. */
+/** Whether an article's original text and media are withheld by pending review, unreviewed summary-only X scope, override, analysis verdict, or prior publication state. */
 export function isOriginalSuppressed(input: {
   awaitingReview: boolean;
+  channel?: "x" | "news";
   override?: { fields?: Record<string, unknown> } | null;
   analysis?: { output?: Record<string, any> | null } | null;
   publishedSuppressOriginal?: boolean;
 }): boolean {
   if (input.awaitingReview) return true;
+  // Low-score X posts skip vision and >36K middle-chunk checks; a persisted suppressOriginal=false
+  // override from an earlier revision must never expose unreviewed post text or media.
+  if (input.channel === "x" && input.analysis?.output?.summaryOnly === true) return true;
   const ov = input.override?.fields?.suppressOriginal;
   if (typeof ov === "boolean") return ov;
   if (input.analysis) return input.analysis.output?.suppressOriginal === true;

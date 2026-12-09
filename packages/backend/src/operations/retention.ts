@@ -20,6 +20,8 @@ import { pruneCompletedReceiptResponses } from "../providers/receipts.ts";
 const DAY_MS = 86_400_000;
 /** Proxied images and share cards are derived disk caches behind the CDN; older items rebuild on demand. */
 const DERIVED_CACHE_DAYS = 7;
+/** Soft disk budget across imgcache + ogcache combined; oldest entries evict first when exceeded. */
+export const DERIVED_CACHE_MAX_BYTES = 4 * 1024 * 1024 * 1024;
 /** Settled receipts keep raw provider payloads for a month of review before compacting to a marker. */
 const RECEIPT_PAYLOAD_DAYS = 30;
 
@@ -42,6 +44,63 @@ async function removeOlderThan(dir: string, maxAgeMs: number, now: number): Prom
     }
   };
   await walk(dir);
+  return removed;
+}
+
+/**
+ * Prunes derived disk cache directories (`imgcache`, `ogcache`): removes entries older than `maxAgeMs`
+ * first, then evicts the oldest remaining cache entries (keeping sidecar files grouped with their entry)
+ * until total disk usage is within `maxBytes`.
+ */
+export async function pruneDerivedCache(
+  dirs: readonly string[],
+  opts: { maxAgeMs: number; maxBytes: number; now: number },
+): Promise<number> {
+  type Group = { files: string[]; bytes: number; mtimeMs: number };
+  const groups = new Map<string, Group>();
+  const walk = async (d: string): Promise<void> => {
+    const entries = await readdir(d, { withFileTypes: true }).catch(() => []);
+    for (const e of entries) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) {
+        await walk(p);
+        continue;
+      }
+      const info = await stat(p).catch(() => null);
+      if (!info) continue;
+      const stem = p.replace(/\.(?:type|etag|prepared)$/, "");
+      const g = groups.get(stem) ?? { files: [], bytes: 0, mtimeMs: 0 };
+      g.files.push(p);
+      g.bytes += info.size;
+      if (info.mtimeMs > g.mtimeMs) g.mtimeMs = info.mtimeMs;
+      groups.set(stem, g);
+    }
+  };
+  for (const dir of dirs) await walk(dir);
+
+  let removed = 0;
+  const live: Group[] = [];
+  let totalBytes = 0;
+  for (const g of groups.values()) {
+    if (opts.now - g.mtimeMs > opts.maxAgeMs) {
+      for (const f of g.files) {
+        if (await unlink(f).then(() => true, () => false)) removed += 1;
+      }
+    } else {
+      live.push(g);
+      totalBytes += g.bytes;
+    }
+  }
+  if (totalBytes > opts.maxBytes) {
+    live.sort((a, b) => a.mtimeMs - b.mtimeMs);
+    for (const g of live) {
+      if (totalBytes <= opts.maxBytes) break;
+      for (const f of g.files) {
+        if (await unlink(f).then(() => true, () => false)) removed += 1;
+      }
+      totalBytes -= g.bytes;
+    }
+  }
   return removed;
 }
 
@@ -77,8 +136,11 @@ export async function pruneOperationalData(now: Date) {
   // key). The forwarding sweep gives up after a week; anything older is removed, whether or not
   // forwarding ever ran for it. Without the internal chat they are the screenshots themselves and stay.
   const deletedScreenshots = screenshotsForwarded() ? await removeOlderThan(feedbackScreenshotsDir(), 8 * DAY_MS, now.getTime()) : 0;
-  // Derived caches (proxied images, share cards and posters) are rebuilt on demand.
-  const prunedCache = (await removeOlderThan(path.join(config.dataDir, "imgcache"), derivedCacheMs, now.getTime())) + (await removeOlderThan(path.join(config.dataDir, "ogcache"), derivedCacheMs, now.getTime()));
+  // Derived caches (proxied images, share cards and posters) are rebuilt on demand; enforce both 7d TTL and soft disk cap.
+  const prunedCache = await pruneDerivedCache(
+    [path.join(config.dataDir, "imgcache"), path.join(config.dataDir, "ogcache")],
+    { maxAgeMs: derivedCacheMs, maxBytes: DERIVED_CACHE_MAX_BYTES, now: now.getTime() },
+  );
   const prunedMediaRevocations = await pruneExpiredMediaRevocations(now);
   const prunedReceiptPayloads = await pruneCompletedReceiptResponses(new Date(now.getTime() - RECEIPT_PAYLOAD_DAYS * DAY_MS));
   // Keep 65 days of editorial article vectors (60d active/reading window + 5d buffer) and prune any legacy kind='fact' rows.

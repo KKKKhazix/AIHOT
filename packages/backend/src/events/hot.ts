@@ -182,9 +182,59 @@ export function heatIndex(heat: number): number {
   return Math.round(heat * 100) / 10; // one decimal on the 10× scale shown to readers
 }
 
+/**
+ * Maximum interval before refreshing a populated ranking row on pure time-decay ticks so `/hot`
+ * `computedAt`, 24-hour sparkline bounds, and rounded displayed heat never drift stale across quiet hours.
+ */
+const HOT_DECAY_REFRESH_MS = 3600_000;
+
+/**
+ * Whether a new hot ranking differs from the previously published one in any reader-visible field
+ * beyond continuous exponential time-decay drift (`heat` and `trendPct`). Skipping redundant writes
+ * and `lists` cache invalidations on decay-only 5-minute ticks avoids write amplification and
+ * preserves API/SSR OriginCache hit rates.
+ */
+export function hotRankingChanged(prev: readonly HotEntry[] | null | undefined, next: readonly HotEntry[]): boolean {
+  if (!prev || prev.length !== next.length) return true;
+  for (let i = 0; i < next.length; i++) {
+    const a = prev[i]!;
+    const b = next[i]!;
+    if (
+      a.rank !== b.rank
+      || a.storyId !== b.storyId
+      || a.storyPublicId !== b.storyPublicId
+      || a.title !== b.title
+      || Math.round(b.heat) > Math.round(a.heat)
+      || a.trend !== b.trend
+      || a.participantCount !== b.participantCount
+      || a.sourceCount !== b.sourceCount
+      || a.signalCount !== b.signalCount
+      || a.reportCount !== b.reportCount
+      || a.latestAt !== b.latestAt
+      || a.firstReportAt !== b.firstReportAt
+      || a.representativeItemId !== b.representativeItemId
+      || a.representativeUrl !== b.representativeUrl
+      || a.representativeSource !== b.representativeSource
+      || a.badges.length !== b.badges.length
+      || a.sourceNames.length !== b.sourceNames.length
+      || a.participants.length !== b.participants.length
+    ) {
+      return true;
+    }
+    for (let j = 0; j < b.badges.length; j++) if (a.badges[j] !== b.badges[j]) return true;
+    for (let j = 0; j < b.sourceNames.length; j++) if (a.sourceNames[j] !== b.sourceNames[j]) return true;
+    for (let j = 0; j < b.participants.length; j++) {
+      const pa = a.participants[j]!;
+      const pb = b.participants[j]!;
+      if (pa.sourceId !== pb.sourceId || pa.name !== pb.name || pa.kind !== pb.kind || pa.tier !== pb.tier) return true;
+    }
+  }
+  return false;
+}
+
 let nextPrune = 0;
 
-export async function computeHotRanking(at = new Date()): Promise<{ id: number; entries: number }> {
+export async function computeHotRanking(at = new Date()): Promise<{ id: number; entries: number; changed: boolean }> {
   const behind = behindSources(await sourceClocks(), at.getTime(), true);
   const rows = (await heatRows(at, behind)).filter((r) => Number(r.participants) >= MIN_PARTICIPANTS && Number(r.editorial_participants) >= 1);
   rows.sort((a, b) => Number(b.heat) - Number(a.heat) || (b.latest_at?.getTime() ?? 0) - (a.latest_at?.getTime() ?? 0) || Number(a.story_id) - Number(b.story_id));
@@ -237,6 +287,7 @@ export async function computeHotRanking(at = new Date()): Promise<{ id: number; 
       if (isNew) badges.push("new");
       if (!surge && pct !== null && pct > 0.15) badges.push("rising");
       const sourceNames = [...new Set(reporting.map((x) => x.name))].slice(0, 8);
+      const latestAt = r.latest_at ?? reports.reduce((max, rep) => (rep.at > max ? rep.at : max), reports[0]!.at);
       entries.push({
         rank: entries.length + 1,
         storyId: r.story_id,
@@ -251,7 +302,7 @@ export async function computeHotRanking(at = new Date()): Promise<{ id: number; 
         signalCount: Number(r.signal_participants),
         reportCount: reports.length,
         sourceNames,
-        latestAt: (r.latest_at ?? at).toISOString(),
+        latestAt: latestAt.toISOString(),
         firstReportAt: firstAt.toISOString(),
         representativeItemId: rep.id,
         representativeUrl: rep.url,
@@ -263,19 +314,28 @@ export async function computeHotRanking(at = new Date()): Promise<{ id: number; 
       });
     }
   }
-  const [row] = await sql<{ id: number; changed: boolean }[]>`
-    WITH prior AS MATERIALIZED (SELECT entries FROM hot_rankings WHERE published ORDER BY computed_at DESC LIMIT 1)
-    INSERT INTO hot_rankings (computed_at, rule_version, entries, evidence, published)
-    VALUES (${at}, ${HOT_RULE_VERSION}, ${sql.json(entries as never)},
-            ${sql.json({ windowHours: HEAT_WINDOW_HOURS, halfLifeHours: HALF_LIFE_HOURS, minParticipants: MIN_PARTICIPANTS, candidates: rows.length } as never)}, true)
-    RETURNING id, entries IS DISTINCT FROM (SELECT entries FROM prior) AS changed`;
-  if (row!.changed) await notifyPublicCache("lists");
+  const [prior] = await sql<{ id: number; computed_at: Date; rule_version: string; entries: HotEntry[] }[]>`
+    SELECT id, computed_at, rule_version, entries FROM hot_rankings WHERE published ORDER BY computed_at DESC LIMIT 1`;
+  const decayRefresh = Boolean(prior && entries.length > 0 && at.getTime() - prior.computed_at.getTime() >= HOT_DECAY_REFRESH_MS);
+  const changed = !prior || prior.rule_version !== HOT_RULE_VERSION || hotRankingChanged(prior.entries, entries) || decayRefresh;
+  let id: number;
+  if (changed) {
+    const [row] = await sql<{ id: number }[]>`
+      INSERT INTO hot_rankings (computed_at, rule_version, entries, evidence, published)
+      VALUES (${at}, ${HOT_RULE_VERSION}, ${sql.json(entries as never)},
+              ${sql.json({ windowHours: HEAT_WINDOW_HOURS, halfLifeHours: HALF_LIFE_HOURS, minParticipants: MIN_PARTICIPANTS, candidates: rows.length } as never)}, true)
+      RETURNING id`;
+    id = row!.id;
+    await notifyPublicCache("lists");
+  } else {
+    id = prior.id;
+  }
   // Keep a bounded history of rankings.
   if (Date.now() >= nextPrune) {
     await sql`DELETE FROM hot_rankings WHERE computed_at < now() - interval '30 days'`;
     nextPrune = Date.now() + 86_400_000;
   }
-  return { id: row!.id, entries: entries.length };
+  return { id, entries: entries.length, changed };
 }
 
 /**

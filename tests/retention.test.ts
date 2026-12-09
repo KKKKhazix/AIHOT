@@ -3,7 +3,10 @@ import "./setup.ts";
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { closeDb, sql } from "@aihot/backend/db";
-import { dailyRetention } from "@aihot/backend/operations/retention";
+import { mkdtemp, readdir, rm, utimes, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { dailyRetention, pruneDerivedCache } from "@aihot/backend/operations/retention";
 
 after(closeDb);
 const now = new Date("2035-05-01T12:00:00Z");
@@ -54,4 +57,31 @@ test("housekeeping expires sessions and operational history without losing runni
   const again = await dailyRetention(now);
   for (const key of ["deletedAdminSessions", "deletedJobRuns", "deletedFetchRuns", "deletedIngestEvents", "deletedStoryHeat",
     "deletedGroupingDecisions", "prunedReceiptPayloads", "compactedDeliveryPayloads"] as const) assert.equal(again[key], 0, key);
+});
+
+test("pruneDerivedCache removes expired files and evicts oldest cache groups above the disk byte cap", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "aihot-cache-cap-"));
+  try {
+    const t = Date.parse("2035-05-01T12:00:00Z");
+    const put = async (rel: string, bytes: number, ageHours: number) => {
+      const file = path.join(root, rel);
+      await writeFile(file, Buffer.alloc(bytes, 1));
+      const mtime = new Date(t - ageHours * 3600_000);
+      await utimes(file, mtime, mtime);
+    };
+    // Expired entry (> 7d) with sidecar
+    await put("old", 100, 200);
+    await put("old.type", 10, 200);
+    // Live entries within 7d; total 620 bytes > 350 cap -> oldest live group ("mid" + sidecar) evicts first.
+    await put("mid", 300, 48);
+    await put("mid.type", 10, 48);
+    await put("fresh", 300, 2);
+    await put("fresh.type", 10, 2);
+
+    const removed = await pruneDerivedCache([root], { maxAgeMs: 7 * 86_400_000, maxBytes: 350, now: t });
+    assert.equal(removed, 4, "expired group and oldest over-cap group both remove with sidecars");
+    assert.deepEqual((await readdir(root)).sort(), ["fresh", "fresh.type"]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

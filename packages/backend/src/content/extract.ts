@@ -32,16 +32,69 @@ export {
  */
 const PAGE_CHROME = "nav,footer,dialog,header:not(article header,main header),[role=banner],[role=navigation],[role=contentinfo],[role=dialog],[role=alertdialog],[aria-modal=true],#onetrust-consent-sdk";
 
+// Per-hostname circuit breaker for paid Jina body_fallback: when a host repeatedly returns unusable
+// pages (paywall/CAPTCHA/404) across 3 distinct URLs within a 30-minute sliding window even through
+// Jina browser rendering, pause paid fallback for that host for 30 minutes instead of spending Jina
+// credits on every queued article from the same domain.
+const JINA_HOST_FAILURE_THRESHOLD = 3;
+const JINA_HOST_COOLDOWN_MS = 30 * 60_000;
+const JINA_HOST_MAX_ENTRIES = 512;
+const jinaHostFailures = new Map<string, { urls: Map<string, number>; openUntil: number }>();
+
+/** Resets per-host Jina fallback circuit breaker state (for tests). */
+export function resetJinaFallbackCircuit(): void {
+  jinaHostFailures.clear();
+}
+
+function isJinaHostOpen(host: string, now = Date.now()): boolean {
+  const entry = jinaHostFailures.get(host);
+  if (!entry) return false;
+  if (entry.openUntil > now) return true;
+  if (entry.openUntil > 0) {
+    jinaHostFailures.delete(host);
+    return false;
+  }
+  for (const [failedUrl, at] of entry.urls) {
+    if (now - at > JINA_HOST_COOLDOWN_MS) entry.urls.delete(failedUrl);
+  }
+  if (entry.urls.size === 0) jinaHostFailures.delete(host);
+  return false;
+}
+
+function recordJinaHostFailure(host: string, url: string, now = Date.now()): void {
+  const prev = jinaHostFailures.get(host);
+  // Never overwrite or shorten an already-open cooldown when an in-flight request fails late.
+  if (prev && prev.openUntil > now) return;
+  const urls = new Map<string, number>();
+  if (prev && prev.openUntil === 0) {
+    for (const [failedUrl, at] of prev.urls) {
+      if (now - at <= JINA_HOST_COOLDOWN_MS) urls.set(failedUrl, at);
+    }
+  }
+  urls.set(url, now);
+  const openUntil = urls.size >= JINA_HOST_FAILURE_THRESHOLD ? now + JINA_HOST_COOLDOWN_MS : 0;
+  jinaHostFailures.delete(host);
+  jinaHostFailures.set(host, { urls, openUntil });
+  if (jinaHostFailures.size > JINA_HOST_MAX_ENTRIES) {
+    jinaHostFailures.delete(jinaHostFailures.keys().next().value!);
+  }
+}
+
+function recordJinaHostSuccess(host: string): void {
+  jinaHostFailures.delete(host);
+}
 
 export async function extractFromUrl(url: string, subject: string, rules: PageRules = {}, opts: { paidFallback?: boolean; sourceId?: string } = {}): Promise<ExtractedBody | null> {
   if (isVideoPageUrl(url)) return null;
   const target = new URL(url);
   if (rules.bodyUrlSuffix) target.pathname += rules.bodyUrlSuffix;
   let read: { body: ExtractedBody; pageUrl: string } | null = null;
+  let permanentlyGone = false;
   try {
     const res = await guardedFetch(target.href, { headers: languageHeaders(rules.acceptLanguage), timeoutMs: 20_000, maxBytes: 16 * 1024 * 1024 });
     if (isVideoPageUrl(res.url)) return null;
     if (isSignInRedirect(url, res.url)) return null;
+    if (res.status === 410) permanentlyGone = true;
     const type = res.headers.get("content-type") ?? "";
     if (res.status === 200 && /^(?:text\/plain|text\/markdown|text\/x-(?:diff|patch))\b/i.test(type)) {
       const text = res.text().trim();
@@ -58,19 +111,29 @@ export async function extractFromUrl(url: string, subject: string, rules: PageRu
   }
   // Outside the page's read: a failure of the store while checking the cover is no unreadable page.
   if (read) return { ...read.body, cover: await articleCover(read.body.cover ?? null, url, read.pageUrl, opts.sourceId) };
+  if (permanentlyGone) return null;
   // Jina is paid, and its key is what turns it on (deploy.md): without one an unreadable page has no
   // body, rather than a read that throws and fails the article.
-  if (opts.paidFallback === false || !jinaConfigured()) return null;
+  const host = target.hostname.toLowerCase();
+  if (opts.paidFallback === false || !jinaConfigured() || isJinaHostOpen(host)) return null;
   try {
     // The rendered text carries none of the page's metadata, so a body read this way has no cover.
     const extra = (DEPLOYMENT as { renderedArticleRemoveSelectors?: Record<string, string> }).renderedArticleRemoveSelectors?.[target.hostname];
     const page = await jinaRead(target.href, { purpose: "body_fallback", subject, removeSelector: extra ? `${PAGE_CHROME},${extra}` : PAGE_CHROME });
     const html = markdownBody(page.markdown, url);
     const text = stripTags(html);
-    if (text.length < MIN_BODY_CHARS) return null;
+    if (text.length < MIN_BODY_CHARS) {
+      recordJinaHostFailure(host, target.href);
+      return null;
+    }
+    recordJinaHostSuccess(host);
     return { html, text, images: [], via: "jina" };
   } catch (error) {
-    if (error instanceof BudgetExceededError || error instanceof UnavailablePageError) return null;
+    if (error instanceof UnavailablePageError) {
+      recordJinaHostFailure(host, target.href);
+      return null;
+    }
+    if (error instanceof BudgetExceededError) return null;
     throw error;
   }
 }

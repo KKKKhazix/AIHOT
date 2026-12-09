@@ -4,6 +4,7 @@ import { after, test } from "node:test";
 import { createServer } from "node:http";
 import { mkdtemp, rm, mkdir, writeFile, readFile } from "node:fs/promises";
 import { createHash, randomBytes } from "node:crypto";
+import { crc32 } from "node:zlib";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import sharp from "sharp";
@@ -24,6 +25,7 @@ let imageHits = 0;
 let failureHits = 0;
 let refusalHits = 0;
 let animationHits = 0;
+let goneGifReads = 0;
 const png = await sharp({ create: { width: 800, height: 400, channels: 3, background: "#176b75" } }).png().toBuffer();
 const separator = await sharp({ create: { width: 2920, height: 10, channels: 3, background: "#176b75" } }).png().toBuffer();
 // A photo-like JPEG (gradients and soft shapes) that AVIF encodes in far fewer bytes at the same sharpness.
@@ -47,9 +49,14 @@ const server = createServer(async (req, res) => {
     res.write(animatedGif);
     return res.end(Buffer.alloc(16 * 1024 * 1024));
   }
-  if (req.url === "/anim.gif") { animationHits++; res.writeHead(200, { "content-type": "image/gif" }); return res.end(animatedGif); }
+  if (req.url === "/gone-after-reading.gif") {
+    if (goneGifReads++ === 0) { res.writeHead(200, { "content-type": "image/gif" }); return res.end(animatedGif); }
+    res.writeHead(404);
+    return res.end();
+  }
+  if (req.url?.startsWith("/anim.gif")) { animationHits++; res.writeHead(200, { "content-type": "image/gif" }); return res.end(animatedGif); }
   if (req.url === "/tiny.gif") { res.writeHead(200, { "content-type": "image/gif" }); return res.end(tinyGif); }
-  if (req.url === "/photo.jpg") { res.writeHead(200, { "content-type": "image/jpeg" }); return res.end(photo); }
+  if (req.url?.startsWith("/photo.jpg")) { res.writeHead(200, { "content-type": "image/jpeg" }); return res.end(photo); }
   if (req.url === "/over-budget.gif") { res.writeHead(200, { "content-type": "image/gif" }); return res.end(overBudgetGif); }
   if (req.url === "/binary-image") { res.writeHead(200, { "content-type": "application/octet-stream" }); return res.end(png); }
   if (req.url === "/binary-alias") { res.writeHead(200, { "content-type": "binary/octet-stream" }); return res.end(png); }
@@ -720,4 +727,96 @@ test("a large GIF can become a reading preview while its raw bytes remain over t
   assert.ok(preview.body.length < 30_000);
   assert.equal(preview.pendingVideo, true);
   await assert.rejects(produceImage(url, "full"), /Response too large/);
+});
+
+test("still images above IMAGE_MAX_PIXELS and truncated GIFs are rejected, cached GIF reading posters keep pendingVideo, and prepareArticleMedia defers AVIF and extra body images", async () => {
+  const { IMAGE_MAX_PIXELS, resizeImage } = await import("@aihot/backend/media/images");
+  const { prepareArticleMedia } = await import("@aihot/backend/jobs/media");
+  const { upsertMaterial } = await import("@aihot/backend/content/materials");
+  const { publishArticle } = await import("@aihot/backend/publication/publish");
+  const { QUEUES } = await import("@aihot/backend/jobs/queue");
+  const { sql } = await import("@aihot/backend/db");
+  const { CATEGORY_KEYS } = await import("@aihot/contracts/taxonomy");
+
+  // Patch only the PNG IHDR width/height to 10000×10000 (100M > 64M pixels) so libvips refuses before allocating.
+  const hugePng = Buffer.from(await sharp({ create: { width: 1, height: 1, channels: 3, background: "#000" } }).png().toBuffer());
+  hugePng.writeUInt32BE(10_000, 16);
+  hugePng.writeUInt32BE(10_000, 20);
+  hugePng.writeUInt32BE(crc32(hugePng.subarray(12, 29)) >>> 0, 29);
+  assert.ok(10_000 * 10_000 > IMAGE_MAX_PIXELS);
+  await assert.rejects(resizeImage(hugePng, "image/png", "full"), /pixel limit/i);
+
+  // A truncated GIF carrying a valid 13+ byte GIF89a header must still fail validation rather than cache corrupt bytes.
+  await assert.rejects(resizeImage(tinyGif.subarray(0, 20), "image/gif", "thumb"), /corrupt|gif/i);
+
+  // Cached reading preview for a GIF still reports pendingVideo until its MP4 exists on disk, then clears once built.
+  const gifUrl = `${base}/anim.gif?cached-pending=1`;
+  const firstReading = await produceImage(gifUrl, "reading");
+  assert.equal(firstReading.pendingVideo, true);
+  const cachedReading = await produceImage(gifUrl, "reading");
+  assert.equal(cachedReading.pendingVideo, true, "disk-cached GIF reading poster keeps pendingVideo until MP4 is built");
+  const builtReading = await produceImage(`${base}/anim.gif`, "reading");
+  assert.equal(builtReading.pendingVideo, undefined, "once MP4 exists on disk, cached reading poster clears pendingVideo");
+
+  // If the upstream GIF disappears permanently (404) before MP4 encoding, prepareGifVideo marks it unavailable
+  // so subsequent cached reading hits stop re-queueing doomed transcode jobs.
+  const { clearHotMediaCaches, prepareGifVideo } = await import("@aihot/backend/media/images");
+  const goneGifUrl = `${base}/gone-after-reading.gif`;
+  assert.equal((await produceImage(goneGifUrl, "reading")).pendingVideo, true);
+  clearHotMediaCaches();
+  await prepareGifVideo(goneGifUrl);
+  assert.equal((await produceImage(goneGifUrl, "reading")).pendingVideo, undefined, "permanently unavailable GIF stops re-queueing mp4 transcodes");
+
+  const src = `media-lazy-${randomBytes(4).toString("hex")}`;
+  await sql`INSERT INTO sources (id, name, kind, tier, participation_mode, site_fulltext, syndicate_fulltext)
+    VALUES (${src}, 'Lazy media', 'rss', 'T1', 'editorial', true, true)`;
+  const xSrc = `media-lazy-x-${randomBytes(4).toString("hex")}`;
+  await sql`INSERT INTO sources (id, name, kind, tier, participation_mode, site_fulltext, syndicate_fulltext)
+    VALUES (${xSrc}, 'Lazy X media', 'x_search', 'T1', 'editorial', true, true)`;
+  const cardPhoto = `${base}/photo.jpg?lazy=card`;
+  const leadGif = `${base}/anim.gif?lazy=lead`;
+  const secondUrl = `${base}/second-body.jpg`;
+  const key = (m: string, u: string) => {
+    const h = createHash("sha256").update(`${m}|${u}`).digest("hex");
+    return path.join(dir, "imgcache", h.slice(0, 2), h);
+  };
+
+  // 1. AVIF-eligible feed photo (thumb/card): warms JPEG/WebP renditions without eager AVIF encoding.
+  const { articleId: xArticleId } = await upsertMaterial({
+    sourceId: xSrc, url: `https://x.com/lazy/status/${randomBytes(4).toString("hex")}`, title: "Lazy X photo",
+    bodyText: "Post with photo",
+    xPost: {
+      tweetId: "999001", handle: "lazy", authorName: "Lazy", text: "Post with photo",
+      media: [{ kind: "image", url: cardPhoto, width: 1600, height: 900 }],
+    },
+    bodyStatus: "ok", via: "fetch", publishedAt: new Date(Date.now() - 60_000),
+  });
+  await sql`INSERT INTO analyses (article_id, input_revision, origin, relevance, category, title_zh, summary_zh, score, selected)
+    VALUES (${xArticleId}, 1, 'rule', 'pass', ${CATEGORY_KEYS[0]!}, '延迟 AVIF 卡片', '摘要', 90, true)`;
+  await publishArticle(xArticleId, { releasedAt: new Date(Date.now() - 60_000) });
+  const warmedX = await prepareArticleMedia(xArticleId);
+  assert.equal(warmedX.failed, 0);
+  assert.equal(warmedX.avifSaved, 0);
+  assert.ok(await readFile(key("thumb", cardPhoto)).then(() => true, () => false), "AVIF-eligible thumb rendition is warmed");
+  assert.equal(await readFile(key("thumb-avif", cardPhoto)).then(() => true, () => false), false, "thumb-avif is deferred until first reader request");
+
+  // 2. Article body with lead GIF + second image: warms only lead reading poster, queues async mp4, defers second image.
+  const { articleId } = await upsertMaterial({
+    sourceId: src, url: `https://example.org/${src}`, title: "Lazy media article",
+    bodyText: "Lead and second body images.",
+    bodyHtml: `<figure><img src="${leadGif}" width="800" height="400"></figure><figure><img src="${secondUrl}" width="800" height="400"></figure>`,
+    bodyStatus: "ok", via: "fetch", publishedAt: new Date(Date.now() - 60_000),
+  });
+  await sql`INSERT INTO analyses (article_id, input_revision, origin, relevance, category, title_zh, summary_zh, score, selected)
+    VALUES (${articleId}, 1, 'rule', 'pass', ${CATEGORY_KEYS[0]!}, '延迟 AVIF 验证', '摘要', 90, true)`;
+  await publishArticle(articleId, { releasedAt: new Date(Date.now() - 60_000) });
+
+  const warmed = await prepareArticleMedia(articleId);
+  assert.equal(warmed.renditions, 1, "only the lead reading image is warmed on the worker");
+  assert.equal(warmed.failed, 0);
+  assert.equal(warmed.avifSaved, 0);
+  assert.ok(await readFile(key("reading", leadGif)).then(() => true, () => false), "lead GIF reading poster is warmed");
+  assert.equal(await readFile(key("reading", secondUrl)).then(() => true, () => false), false, "subsequent body images wait for first reader");
+  const queuedMp4 = await sql<{ n: number }[]>`SELECT count(*)::int AS n FROM pgboss.job WHERE name = ${QUEUES.prepareMedia} AND state = 'created' AND data->>'format' = 'mp4' AND data->>'url' = ${leadGif}`;
+  assert.equal(queuedMp4[0]!.n, 1, "lead GIF poster warming queues async mp4 transcoding");
 });

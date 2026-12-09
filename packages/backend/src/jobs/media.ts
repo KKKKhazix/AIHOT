@@ -1,18 +1,19 @@
-// Images of a newly selected item, prepared as it is selected: every rendition its card and its
-// page ask the image proxy for is fetched and resized once (a first reader otherwise waits seconds
-// for the source site), animations are re-encoded, AVIF variants are made while the original is at
-// hand, and the share image is rendered before the content push makes chat apps fetch it.
+// Images of a newly selected item, prepared as it is selected: feed card renditions and the article's
+// lead cover/LCP image are warmed once as fast WebP/JPEG (avoiding heavy synchronous body-wide AVIF
+// and ffmpeg encodes on the worker; AVIF variants and GIF videos generate on demand on first reader
+// hit via /api/img-proxy -> QUEUES.prepareMedia), and the share image renders before content pushes.
+import { createHash } from "node:crypto";
 import { AVIF_MODE_SUFFIX } from "@aihot/contracts/site";
 import { logError } from "../lib/log-error.ts";
-import { convertAnimated, convertAvif, prepareGifVideo, produceImage } from "../media/images.ts";
+import { convertAnimated, produceImage } from "../media/images.ts";
 import { GIF_VIDEO_MODE } from "../media/imgproxy.ts";
 import { renderOg } from "../media/og.ts";
-import { AVIF_MODES } from "../media/renditions.ts";
 import { loadItemDetail } from "../publication/detail.ts";
 import { toFeedItemSummary } from "../publication/items.ts";
 import { loadItemOgCard } from "../publication/og.ts";
+import { enqueue, QUEUES } from "./queue.ts";
 
-/** The (source, mode) pairs the proxy URLs in these public answers point at. AVIF variants are made from their rendition. */
+/** The (source, mode) pairs the proxy URLs in these public answers point at. AVIF variants are made on demand. */
 export function proxiedRenditions(answers: unknown[]): Array<{ url: string; mode: string }> {
   const text = JSON.stringify(answers).replaceAll("&amp;", "&").replaceAll("\\u0026", "&");
   const seen = new Map<string, { url: string; mode: string }>();
@@ -25,27 +26,33 @@ export function proxiedRenditions(answers: unknown[]): Array<{ url: string; mode
 }
 
 export async function prepareArticleMedia(articleId: string): Promise<{ renditions: number; failed: number; animatedSaved: number; avifSaved: number }> {
-  const [zh, original] = await Promise.all([loadItemDetail(articleId), loadItemDetail(articleId, "original")]);
-  if (zh.kind !== "found" || original.kind !== "found") return { renditions: 0, failed: 0, animatedSaved: 0, avifSaved: 0 };
+  const zh = await loadItemDetail(articleId);
+  if (zh.kind !== "found") return { renditions: 0, failed: 0, animatedSaved: 0, avifSaved: 0 };
   let failed = 0;
   let animatedSaved = 0;
-  let avifSaved = 0;
-  const renditions = proxiedRenditions([toFeedItemSummary(zh.row), zh.item, original.item]);
+  // Warm feed card previews/avatars plus at most the lead/cover reading image for fast LCP;
+  // remaining body images, AVIF variants and GIF->MP4 transcodes build lazily on first reader hit.
+  const seen = new Map<string, { url: string; mode: string }>();
+  for (const r of proxiedRenditions([toFeedItemSummary(zh.row)])) {
+    if (r.mode !== GIF_VIDEO_MODE) seen.set(`${r.mode}|${r.url}`, r);
+  }
+  const lead = proxiedRenditions([zh.item]).find((r) => r.mode !== GIF_VIDEO_MODE && !seen.has(`${r.mode}|${r.url}`));
+  if (lead) seen.set(`${lead.mode}|${lead.url}`, lead);
+  const renditions = [...seen.values()];
   for (const { url, mode } of renditions) {
     try {
-      if (mode === GIF_VIDEO_MODE) {
-        await prepareGifVideo(url);
-        continue;
-      }
       const image = await produceImage(url, mode);
       if (image.type === "image/gif") animatedSaved += await convertAnimated(url, mode);
-      if ((AVIF_MODES as readonly string[]).includes(mode)) avifSaved += await convertAvif(url, mode);
+      if (image.pendingVideo) {
+        const key = createHash("sha256").update(`${GIF_VIDEO_MODE}|${url}`).digest("hex");
+        await enqueue(QUEUES.prepareMedia, { url, mode: GIF_VIDEO_MODE, format: "mp4" }, { singletonKey: `rendition:${key}` });
+      }
     } catch {
       // The request path tries again (and answers 502) if the source is still unavailable.
       failed += 1;
     }
   }
-  return { renditions: renditions.length, failed, animatedSaved, avifSaved };
+  return { renditions: renditions.length, failed, animatedSaved, avifSaved: 0 };
 }
 
 /**

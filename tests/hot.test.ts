@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { after, test } from "node:test";
 import { closeDb, sql } from "@aihot/backend/db";
-import { heatRows, snapshotHeat, type HotEntry } from "@aihot/backend/events/hot";
+import { computeHotRanking, heatRows, snapshotHeat, type HotEntry } from "@aihot/backend/events/hot";
 import { loadHotStrip, rankingParticipants } from "@aihot/backend/publication/hot";
 import { loadHot, loadStoryDetail, v1HotTopics } from "@aihot/backend/publication/stories";
 import { buildApp } from "../apps/api/src/app.ts";
@@ -336,4 +336,39 @@ test("search carries exactly the existing topic links and five visible hot links
   const next = await read();
   assert.deepEqual(next.json().hot, entries.slice(1, 6).map(e => ({ rank: e.rank, title: e.title, to: "/story/" + e.storyPublicId })));
   assert.notEqual(next.headers.etag, first.headers.etag);
+});
+
+test("computeHotRanking skips duplicate rows on pure time-decay ticks, refreshes hourly, and writes when visible content changes", async () => {
+  // Isolate from earlier synthetic hot_rankings rows in this test file.
+  await sql`DELETE FROM hot_rankings`;
+  const s = await story();
+  const s1 = await source("decay-a");
+  const s2 = await source("decay-b");
+  await signal(s, s1, 1);
+  await signal(s, s2, 1);
+  const t0 = AT;
+  const first = await computeHotRanking(t0);
+  assert.equal(first.changed, true);
+  assert.ok(first.entries >= 1);
+  const countRows = async () => Number((await sql<{ n: number }[]>`SELECT count(*)::int AS n FROM hot_rankings`)[0]!.n);
+  assert.equal(await countRows(), 1);
+
+  // Five minutes later with zero new signals: raw heat decays slightly, but all visible ranking fields stay identical.
+  const second = await computeHotRanking(new Date(t0.getTime() + 5 * 60_000));
+  assert.equal(second.changed, false);
+  assert.equal(second.id, first.id, "decay-only tick reuses the previous ranking row");
+  assert.equal(await countRows(), 1);
+
+  // Adding a third participant changes participantCount/sourceCount and writes a fresh ranking immediately.
+  await signal(s, await source("decay-c"), 0.5);
+  const third = await computeHotRanking(new Date(t0.getTime() + 10 * 60_000));
+  assert.equal(third.changed, true);
+  assert.notEqual(third.id, first.id);
+  assert.equal(await countRows(), 2);
+
+  // After a full quiet hour, a populated ranking refreshes once so computedAt and sparklines stay current.
+  const hourly = await computeHotRanking(new Date(t0.getTime() + 70 * 60_000));
+  assert.equal(hourly.changed, true);
+  assert.notEqual(hourly.id, third.id);
+  assert.equal(await countRows(), 3);
 });

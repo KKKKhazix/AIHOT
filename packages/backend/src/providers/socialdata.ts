@@ -4,7 +4,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { credential } from "../config.ts";
 import { guardedFetch } from "../lib/http-fetch.ts";
 import { shutdownSignal } from "../lib/shutdown.ts";
-import { assertAccepted, paidRequest, ProviderRejectedError, type CallOutcome, type ReceiptRequest, type ReceiptResult } from "./receipts.ts";
+import { assertAccepted, paidRequest, ProviderRejectedError, receiptState, type CallOutcome, type ReceiptRequest, type ReceiptResult } from "./receipts.ts";
 
 export interface SdUser {
   id_str?: string;
@@ -78,6 +78,47 @@ export function socialdataServerError(error: unknown): boolean {
 export const serverErrorRetryDelaysMs = [15_000, 30_000];
 
 /**
+ * Shared per-endpoint-group 5xx storm guard: SocialData search can enter prolonged HTTP 500 outages
+ * while tweet/article lookups keep returning 200. Tracking `search` and `lookup` independently prevents
+ * working lookups from masking a search outage (or vice versa). Once sustained consecutive 5xx failures
+ * in a group reach SOCIALDATA_STORM_THRESHOLD (two full failed calls in a row without any live non-5xx
+ * answer), concurrent callers in that group pace behind a bounded shared cooldown (15s..60s in production)
+ * and shed extra in-call retries (at most 1 retry instead of 2) until any live non-5xx response proves
+ * recovery. Cached receipt reuse never resets storm state, and timeouts are never retried.
+ */
+export const SOCIALDATA_STORM_THRESHOLD = 6;
+type StormBucket = "search" | "lookup";
+const stormState: Record<StormBucket, { errors: number; cooldownUntil: number }> = {
+  search: { errors: 0, cooldownUntil: 0 },
+  lookup: { errors: 0, cooldownUntil: 0 },
+};
+
+function stormBucket(path: string): StormBucket {
+  return path.startsWith("/twitter/search") ? "search" : "lookup";
+}
+
+/** Resets shared SocialData 5xx storm backoff state (for tests). */
+export function resetSocialdataStormState(): void {
+  stormState.search.errors = 0;
+  stormState.search.cooldownUntil = 0;
+  stormState.lookup.errors = 0;
+  stormState.lookup.cooldownUntil = 0;
+}
+
+function jitteredDelay(baseMs: number): number {
+  if (baseMs <= 0) return 0;
+  return Math.round(baseMs * (0.8 + Math.random() * 0.4));
+}
+
+async function waitStormCooldown(state: { cooldownUntil: number }): Promise<void> {
+  for (;;) {
+    const remaining = state.cooldownUntil - Date.now();
+    if (remaining <= 0) return;
+    await sleep(remaining, undefined, { signal: shutdownSignal.signal });
+  }
+}
+
+/**
  * One paid GET behind a receipt; `settle` turns the parsed answer into what the receipt keeps. A lookup
  * passes the usage of its 404 as `missing`: the post or article does not exist, an answer that costs
  * nothing. Any other status outside 2xx means SocialData did not take the request (assertAccepted); a
@@ -86,22 +127,55 @@ export const serverErrorRetryDelaysMs = [15_000, 30_000];
  */
 async function get<T>(path: string, request: Omit<ReceiptRequest, "service">,
   read: { timeoutMs: number; maxBytes: number; missing?: Record<string, unknown>; settle: (json: T) => CallOutcome }): Promise<ReceiptResult> {
+  const state = stormState[stormBucket(path)];
+  const fullRequest: ReceiptRequest = { service: "socialdata", ...request };
+  if (state.cooldownUntil > Date.now()) {
+    const saved = await receiptState(fullRequest);
+    if (saved !== "received" && saved !== "completed") await waitStormCooldown(state);
+  }
   for (let tries = 0; ; tries++) {
     try {
-      return await getOnce(path, request, read);
+      const result = await getOnce(path, fullRequest, read);
+      if (!result.reused) {
+        state.errors = 0;
+        state.cooldownUntil = 0;
+      }
+      return result;
     } catch (error) {
-      const delay = serverErrorRetryDelaysMs[tries];
-      if (delay === undefined || !socialdataServerError(error)) throw error;
-      await sleep(delay, undefined, { signal: shutdownSignal.signal });
+      if (!socialdataServerError(error)) {
+        // A live 4xx response reached SocialData cleanly (not a 5xx outage); reset storm streak.
+        if (error instanceof ProviderRejectedError && (error.status ?? 0) >= 400 && (error.status ?? 0) < 500) {
+          state.errors = 0;
+          state.cooldownUntil = 0;
+        }
+        throw error;
+      }
+      state.errors += 1;
+      const inStorm = state.errors >= SOCIALDATA_STORM_THRESHOLD;
+      const baseCooldown = serverErrorRetryDelaysMs[0] ?? 0;
+      if (inStorm && baseCooldown > 0) {
+        const maxCooldown = Math.max(baseCooldown, (serverErrorRetryDelaysMs.at(-1) ?? baseCooldown) * 2);
+        const exp = Math.min(4, state.errors - SOCIALDATA_STORM_THRESHOLD);
+        const cool = Math.min(maxCooldown, baseCooldown * 2 ** exp);
+        state.cooldownUntil = Math.max(state.cooldownUntil, Date.now() + jitteredDelay(cool));
+      }
+      // During an active multi-request 5xx storm, shed the second in-call retry to stop 3x amplification.
+      const maxRetries = inStorm ? Math.min(1, serverErrorRetryDelaysMs.length) : serverErrorRetryDelaysMs.length;
+      const delay = tries < maxRetries ? serverErrorRetryDelaysMs[tries] : undefined;
+      if (delay === undefined) throw error;
+      const waitMs = jitteredDelay(delay);
+      if (waitMs > 0) await sleep(waitMs, undefined, { signal: shutdownSignal.signal });
+      // Re-check any extended shared cooldown before sending the next retry.
+      await waitStormCooldown(state);
     }
   }
 }
 
-async function getOnce<T>(path: string, request: Omit<ReceiptRequest, "service">,
+async function getOnce<T>(path: string, request: ReceiptRequest,
   read: { timeoutMs: number; maxBytes: number; missing?: Record<string, unknown>; settle: (json: T) => CallOutcome }): Promise<ReceiptResult> {
   const key = credential("collectors", "SOCIALDATA_API_KEY");
   if (!key) throw new Error("SOCIALDATA_API_KEY is not configured");
-  return paidRequest({ service: "socialdata", ...request }, async () => {
+  return paidRequest(request, async () => {
     const res = await guardedFetch(`${apiBase()}${path}`, {
       headers: { authorization: `Bearer ${key}`, accept: "application/json" },
       timeoutMs: read.timeoutMs,

@@ -294,3 +294,53 @@ test("cold documents and cached 200/304 bot reads reach the same 15-second batch
   assert.deepEqual(posts[0]!.map((item) => [item.headers["x-aihot-client-ua"], item.headers["x-aihot-client-path"], item.status, item.count]),
     [["Googlebot", "/terms", 200, 2], ["Googlebot", "/terms", 304, 1]]);
 });
+
+test("leaderboard loaders honor upstream cache deadlines, absorb random queries and evict topics on SSE", { skip: !MODULES.some((m) => m.name === "leaderboard") && "no leaderboard module" }, async (t) => {
+  const { cache, get, response } = await site(t);
+  const boardPayload = { run: {}, models: {}, boards: [{ board: { key: "overall" }, entries: [], filterEntries: [], pending: [] }] };
+  for (const [page, endpoint, payload] of [
+    ["/leaderboard", "/leaderboard/boards", boardPayload],
+    ["/leaderboard/foo", "/leaderboard/models/foo", { run: {}, model: { slug: "foo", name: "Foo" } }],
+    ["/leaderboard/sources", "/leaderboard/sources", { run: {}, groups: [] }],
+    ["/leaderboard/sources/s1", "/leaderboard/sources/s1", { run: {}, source: { key: "s1", name: "S1" }, rows: [] }],
+    ["/leaderboard/rules", "/leaderboard/rules", { run: {}, domains: [] }],
+  ] as const) {
+    let reads = 0;
+    t.mock.method(globalThis, "fetch", async (url: string) => {
+      assert.equal(new URL(url).pathname, "/api/site" + endpoint);
+      return Response.json(payload, { headers: ++reads === 1 ? { "X-Accel-Expires": "0" } : { "Cache-Control": "private, no-store" } });
+    });
+    for (let read = 0; read < 2; read++) {
+      const result = await get(page + ".data");
+      assert.equal(result.statusCode, 200, page);
+      assert.equal(result.headers["x-accel-expires"], "0", page);
+      assert.doesNotMatch(String(result.headers["cache-control"]), /public/, page);
+    }
+    assert.equal(reads, 2, page);
+    assert.equal(cache.getFresh(page + ".data"), null, page);
+  }
+
+  let reads = 0;
+  const deadline = Math.floor(Date.now() / 1000) + 1800;
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    const pathname = new URL(url).pathname;
+    reads++;
+    if (pathname === "/api/site/topics/openai") return Response.json({}, { headers: { "X-Accel-Expires": "@" + deadline } });
+    assert.equal(pathname, "/api/site/leaderboard/boards");
+    return Response.json(boardPayload, { headers: { "X-Accel-Expires": "@" + deadline } });
+  });
+  const first = await get("/leaderboard.data");
+  assert.equal(first.statusCode, 200);
+  assert.equal(first.headers["x-accel-expires"], "@" + deadline);
+  for (const query of ["?cb=1", "?cb=2&from=coding", "?utm_source=x"]) {
+    const hit = await get("/leaderboard.data" + query);
+    assert.equal(hit.statusCode, 200);
+    assert.equal(hit.headers["x-accel-expires"], "@" + deadline);
+  }
+  assert.equal(reads, 1, "random query params on leaderboard share one SSR cache entry");
+  assert.equal((await get("/topics/openai.data")).statusCode, 200);
+  assert.ok(cache.getFresh("/leaderboard.data"));
+  assert.ok(cache.getFresh("/topics/openai.data"));
+  response.write("data: leaderboard\n\n");
+  await pollFor(() => cache.getFresh("/leaderboard.data") === null && cache.getFresh("/topics/openai.data") === null, "leaderboard SSE evicts leaderboard and topics");
+});

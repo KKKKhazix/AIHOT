@@ -487,7 +487,10 @@ async function leadCover(itemId: string): Promise<{ url: string; srcSet?: string
     FROM publications p JOIN articles a ON a.id = p.article_id
     CROSS JOIN LATERAL (
       SELECT m FROM jsonb_array_elements(coalesce(a.media, '[]'::jsonb)) m
-      WHERE m->>'kind' = 'image' AND coalesce((m->>'width')::numeric, 800) >= 480 LIMIT 1
+      WHERE m->>'kind' = 'image' AND coalesce((m->>'width')::numeric, 800) >= 480
+        AND coalesce(m->>'url', '') ~* '^https?://'
+        AND NOT (btrim(m->>'url') = ANY(p.stripped_images))
+      LIMIT 1
     ) img
     WHERE (p.article_id = ${itemId} OR p.story_id = (SELECT story_id FROM publications WHERE article_id = ${itemId}))
       AND ${listedCondition(new Date())} AND p.body_mode <> 'summary'

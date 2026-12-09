@@ -34,6 +34,8 @@ import {
 import { CATEGORY_GUIDE, CATEGORY_TAGS, ENTITIES, ENTITY_TAGS, ITEM_TYPES, normalizeTags, TOPIC_TAGS } from "./vocabulary.ts";
 import { promptText, promptVersion } from "./prompts.ts";
 import { originalPostCopy } from "../content/posts.ts";
+import { normalizeStrippedImages } from "../media/imgproxy.ts";
+import { channelOf } from "../publication/rules.ts";
 import { wordingProblems } from "./wording.ts";
 
 export { buildMaterial, loadAnalyzeInput, type AnalyzeInputArticle };
@@ -553,6 +555,8 @@ export function normalizeAnalysis(run: AnalysisRun) {
     scope: run.structure?.scope ?? "unknown",
     fact: run.structure?.fact ?? null,
     suppressOriginal: false,
+    summaryOnly: false,
+    strippedImages: [] as string[],
     withdrawn: false,
   };
 }
@@ -597,6 +601,9 @@ export async function analyzeArticle(articleId: string, opts: StepOpts = {}): Pr
       articleId,
       revision: input.revision,
       attemptTag: opts.attemptTag,
+      channel: channelOf(input.source.kind, !!input.xPost),
+      siteFulltext: input.source.siteFulltext,
+      browseFloor: SELECTION.browseFloor,
       title: input.title,
       url: input.url,
       excerpt: input.excerpt ?? "",
@@ -624,6 +631,8 @@ export async function analyzeArticle(articleId: string, opts: StepOpts = {}): Pr
       if (reviewed.reasonZh !== undefined) out.reasonZh = reviewed.reasonZh;
       if (reviewed.fact !== undefined) out.fact = reviewed.fact;
       if (reviewed.suppressOriginal !== undefined) out.suppressOriginal = reviewed.suppressOriginal;
+      if (reviewed.summaryOnly !== undefined) out.summaryOnly = reviewed.summaryOnly;
+      if (reviewed.strippedImages !== undefined) out.strippedImages = normalizeStrippedImages(reviewed.strippedImages);
       if (reviewed.withdrawn !== undefined) out.withdrawn = reviewed.withdrawn;
       reviewMeta = reviewed.review;
       reviewReceipts = reviewed.receiptIds ?? [];
@@ -644,6 +653,8 @@ export async function analyzeArticle(articleId: string, opts: StepOpts = {}): Pr
     ...(w?.identityGuard?.outcome === "fallback" ? { identityGuard: w.identityGuard } : {}),
     scope: out.scope, fact: out.fact,
     ...(out.suppressOriginal ? { suppressOriginal: true } : {}),
+    ...(out.summaryOnly ? { summaryOnly: true } : {}),
+    ...(out.strippedImages.length ? { strippedImages: out.strippedImages } : {}),
     ...(out.withdrawn ? { withdrawn: true } : {}),
     ...(reviewMeta ? { review: reviewMeta } : {}),
   };

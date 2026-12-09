@@ -15,12 +15,17 @@ export interface EditorialLoadedImages {
   parts: ContentPart[];
   /** Images that could not be inspected (transient fetch failure, unsupported format or beyond review cap). */
   unverifiedCount: number;
+  /** Exact image URLs that could not be verified and may be stripped selectively from public exits. */
+  unverifiedUrls?: string[];
 }
 
 export interface EditorialReviewInput {
   articleId: string;
   revision: number;
   attemptTag?: string;
+  channel?: "news" | "x";
+  siteFulltext?: boolean;
+  browseFloor?: number;
   title: string;
   url: string;
   excerpt: string;
@@ -49,6 +54,10 @@ export interface EditorialReviewOutcome {
   reasonZh?: string | null;
   fact?: EditorialFact | null;
   suppressOriginal?: boolean;
+  /** True when the review only vetted the summary surface, locking display to summary-only even after licence/score changes. */
+  summaryOnly?: boolean;
+  /** Unverified image URLs (or data-URI digests) to strip from every public exit while preserving verified full text. */
+  strippedImages?: string[];
   withdrawn?: boolean;
   reused?: boolean;
   receiptIds?: number[];

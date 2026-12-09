@@ -1,6 +1,6 @@
 # 事件归组与关系评测
 
-站点先用标题和摘要召回最近两周的候选事实（配了向量服务时比向量，没配时比文字重合度），再让模型判断报道之间的关系，同时判断这篇报道相对精选里已有的内容有没有新信息（分数够了的报道要靠这一条才进精选，见 [精选与校准](selection.md)）。关系定义和站点实际使用的提示词在 `industry/prompts/group-*.md`，代码入口在 `packages/backend/src/events/relate.ts` 和 `group.ts`。
+站点用标题、摘要和结构化事实找候选。名称、版本和时间等证据会参与判断，配置了向量服务时也会比较向量相似度。归组先判断报道是否描述同一次发生，再判断不同的事实是不是同一事件的进展，规则拿不准时才请模型判断。讨论帖可以为匹配的事件增加热度。精选去重另行判断报道有无新信息，见 [精选与校准](selection.md)。提示词在 `industry/prompts/group-*.md`，归组入口在 `packages/backend/src/events/group.ts`。
 
 四种关系是：
 
@@ -11,7 +11,7 @@
 
 ## 用自己的标注样本评测两两关系判断
 
-`scripts/eval-relations.ts` 只评测模型对两篇报道之间关系的判断。它直接复用站点归组时用的 `PAIR_SYSTEM`、`pairUser()`、`PairSchema` 和提示词版本，因此提示词变了，评测也跟着变。它不重新跑候选召回，也不把结果写回事件归组。
+`scripts/eval-relations.ts` 评测模型对两篇报道之间关系的判断，复用精选去重里比较独立报道时使用的成对提示词和回答格式。评测结果单独保存。
 
 把自己的标注数据放在 `.data/` 下（该目录不会提交到 Git）。`industry/relation-gold.example.jsonl` 给了四条虚构示例。每行一条：
 
@@ -37,7 +37,7 @@ node --env-file=.env scripts/eval-relations.ts \
   --split development
 ```
 
-默认使用“归组复核”这一步当前的模型：后台“模型与评测”页切换过的优先，其次是环境变量 `GROUP_REVIEW_MODEL`，再其次是 `site/models.ts` 的 `DEFAULTS.groupReview`，都没有就用默认模型。也可以显式比较多个已配置的模型：
+评测默认使用“事件归组”当前的模型。配置顺序依次为后台“模型与评测”页、环境变量 `GROUP_MODEL`、`site/models.ts` 的 `DEFAULTS.group` 和站点默认模型。也可以用 `--models` 并排评测多个已配置的模型。
 
 ```bash
 node --env-file=.env scripts/eval-relations.ts \
@@ -54,7 +54,7 @@ node --env-file=.env scripts/eval-relations.ts \
 | 参数 | 默认值 | 说明 |
 |---|---:|---|
 | `--gold` | `.data/relation-gold.jsonl` | 标注样本文件（JSONL） |
-| `--models` | “归组复核”当前的模型 | 逗号分隔的模型名 |
+| `--models` | “事件归组”当前的模型 | 逗号分隔的模型名 |
 | `--split` | `all` | `development`、`holdout` 或自己定的分组 |
 | `--n` | `200` | 最多评测多少条 |
 | `--seed` | `7` | 抽样用的随机种子，种子相同，每次抽到的样本相同 |

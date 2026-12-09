@@ -10,7 +10,7 @@ import { promisify } from "node:util";
 import { brotliCompress, constants as zlibConstants, gzip } from "node:zlib";
 import { etagMatches } from "@aihot/contracts/http-policy";
 import { dueForRefresh, ResponseStore, type CachedResponse } from "@aihot/contracts/response-cache";
-import { selectContentEncoding, type PrecompressedEncoding } from "@aihot/contracts/http-cache";
+import { isFailOpenReadPath, selectContentEncoding, type PrecompressedEncoding } from "@aihot/contracts/http-cache";
 
 const compressBr = promisify(brotliCompress);
 const compressGzip = promisify(gzip);
@@ -56,6 +56,7 @@ export class SsrCache {
   private readonly apiBaseUrls: readonly string[];
   private upstreamIndex = 0;
   private consecutiveDrops = 0;
+  private readonly snapshotVersions = new Map<string, string>();
 
   constructor(apiBaseUrl: string | readonly string[], options: Options = {}) {
     this.options = options;
@@ -128,7 +129,7 @@ export class SsrCache {
           res.destroy();
           if (this.connected) {
             this.connected = false;
-            this.store.invalidate("all");
+            this.store.invalidate("all", { preserve: isFailOpenReadPath });
           }
           // A lone older API may lack this endpoint. With siblings, try the next one first.
           this.scheduleReconnect(30_000);
@@ -157,7 +158,19 @@ export class SsrCache {
               this.connected = true;
             } else if (eventName === "paused") {
               this.connected = false;
-              this.store.invalidate("all");
+              this.store.invalidate("all", { preserve: isFailOpenReadPath });
+            } else if (eventName === "snapshot") {
+              const payload = dataLines.join("\n");
+              const sep = payload.indexOf(":");
+              if (sep > 0) {
+                const scope = payload.slice(0, sep);
+                const version = payload.slice(sep + 1);
+                const prev = this.snapshotVersions.get(scope);
+                this.snapshotVersions.set(scope, version);
+                if (prev !== undefined && prev !== version) {
+                  this.store.invalidate(scope);
+                }
+              }
             } else if (dataLines.length > 0) {
               this.store.invalidate(dataLines.join("\n"));
             }
@@ -173,7 +186,7 @@ export class SsrCache {
       clearTimeout(this.idleTimer);
       this.activeReq = null;
       this.connected = false;
-      this.store.invalidate("all");
+      this.store.invalidate("all", { preserve: isFailOpenReadPath });
       this.scheduleReconnect();
     };
     this.activeReq = req;
@@ -189,15 +202,21 @@ export class SsrCache {
     req.end();
   }
 
+  private canCachePath(pathname: string): boolean {
+    return this.connected || isFailOpenReadPath(pathname);
+  }
+
   getFresh(key: string, nowMs = Date.now()) {
-    return this.connected ? this.store.getFresh(key, nowMs) : null;
+    const qi = key.indexOf("?");
+    const pathname = qi >= 0 ? key.slice(0, qi) : key;
+    return this.canCachePath(pathname) ? this.store.getFresh(key, nowMs) : null;
   }
 
   served(entry: SsrCacheEntry, nowMs = Date.now()) {
     entry.hits++;
     const refresh = this.options.refresh;
     const key = entry.refreshUrl;
-    if (!this.connected || this.stopped || !refresh || !dueForRefresh(entry, nowMs, this.options.prefreshMinTtlSec ?? 15)
+    if (!this.canCachePath(entry.pathname) || this.stopped || !refresh || !dueForRefresh(entry, nowMs, this.options.prefreshMinTtlSec ?? 15)
       || this.prefreshing.size >= 4 || this.prefreshing.has(key)) return;
     const work = new AbortController();
     this.prefreshing.set(key, work);
@@ -214,13 +233,13 @@ export class SsrCache {
   }
 
   put(entry: SsrCacheEntry) {
-    if (this.connected && entry.raw.length <= MAX_ENTRY_BYTES && entry.deadlineSec > Math.floor(Date.now() / 1000)) {
+    if (this.canCachePath(entry.pathname) && entry.raw.length <= MAX_ENTRY_BYTES && entry.deadlineSec > Math.floor(Date.now() / 1000)) {
       this.store.put(entry.refreshUrl, entry);
     }
   }
 
   async representation(entry: SsrCacheEntry, req: IncomingMessage) {
-    const enc = this.connected && entry.raw.length >= MIN_COMPRESS_BYTES && entry.raw.length <= MAX_ENTRY_BYTES
+    const enc = this.canCachePath(entry.pathname) && entry.raw.length >= MIN_COMPRESS_BYTES && entry.raw.length <= MAX_ENTRY_BYTES
       && !etagMatches(req.headers["if-none-match"], entry.etag) ? selectContentEncoding(req.headers["accept-encoding"]) : null;
     const body = enc ? entry[enc] ?? await this.store.encode(entry, enc, compress) : null;
     return { enc, body };

@@ -164,8 +164,11 @@ export const originalShown = (alias: string) => sql`(${sql(alias)}.visibility <>
 export const usableCopy = sql`(c.original_of IS NULL OR EXISTS (SELECT 1 FROM publications w WHERE w.article_id = c.original_of AND ${originalShown("w")} OFFSET 0))`;
 
 let translations = new Map<string, { at: number; en: string | null }>();
+export function clearEnglishCopyCache(): void {
+  translations = new Map();
+}
 registerLocalCacheInvalidator(scope => {
-  if (matchesCacheScope(scope, ["lists", "reports", "stories"])) translations = new Map();
+  if (matchesCacheScope(scope, ["lists", "reports", "stories", "leaderboard"])) translations = new Map();
   if (matchesCacheScope(scope, ["lists", "hot", "stories"])) enStoriesArchiveIndex.clear();
 });
 
@@ -200,6 +203,11 @@ export async function englishOf(texts: Iterable<string>): Promise<Map<string, st
     }
   }
   return result;
+}
+
+/** Applies a pre-fetched English translation map to an answer without issuing per-answer DB queries. */
+export function applyEnglish<T>(value: T, overlay: Overlay<T>, en: ReadonlyMap<string, string>): T | Promise<T> {
+  return overlay(value, new Apply(en));
 }
 
 /** The answer in English. Only for sites with an English edition: the routes exist only there. */

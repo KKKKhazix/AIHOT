@@ -11,7 +11,7 @@ import { sql, type Db } from "../db.ts";
 import { enqueue, QUEUES } from "../jobs/queue.ts";
 import { republishKey, requestRepublish } from "../jobs/publication.ts";
 import { normalizeUrl } from "../lib/url.ts";
-import { serverModules } from "../modules.ts";
+import { emit, serverModules } from "../modules.ts";
 import { JINA_PREFIX, stripJinaPrefix } from "../providers/jina.ts";
 import { fetchJsonList } from "../sources/json-list.ts";
 import { fetchRss } from "../sources/rss.ts";
@@ -216,6 +216,9 @@ async function saveSource(id: string, patch: z.infer<typeof EDITABLE>, input: { 
     const publisherChanged = patch.config && ["publisherRole", "publisherUrlPrefixes", "publisherRequiresDiscovery"].some(k => JSON.stringify((before.config as Record<string, unknown>)[k]) !== JSON.stringify(patch.config![k]));
     if (publisherChanged || keys.some((k) => PUBLICATION_FIELDS.includes(k) && JSON.stringify(before[k]) !== JSON.stringify(patch[k]))) {
       await requestRepublish(tx, id, actor);
+    }
+    if (before.participation_mode === "editorial" && patch.participation_mode && patch.participation_mode !== "editorial") {
+      await emit("sourceLeftEditorial", { sourceId: id }, tx);
     }
     return after;
   });

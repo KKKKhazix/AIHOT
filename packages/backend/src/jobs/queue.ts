@@ -140,7 +140,11 @@ export async function stopBoss(): Promise<void> {
   if (boss) {
     const draining = boss;
     const started = performance.now();
+    // Producer-only processes (such as JSON-printing CLI scripts) have no workers to drain;
+    // avoid polluting their stdout while still logging drain progress for worker processes.
+    const reportDrain = supervising || draining.getWipData({ includeInternal: true }).length > 0;
     const report = (phase: "start" | "waiting" | "complete") => {
+      if (!reportDrain) return;
       // Read this process's workers, including scheduled/internal work. Never log payloads or errors:
       // they can contain credentials and reader data. Multiple workers on one queue count together.
       const queues = new Map<string, { queue: string; count: number; oldestMs: number }>();

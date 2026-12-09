@@ -126,12 +126,16 @@ export interface EngineHooks {
   articleChanged: (change: { id: string; kind: "detail" | "body" | "content"; reduced?: boolean; reason: string; previousStoryIds?: number[]; extraMediaUrls?: string[] }, tx: Db) => Promise<void>;
   /** A source's articles were published again after changing its public metadata or permissions. */
   sourceRepublished: (change: { sourceId: string }) => Promise<void>;
+  /** A source left `editorial` participation mode inside the admin edit transaction (before async republish finishes). */
+  sourceLeftEditorial: (change: { sourceId: string }, tx: Db) => Promise<void>;
   /** A report was published, or what one shows changed. */
   reportsChanged: (change: { reason: string }, tx: Db) => Promise<void>;
   /** One or more stories changed outside an article publication (digest updated/cleared, or stories merged). */
   storyChanged: (change: { publicIds: string[]; reason: string }, tx: Db) => Promise<void>;
   /** A module's public data changed and its cached surfaces need invalidation. */
   moduleChanged: (change: { module: string; target?: string; urls?: string[]; prefixes?: string[]; reason: string }, tx: Db) => Promise<void>;
+  /** The English worker stored one or more newly translated texts in english_copy. */
+  englishStored: (change: { stored: number }) => Promise<void>;
   /** The api answered a request. Never awaited and must not throw. */
   requestAnswered: (req: FastifyRequest, reply: FastifyReply, path: string) => void;
   /**
@@ -236,6 +240,8 @@ export interface ServerModule {
   independentSelectedEchoes?: Readonly<Record<string, string>>;
   /** Its HTTP routes, and hooks on the app such as what to flush when it closes, registered before the engine's v1 fallbacks (apps/api/src/app.ts). */
   http?: (app: FastifyInstance) => void;
+  /** Worker startup hook (runs after queues, schedules and heartbeat are live). */
+  start?: () => Promise<void>;
   /** Flushes any in-memory buffers on non-HTTP process shutdown (worker, media). */
   stop?: () => Promise<void>;
   agent?: {
@@ -384,6 +390,17 @@ export function notifyServerError(event: ServerErrorEvent): void {
       m.on?.serverError?.(event);
     } catch {
       // error hooks must never break error handling
+    }
+  }
+}
+
+export async function startModules(): Promise<void> {
+  for (const m of installed) {
+    if (!m.start) continue;
+    try {
+      await m.start();
+    } catch (error) {
+      notifyServerError({ source: "worker", phase: "job", msg: `module ${m.name} start failed`, error, job: `${m.name}.start` });
     }
   }
 }

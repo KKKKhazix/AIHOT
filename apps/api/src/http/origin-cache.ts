@@ -19,7 +19,12 @@ import {
   type PrecompressedEncoding,
   type ParsedCacheLifetime,
 } from "@aihot/contracts/http-cache";
-import { dispatchLocalCacheInvalidation, listenPublicCache } from "@aihot/backend/lib/cache-notify";
+import {
+  currentSnapshotVersions,
+  dispatchLocalCacheInvalidation,
+  listenPublicCache,
+  registerLocalCacheBroadcaster,
+} from "@aihot/backend/lib/cache-notify";
 import { requestJsonNotice, serverModules } from "@aihot/backend/modules";
 import { etagMatches, takeIfNoneMatch } from "./respond.ts";
 
@@ -92,6 +97,7 @@ export interface OriginCacheOptions {
   maxEntries?: number;
   listenDb?: boolean;
   prefreshMinTtlSec?: number;
+  databaseUrl?: string;
 }
 
 export interface OriginCacheHandle {
@@ -156,6 +162,12 @@ export function attachOriginCache(app: FastifyInstance, opts: OriginCacheOptions
   let everConnected = false;
   let closing = false;
   let unlisten: (() => Promise<void>) | null = null;
+  const unbroadcast = registerLocalCacheBroadcaster((scope, snapshotVersion) => {
+    const normalized = scope || "all";
+    store.invalidate(normalized);
+    if (snapshotVersion) broadcastRaw(`event: snapshot\ndata: ${normalized}:${snapshotVersion}\n\n`);
+    broadcastRaw(`data: ${normalized}\n\n`);
+  });
 
   function maybeRefresh(key: string, entry: CacheEntry, nowMs: number) {
     entry.hits++;
@@ -260,7 +272,10 @@ export function attachOriginCache(app: FastifyInstance, opts: OriginCacheOptions
       Connection: "close",
       "X-Accel-Buffering": "no",
     });
-    raw.write(cacheActive ? ": connected\n\nevent: ready\ndata: 1\n\n" : ": connected\n\nevent: paused\ndata: 1\n\n");
+    const snapshots = currentSnapshotVersions()
+      .map(([scope, version]) => `event: snapshot\ndata: ${scope}:${version}\n\n`)
+      .join("");
+    raw.write((cacheActive ? ": connected\n\nevent: ready\ndata: 1\n\n" : ": connected\n\nevent: paused\ndata: 1\n\n") + snapshots);
     sseClients.add(raw);
     req.raw.on("close", () => {
       sseClients.delete(raw);
@@ -276,6 +291,8 @@ export function attachOriginCache(app: FastifyInstance, opts: OriginCacheOptions
   heartbeat.unref();
 
   app.addHook("preHandler", async (req, reply) => {
+    const routeConfig = req.routeOptions.config as { bypassOriginCache?: () => boolean | Promise<boolean> } | undefined;
+    if (await routeConfig?.bypassOriginCache?.()) return;
     const rawUrl = req.raw.url ?? "/";
     const { key, pathname, actorExit } = normalizeUrl(rawUrl);
     if (key === null || !isCacheableRequest(req, pathname)) return;
@@ -334,6 +351,7 @@ export function attachOriginCache(app: FastifyInstance, opts: OriginCacheOptions
         if (status === 200 && etag && state.matchesClientEtag(etag)) {
           reply.removeHeader("content-type");
           reply.removeHeader("content-length");
+          reply.removeHeader("content-encoding");
           reply.code(304);
           return "";
         }
@@ -430,13 +448,21 @@ export function attachOriginCache(app: FastifyInstance, opts: OriginCacheOptions
   });
 
   if (opts.listenDb !== false) {
+    let startedDegraded = false;
     app.addHook("onReady", async () => {
       unlisten = await listenPublicCache(
         (scope) => invalidate(scope),
         {
+          databaseUrl: opts.databaseUrl,
+          allowDegradedStart: true,
+          onConnectError: (err) => {
+            startedDegraded = true;
+            app.log.warn({ err }, "origin cache LISTEN unavailable at startup; starting paused while reconnecting");
+          },
           onConnect: () => {
-            const reconnected = everConnected;
+            const reconnected = everConnected || startedDegraded;
             everConnected = true;
+            startedDegraded = false;
             cacheActive = true;
             if (reconnected) {
               store.invalidate("all");
@@ -463,6 +489,7 @@ export function attachOriginCache(app: FastifyInstance, opts: OriginCacheOptions
   });
 
   app.addHook("onClose", async () => {
+    unbroadcast();
     closeSseClients();
     if (unlisten) {
       const stop = unlisten;

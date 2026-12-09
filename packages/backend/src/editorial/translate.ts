@@ -244,7 +244,7 @@ export async function translateArticle(articleId: string, expectedRevision?: num
     const [t] = translated.translations;
     if (!t) return unusable(translated.receiptIds, "translation did not line up");
     if (reviewer) {
-      const verdict = await reviewer({ subject: `article:${articleId}@${row.revision}`, title: row.title, sourceText: text, translatedText: t });
+      const verdict = await reviewer({ subject: `article:${articleId}@${row.revision}`, title: row.title, sourceText: text, translatedText: t, sourceReviewed: true });
       const allReceipts = [...translated.receiptIds, ...(verdict.receiptIds ?? [])];
       if (!verdict.allow) {
         const suppressed = await suppressFromTranslation(articleId, row.revision, allReceipts, verdict.reason ?? "original suppressed");
@@ -321,7 +321,7 @@ export async function translateArticle(articleId: string, expectedRevision?: num
   const translatedText = cheerio.load(html, null, false).root().text().trim();
   if (reviewer) {
     const reviewTranslatedText = mergeDistinctText(htmlBlockText(html), translatedText);
-    const verdict = await reviewer({ subject: `article:${articleId}@${row.revision}`, title: row.title, sourceText, translatedText: reviewTranslatedText });
+    const verdict = await reviewer({ subject: `article:${articleId}@${row.revision}`, title: row.title, sourceText, translatedText: reviewTranslatedText, sourceReviewed: true });
     receiptIds.push(...(verdict.receiptIds ?? []));
     if (!verdict.allow) {
       const suppressed = await suppressFromTranslation(articleId, row.revision, receiptIds, verdict.reason ?? "original suppressed");

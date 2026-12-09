@@ -60,6 +60,8 @@ export interface EditorialTranslationReviewInput {
   title: string;
   sourceText: string;
   translatedText: string;
+  /** True only when sourceText already passed full reviewAnalysis at this exact article revision. */
+  sourceReviewed?: boolean;
   contentRefused?: boolean;
 }
 

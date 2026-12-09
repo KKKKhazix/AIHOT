@@ -145,6 +145,44 @@ export function requireOk(res: GuardedResponse, what?: string): GuardedResponse 
   return res;
 }
 
+/** HTTP conditional-request validators remembered across fetches of the same URL. */
+export interface ConditionalCache {
+  etag?: string | null;
+  lastModified?: string | null;
+}
+
+export interface ConditionalFetchResult {
+  notModified: boolean;
+  response: GuardedResponse;
+  cache: ConditionalCache;
+}
+
+/** Builds `If-None-Match` / `If-Modified-Since` headers from saved validators. */
+export function conditionalHeaders(cache?: ConditionalCache | null): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (cache?.etag) out["if-none-match"] = cache.etag;
+  if (cache?.lastModified) out["if-modified-since"] = cache.lastModified;
+  return out;
+}
+
+/** Extracts updated conditional-request validators from a response, keeping prior values when omitted on 304. */
+export function extractConditionalCache(headers: Headers, prev?: ConditionalCache | null): ConditionalCache {
+  const etag = headers.get("etag") ?? prev?.etag ?? null;
+  const lastModified = headers.get("last-modified") ?? prev?.lastModified ?? null;
+  return { ...(etag ? { etag } : {}), ...(lastModified ? { lastModified } : {}) };
+}
+
+/** Performs a guarded GET with conditional validators, reporting `notModified` on HTTP 304. */
+export async function conditionalFetch(
+  input: string,
+  opts: GuardedFetchOptions & { cache?: ConditionalCache | null } = {},
+): Promise<ConditionalFetchResult> {
+  const { cache, headers, ...rest } = opts;
+  const response = await guardedFetch(input, { ...rest, headers: { ...conditionalHeaders(cache), ...headers } });
+  const nextCache = extractConditionalCache(response.headers, response.status === 304 ? cache : null);
+  return { notModified: response.status === 304, response, cache: nextCache };
+}
+
 /** How the collectors introduce themselves: the site's own crawler name and address (site/site.ts). */
 export const DEFAULT_UA = `Mozilla/5.0 (compatible; ${SITE.crawlerName}; +${config.siteUrl}/about)`;
 

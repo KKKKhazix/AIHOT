@@ -11,6 +11,8 @@ import { postWebhook } from "./feishu.ts";
 import { postDingtalk } from "./dingtalk.ts";
 import { selectedContent } from "./selected-content.ts";
 
+export const FEISHU_REPORT_TARGET = "feishu-reports";
+
 export interface DeliveryRequest {
   /** "selected" for the engine's cards; a module's deliveries carry its own kind. */
   subjectKind: string;
@@ -52,6 +54,7 @@ export async function ensureContentTargets() {
     INSERT INTO notify_targets (key, purpose, kind, enabled, config_ref, note) VALUES
       ('feishu-content-main', 'content', 'feishu_webhook', false, 'FEISHU_PUSH_WEBHOOK_URL', '飞书内容主群'),
       ('feishu-content-mirror', 'content', 'feishu_webhook', false, 'FEISHU_PUSH_MIRROR_WEBHOOK_URL', '飞书内容镜像群'),
+      (${FEISHU_REPORT_TARGET}, 'content', 'feishu_webhook', false, 'FEISHU_REPORT_WEBHOOK_URL', '飞书日报、周报、月报'),
       ('dingtalk-content-main', 'content', 'dingtalk_webhook', false, 'DINGTALK_PUSH_WEBHOOK_URL', '钉钉内容群')
     ON CONFLICT (key) DO NOTHING`;
 }
@@ -78,6 +81,7 @@ export async function deliverContent(req: DeliveryRequest): Promise<Array<{ targ
   const own = req.subjectKind === "selected" ? [req.subjectId] : [];
   const siblings = req.siblings ?? [];
   const targets = await sql<{ key: string; kind: string }[]>`SELECT key, kind FROM notify_targets WHERE purpose = 'content' AND enabled
+    AND (key = ${FEISHU_REPORT_TARGET}) = ${req.subjectKind === "report"}
     AND (${req.targetKey ?? null}::text IS NULL OR key = ${req.targetKey ?? null}) ORDER BY key`;
   const results: Array<{ target: string; status: string }> = [];
   for (const target of targets) {
@@ -146,6 +150,7 @@ export async function resendDelivery(id: number, version?: string): Promise<{ st
   if (d.status !== "unknown" && d.status !== "failed") throw new Conflict("这条投递不需要处理");
   if (!pushEnabled(d.kind)) throw new Error("content push is disabled in this environment");
   if (!d.enabled) throw new Conflict("这个推送群已停用");
+  if ((d.target_key === FEISHU_REPORT_TARGET) !== (d.subject_kind === "report")) throw new Conflict("内容和推送目的地不匹配");
   const current = d.subject_kind === "selected" ? await selectedContent(d.subject_id) : null;
   if (current && (current.status !== "ready" || (d.enabled_at && current.article.discovered_at < d.enabled_at))) {
     throw new Conflict("这条内容已不再符合推送条件");

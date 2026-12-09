@@ -650,28 +650,45 @@ const paidListing = sql`coalesce(config->>'url', '') LIKE ${JINA_URL_PATTERN}`;
 export const PAID_LISTING_FLOOR = 60;
 
 /**
- * Daily: adapt each source's interval to its recent output (active 15 min … quiet 120 min).
+ * Daily: adapt each source's interval to its recent output (active 15 min … quiet 120 min, and
+ * further backoff for sources that have produced zero non-backfill articles for 14+ days).
  * hot_signal sources are allowed to be slower; the source's other uses may ask for it sooner.
  */
 export async function adaptIntervals(): Promise<{ updated: number }> {
-  const rows = await sql<Array<Pick<SourceRow, "id" | "tier" | "participation_mode" | "uses" | "kind" | "config" | "cursor"> & { paid_listing: boolean; per_day: number }>>`
+  const rows = await sql<Array<Pick<SourceRow, "id" | "tier" | "participation_mode" | "uses" | "kind" | "config" | "cursor"> & { paid_listing: boolean; per_day: number; dormant_14d: boolean }>>`
     SELECT s.id, s.tier, s.participation_mode, s.uses, s.kind, s.config, s.cursor, ${paidListing} AS paid_listing,
-      (SELECT count(*) FROM articles a WHERE a.source_id = s.id AND a.discovered_at > now() - interval '7 days' AND NOT a.backfill) / 7.0 AS per_day
+      (SELECT count(*) FROM articles a WHERE a.source_id = s.id AND a.discovered_at > now() - interval '7 days' AND NOT a.backfill) / 7.0 AS per_day,
+      (s.created_at < now() - interval '14 days'
+        AND NOT EXISTS (SELECT 1 FROM articles a WHERE a.source_id = s.id AND a.discovered_at > now() - interval '14 days' AND NOT a.backfill)
+        AND NOT EXISTS (SELECT 1 FROM article_discoveries d JOIN articles a ON a.id = d.article_id
+          WHERE d.source_id = s.id AND d.discovered_at > now() - interval '14 days' AND NOT a.backfill)) AS dormant_14d
     FROM sources s WHERE s.enabled AND s.kind IN ('rss', 'web_list', 'json_list', 'x_search')`;
   let updated = 0;
   for (const r of rows) {
     const perDay = Number(r.per_day);
     // Free first-party (T1) editorial HTTP feeds/listings are polled every 10 minutes so official announcements
-    // surface promptly (conditional HTTP 304 keeps unchanged checks lightweight). Other free editorial sites check
-    // at least hourly; editorial X and paid Jina listings stop at two hours (hourly floor for Jina); hot signals wait up to 3h.
+    // surface promptly (conditional HTTP 304 keeps unchanged checks lightweight). Paid/X T1 editorial sources keep
+    // their normal 2h ceiling (never backed off to 4h). Other free editorial sites check at least hourly (backing
+    // off to 3h after 14 silent days); non-T1 editorial X and paid Jina listings stop at two hours (4h after 14
+    // silent days, hourly floor for Jina); hot signals wait up to 3h (6h after 14 silent days).
     const firstPartyFast = r.tier === "T1" && r.participation_mode === "editorial" && r.kind !== "x_search" && !r.paid_listing;
-    const max = firstPartyFast ? 10 : r.participation_mode === "hot_signal" ? 180 : r.kind === "x_search" || r.paid_listing ? 120 : 60;
+    const dormant = Boolean(r.dormant_14d) && !(r.tier === "T1" && r.participation_mode === "editorial");
+    const max = firstPartyFast
+      ? 10
+      : r.participation_mode === "hot_signal"
+        ? (dormant ? 360 : 180)
+        : r.kind === "x_search" || r.paid_listing
+          ? (dormant ? 240 : 120)
+          : (dormant ? 180 : 60);
     const min = r.paid_listing ? PAID_LISTING_FLOOR : firstPartyFast ? 10 : 15;
     // X accounts read by shard follow the shard's pace, whatever their own volume.
     const own = shardHandle(r) ? shardMinutes(r) : perDay <= 0.15 ? max : Math.round(Math.min(max, Math.max(min, (24 * 60) / (perDay * 3))));
     // Another use may want the source sooner, never later, and a paid listing still waits its hour.
     const target = Math.max(r.paid_listing ? PAID_LISTING_FLOOR : 1, Math.min(own, usePace(r.uses)));
-    const res = await sql`UPDATE sources SET interval_minutes = ${target} WHERE id = ${r.id} AND interval_minutes <> ${target}`;
+    const res = await sql`UPDATE sources SET interval_minutes = ${target},
+      next_fetch_at = CASE WHEN ${target} < interval_minutes AND next_fetch_at IS NOT NULL
+        THEN LEAST(next_fetch_at, now() + make_interval(mins => ${target})) ELSE next_fetch_at END
+      WHERE id = ${r.id} AND interval_minutes <> ${target}`;
     updated += res.count;
   }
   return { updated };

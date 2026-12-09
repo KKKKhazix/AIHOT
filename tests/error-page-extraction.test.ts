@@ -10,7 +10,7 @@ import { after, before, test } from "node:test";
 import { config } from "@aihot/backend/config";
 import { DEPLOYMENT } from "@aihot/site";
 import { closeDb, sql } from "@aihot/backend/db";
-import { extractArticleBody, extractFromUrl, isSignInRedirect, isSignInUrl, readable } from "@aihot/backend/content/extract";
+import { extractArticleBody, extractFromUrl, isSignInRedirect, isSignInUrl, readable, resetJinaFallbackCircuit } from "@aihot/backend/content/extract";
 import { upsertMaterial } from "@aihot/backend/content/materials";
 import { jinaRead } from "@aihot/backend/providers/jina";
 import { fetchDetail, fetchWebList } from "@aihot/backend/sources/web-list";
@@ -36,6 +36,7 @@ const readerPages: Record<string, string> = {
 const server = http.createServer((req, res) => {
   // The redirect has to answer before the default headers: a source URL the site sends to its sign-in form.
   if (req.url === "/redirect") { res.writeHead(302, { location: "/login" }); return void res.end(); }
+  if (req.url === "/gone-410") { res.writeHead(410, { "content-type": "text/html" }); return void res.end("Gone"); }
   if (req.url === "/brand/register") { res.writeHead(301, { location: "/brand/register/" }); return void res.end(); }
   res.writeHead(200, { "content-type": req.url?.startsWith("/reader/") ? "text/plain" : "text/html", "x-usage-tokens": "100" });
   if (req.url?.startsWith("/reader/")) {
@@ -183,5 +184,50 @@ test("a rendered article uses only its host's extra chrome selector and keeps th
     assert.doesNotMatch(got!.text, /Publisher headline|Skip to content|Text settings|Advertisement|Log in|Prev story/);
   } finally {
     edition.renderedArticleRemoveSelectors = previous;
+  }
+});
+
+test("HTTP 410 skips paid Jina fallback, and repeated distinct-URL Jina failures within 30m trip a per-host circuit breaker without in-flight resets", async (t) => {
+  resetJinaFallbackCircuit();
+  const start = Date.now();
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  try {
+    const before410 = readerHits;
+    assert.equal(await extractFromUrl(`${base}/gone-410`, `article:${T}:gone-410`), null);
+    assert.equal(readerHits, before410, "410 Gone never falls through to paid Jina");
+
+    // Failures at 0m, 25m and 50m never have 3 distinct URLs inside any 30m window, so the host stays closed.
+    const beforeWindow = readerHits;
+    assert.equal(await extractFromUrl(`${base}/${T}/win-1/missing`, `article:${T}:win-1`), null);
+    t.mock.timers.setTime(start + 25 * 60_000);
+    assert.equal(await extractFromUrl(`${base}/${T}/win-2/missing`, `article:${T}:win-2`), null);
+    t.mock.timers.setTime(start + 50 * 60_000);
+    assert.equal(await extractFromUrl(`${base}/${T}/win-3/missing`, `article:${T}:win-3`), null);
+    assert.equal(readerHits, beforeWindow + 3);
+
+    // Retrying the same failing URL 3 times (reusing its receipt) does not count as extra distinct URLs.
+    for (let i = 0; i < 3; i++) {
+      assert.equal(await extractFromUrl(`${base}/${T}/win-3/missing`, `article:${T}:win-3`), null);
+    }
+    assert.equal(readerHits, beforeWindow + 3, "retrying one failing URL reuses its receipt");
+
+    // One more distinct failing URL at 50m (win-2 @ 25m + win-3 @ 50m + win-4 @ 50m = 3 within 30m) trips the circuit.
+    // Run two concurrent requests to verify an in-flight failure never clears an already-open cooldown.
+    await Promise.all([
+      extractFromUrl(`${base}/${T}/win-4/missing`, `article:${T}:win-4`),
+      extractFromUrl(`${base}/${T}/win-5/missing`, `article:${T}:win-5`),
+    ]);
+    const hitsAtTrip = readerHits;
+    assert.equal(await extractFromUrl(`${base}/${T}/win-6/missing`, `article:${T}:win-6`), null);
+    assert.equal(readerHits, hitsAtTrip, "open circuit stays open after concurrent in-flight failure and skips paid Jina");
+
+    // Another hostname stays unaffected while 127.0.0.1 is cooling down.
+    const altBase = base.replace("127.0.0.1", "localhost");
+    const other = await extractFromUrl(`${altBase}/${T}/valid`, `article:${T}:circuit-other`);
+    assert.equal(other?.via, "jina");
+    assert.equal(readerHits, hitsAtTrip + 1);
+  } finally {
+    t.mock.timers.reset();
+    resetJinaFallbackCircuit();
   }
 });

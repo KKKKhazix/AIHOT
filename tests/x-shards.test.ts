@@ -13,7 +13,7 @@ import { upsertMaterial } from "@aihot/backend/content/materials";
 import { collectSource, collectXShard, scheduleDueSources } from "@aihot/backend/sources/collect";
 import { refreshSourceIcons } from "@aihot/backend/sources/icons";
 import { fetchXSearch, HOT_SIGNAL_DELAY_MS, HOT_SIGNAL_MIN_FAVES, planXShards, receiptWindowStart, selfThreadHandle, shardQuery, signalFilteredX, xIdAt } from "@aihot/backend/sources/x";
-import { serverErrorRetryDelaysMs, socialdataServerError } from "@aihot/backend/providers/socialdata";
+import { getTweet, resetSocialdataStormState, searchTweets, serverErrorRetryDelaysMs, socialdataServerError } from "@aihot/backend/providers/socialdata";
 import { ProviderRejectedError, ReceiptUnknownError } from "@aihot/backend/providers/receipts";
 
 const T = tag();
@@ -39,6 +39,7 @@ let refuseSearches = 0;
 let failPage2 = 0;
 const queries: string[] = [];
 const socialdata = await stub((_hit, req) => {
+  if (req.url.startsWith("/twitter/tweets/")) return tweet(POSTS[0]!);
   const q = new URL(req.url, "http://stub").searchParams.get("query") ?? "";
   queries.push(q);
   if (failSearches > 0) {
@@ -566,5 +567,62 @@ test("hot-signal shards read a mature delayed window with min_faves even with de
     await sql`DELETE FROM articles WHERE source_id IN ${sql(hsIds)}`;
     await sql`DELETE FROM fetch_runs WHERE source_id IN ${sql(hsIds)}`;
     await sql`DELETE FROM sources WHERE id IN ${sql(hsIds)}`;
+  }
+});
+
+test("sustained SocialData 5xx storm sheds extra in-call retries, ignores cached reuse and lookup traffic, and recovers on the first live 200", async () => {
+  resetSocialdataStormState();
+  try {
+    // Seed one completed search receipt so we can verify cached reuse does not falsely clear a storm.
+    const cachedWindow = `storm-cached-${T}`;
+    const seeded = await searchTweets(`from:${HANDLES[0]!}`, { purpose: "source_fetch", subject: `storm-seed:${T}`, window: cachedWindow });
+    assert.equal(seeded.reused, false);
+
+    await sql`UPDATE sources SET cursor = (cursor - 'lastOkAt' - 'xBacklog') || ${sql.json({ lastTweetId: String(WATERMARK - 9n) })} WHERE id IN ${sql(IDS)}`;
+    // Two full 3-attempt failures establish a sustained 6-error search storm.
+    for (let round = 0; round < 2; round++) {
+      const before = queries.length;
+      failSearches = 3;
+      assert.equal((await collectXShard(`editorial:storm-${round}-${T}`, IDS)).status, "failed");
+      assert.equal(queries.length - before, 3, "pre-storm calls keep their full 2 retries");
+    }
+
+    // Neither a cached receipt hit nor a healthy lookup endpoint clears the active search storm.
+    const cached = await searchTweets(`from:${HANDLES[0]!}`, { purpose: "source_fetch", subject: `storm-seed:${T}`, window: cachedWindow });
+    assert.equal(cached.reused, true);
+    assert.ok(await getTweet(String(POSTS[0]!.id), { purpose: "source_fetch", subject: `storm-lookup:${T}` }));
+
+    // Third search call in active storm still sheds the 2nd retry (2 attempts instead of 3).
+    const beforeStorm = queries.length;
+    failSearches = 3;
+    assert.equal((await collectXShard(`editorial:storm-shed-${T}`, IDS)).status, "failed");
+    assert.equal(queries.length - beforeStorm, 2, "active 5xx storm sheds the second in-call retry");
+
+    // Verify shared cooldown paces live concurrent callers without delaying cached receipts.
+    serverErrorRetryDelaysMs.splice(0, serverErrorRetryDelaysMs.length, 40, 80);
+    failSearches = 2;
+    await assert.rejects(searchTweets(`from:${HANDLES[1]!}`, { purpose: "source_fetch", subject: `storm-cool-1:${T}`, window: `cool1-${T}` }));
+    const cachedStart = performance.now();
+    const fastCached = await searchTweets(`from:${HANDLES[0]!}`, { purpose: "source_fetch", subject: `storm-seed:${T}`, window: cachedWindow });
+    assert.equal(fastCached.reused, true);
+    assert.ok(performance.now() - cachedStart < 30, "cached receipt returns immediately without waiting for storm cooldown");
+
+    const liveStart = performance.now();
+    failSearches = 0;
+    const paced = await searchTweets(`from:${HANDLES[2]!}`, { purpose: "source_fetch", subject: `storm-cool-2:${T}`, window: `cool2-${T}` });
+    assert.equal(paced.reused, false);
+    assert.ok(performance.now() - liveStart >= 25, "live search waits out the shared storm cooldown before sending");
+    serverErrorRetryDelaysMs.fill(0);
+
+    // Recovered search resumes normal 3-attempt tolerance.
+    await sql`UPDATE sources SET cursor = (cursor - 'lastOkAt' - 'xBacklog') || ${sql.json({ lastTweetId: String(WATERMARK - 10n) })} WHERE id IN ${sql(IDS)}`;
+    const beforeRecovered = queries.length;
+    failSearches = 2;
+    assert.equal((await collectXShard(`editorial:storm-after-${T}`, IDS)).status, "ok");
+    assert.equal(queries.length - beforeRecovered, 4, "recovered search retries twice and completes both pages");
+  } finally {
+    failSearches = 0;
+    serverErrorRetryDelaysMs.splice(0, serverErrorRetryDelaysMs.length, 0, 0);
+    resetSocialdataStormState();
   }
 });

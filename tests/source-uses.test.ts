@@ -254,3 +254,45 @@ test("free T1 editorial HTTP sources default to and adapt to 10-minute intervals
   assert.equal(rows[freeT1.source.id], 10, "adaptIntervals tightens quiet free T1 editorial HTTP sources to 10 minutes");
   assert.equal(rows[paidT1.source.id], 60, "active paid Jina listings never drop below the 60-minute floor");
 });
+
+test("adaptIntervals backs off non-T1 sources silent for 14+ days while keeping fresh, T1, discovery-active, and module-paced sources fast", async () => {
+  const mk = async (id: string, kind: "rss" | "web_list", tier: "T1" | "T2", mode: "editorial" | "hot_signal", url: string, createdDaysAgo: number, uses: string[] = [], intervalMinutes = 30, nextFetchHours = 0) => {
+    const fullId = `dormant-${id}-${T}`;
+    const config = kind === "rss" ? { feedUrl: url } : { url, itemSelector: "a", linkSelector: "a" };
+    await sql`INSERT INTO sources (id, name, kind, config, tier, participation_mode, uses, interval_minutes, created_at, next_fetch_at)
+      VALUES (${fullId}, ${id}, ${kind}, ${sql.json(config)}, ${tier}, ${mode}, ${uses}, ${intervalMinutes},
+        now() - make_interval(days => ${createdDaysAgo}),
+        CASE WHEN ${nextFetchHours} > 0 THEN now() + make_interval(hours => ${nextFetchHours}) ELSE NULL END)`;
+    return fullId;
+  };
+  const quietEd = await mk("quiet-ed", "rss", "T2", "editorial", `https://example.com/qe-${T}.xml`, 20);
+  const newEd = await mk("new-ed", "rss", "T2", "editorial", `https://example.com/ne-${T}.xml`, 3);
+  const quietT1 = await mk("quiet-t1", "rss", "T1", "editorial", `https://example.com/qt1-${T}.xml`, 20);
+  const quietT1Jina = await mk("quiet-t1-jina", "web_list", "T1", "editorial", `https://r.jina.ai/https://example.com/qt1j-${T}`, 20);
+  const quietSig = await mk("quiet-sig", "rss", "T2", "hot_signal", `https://example.com/qs-${T}.xml`, 20);
+  const quietJina = await mk("quiet-jina", "web_list", "T2", "editorial", `https://r.jina.ai/https://example.com/qj-${T}`, 20);
+  const watchedEd = await mk("watched-ed", "rss", "T2", "editorial", `https://example.com/we-${T}.xml`, 20, ["watch"]);
+  const aggActive = await mk("agg-active", "rss", "T2", "editorial", `https://example.com/agg-${T}.xml`, 20, [], 180, 3);
+
+  // An aggregator whose recent discovery was attributed to quietT1 is active via article_discoveries, not dormant.
+  const attrId = `attr-${T}`;
+  await sql`INSERT INTO articles (id, source_id, identity_key, url, title, discovered_at, timeline_at, backfill)
+    VALUES (${attrId}, ${quietT1}, ${attrId}, ${`https://example.com/${attrId}`}, 'Attributed', now() - interval '2 days', now() - interval '2 days', false)`;
+  await sql`INSERT INTO article_discoveries (article_id, source_id, via, discovered_at)
+    VALUES (${attrId}, ${aggActive}, 'fetch', now() - interval '2 days')`;
+
+  await adaptIntervals();
+  const rows = Object.fromEntries((await sql<{ id: string; interval_minutes: number; next_fetch_at: Date | null }[]>`
+    SELECT id, interval_minutes, next_fetch_at FROM sources
+    WHERE id IN ${sql([quietEd, newEd, quietT1, quietT1Jina, quietSig, quietJina, watchedEd, aggActive])}`).map((r) => [r.id, r]));
+  assert.equal(rows[quietEd]!.interval_minutes, 180, "14d-dormant T2 editorial feed backs off to 3h");
+  assert.equal(rows[newEd]!.interval_minutes, 60, "recently added T2 editorial feed stays at 1h");
+  assert.equal(rows[quietT1]!.interval_minutes, 10, "free T1 editorial HTTP stays at 10m");
+  assert.equal(rows[quietT1Jina]!.interval_minutes, 120, "paid T1 editorial listing keeps 2h ceiling instead of 4h backoff");
+  assert.equal(rows[quietSig]!.interval_minutes, 360, "14d-dormant non-sharded hot_signal backs off to 6h");
+  assert.equal(rows[quietJina]!.interval_minutes, 240, "14d-dormant non-T1 paid Jina listing backs off to 4h");
+  assert.equal(rows[watchedEd]!.interval_minutes, 20, "module use pace still overrides dormant backoff");
+  assert.equal(rows[aggActive]!.interval_minutes, 60, "source with recent article_discoveries is not treated as dormant");
+  assert.ok(rows[aggActive]!.next_fetch_at && rows[aggActive]!.next_fetch_at.getTime() <= Date.now() + 65 * 60_000,
+    "recovering to a shorter interval pulls an existing far next_fetch_at forward");
+});

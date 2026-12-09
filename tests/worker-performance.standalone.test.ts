@@ -15,6 +15,7 @@ import { sql, type Db } from "@aihot/backend/db";
 import { QUEUES, QUEUE_OPTIONS } from "@aihot/backend/jobs/queue";
 import { decodeInt8Vector, dotInt8, encodeInt8Vector } from "@aihot/contracts/grouping";
 import { ActiveEditorialIndex, SignalWaitingRing } from "@aihot/backend/events/index";
+import { hotRankingChanged, type HotEntry } from "@aihot/backend/events/hot";
 import { cosine32 } from "@aihot/backend/events/recall";
 import { extractSignature } from "@aihot/backend/events/signature";
 import { enterModelCircuit, recordModelHealth, type ModelCircuit } from "@aihot/backend/providers/circuit";
@@ -32,12 +33,33 @@ test("worker configures the database, image cache and four requests per origin b
   assert.match(main, /setOriginConcurrencyLimit\(4\)/);
 });
 
-test("public share cards are warmed before the first push and ranking comparisons include all displayed fields", () => {
+test("public share cards are warmed before the first push and ranking comparisons include all displayed fields while ignoring decay drift", () => {
   const notify = source("packages/backend/src/jobs/notify.ts");
   assert.match(notify, /if \(!attempt\) await warmShareImage\(articleId\);[^]*?const outcome = await pushSelected\(articleId\)/);
-  const ranking = source("packages/backend/src/events/hot.ts");
-  assert.match(ranking, /entries IS DISTINCT FROM \(SELECT entries FROM prior\) AS changed/);
-  assert.match(ranking, /if \(row!\.changed\) await notifyPublicCache\("lists"\)/);
+  const base: HotEntry = {
+    rank: 1, storyId: 1, storyPublicId: "p1", title: "Story A", heat: 12.4, trend: "flat", trendPct: 2.1,
+    badges: ["new"], participantCount: 4, sourceCount: 3, signalCount: 1, reportCount: 4,
+    sourceNames: ["A", "B"], latestAt: "2026-12-10T00:00:00.000Z", firstReportAt: "2026-12-09T20:00:00.000Z",
+    representativeItemId: "item-1", representativeUrl: "https://example.org/1", representativeSource: "A",
+    participants: [{ sourceId: "s1", name: "A", kind: "editorial", tier: "T1" }],
+  };
+  assert.equal(hotRankingChanged([base], [{ ...base, heat: 12.2, trendPct: 1.8 }]), false, "decay-only heat/trendPct drift does not trigger cache invalidation");
+  assert.equal(hotRankingChanged([base], [{ ...base, heat: 13.4 }]), true, "upward visible heat jump from new evidence invalidates immediately");
+  for (const mutated of [
+    { ...base, rank: 2 },
+    { ...base, storyId: 2 },
+    { ...base, title: "Story B" },
+    { ...base, trend: "up" as const },
+    { ...base, badges: [] },
+    { ...base, participantCount: 5 },
+    { ...base, sourceCount: 4 },
+    { ...base, signalCount: 2 },
+    { ...base, sourceNames: ["A", "C"] },
+    { ...base, representativeItemId: "item-2" },
+    { ...base, participants: [{ sourceId: "s1", name: "A", kind: "editorial" as const, tier: "T2" }] },
+  ]) {
+    assert.equal(hotRankingChanged([base], [mutated]), true);
+  }
 });
 
 test("watchdog sends once and outside the claim transaction", () => {

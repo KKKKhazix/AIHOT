@@ -34,8 +34,11 @@ export async function loader({ params, request }: Route.LoaderArgs) {
   const page = params.page ? Number(params.page) : 1;
   if (params.page !== undefined && (!/^\d+$/.test(params.page) || page < 1)) throw data({ message: "not_found" }, { status: 404 });
   // Page 1 lives at the topic's own address (308), in the reader's language.
-  if (params.page === "1") throw redirect(localizePath(`/topics/${encodeURIComponent(params.slug)}`, localeOf(pagePathname(request))), 308);
-  const pageData = await loadOr404<TopicPage>(apiIn(`/topics/${encodeURIComponent(params.slug)}?page=${page}`, localeOf(pagePathname(request))), { responseHeaders: upstream, signal: request.signal });
+  const locale = localeOf(pagePathname(request));
+  const pageAt = (p: string) => localizePath(p === "1" ? `/topics/${encodeURIComponent(params.slug)}` : `/topics/${encodeURIComponent(params.slug)}/page/${p}`, locale);
+  if (params.page === "1") throw redirect(pageAt("1"), 308);
+  // A page past the end leads to the topic's last page (308): its pages shrink, its addresses stay.
+  const pageData = await loadOr404<TopicPage>(apiIn(`/topics/${encodeURIComponent(params.slug)}?page=${page}`, locale), { responseHeaders: upstream, signal: request.signal, merged: pageAt });
   // Page 1 is explicitly purged by ops.purge on withdrawals; page 2+ stays at 60 s.
   return cachedPage(page === 1 ? 300 : 60, { data: pageData }, upstream);
 }
@@ -183,7 +186,7 @@ export default function TopicRoute() {
           <EmptyState title={t("这个主题暂时还没有精选内容", "No top picks on this topic yet")} />
         </div>
       ) : (
-        <DayList items={items} tagTopics={data.tagTopics} currentTopicSlug={topic.slug} headerAside={<span className="num whitespace-nowrap">{t(
+        <DayList items={items} rows={data.rows} tagTopics={data.tagTopics} currentTopicSlug={topic.slug} headerAside={<span className="num whitespace-nowrap">{t(
           <>第 {first}–{last} 条<span className="hidden sm:inline"> · 共 {topic.total.toLocaleString("zh-CN")} 条</span></>,
           <>Items {first.toLocaleString("en-US")}–{last.toLocaleString("en-US")}<span className="hidden sm:inline"> of {topic.total.toLocaleString("en-US")}</span></>,
         )}</span>} />

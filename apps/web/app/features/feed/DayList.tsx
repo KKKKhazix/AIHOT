@@ -2,7 +2,7 @@
 // (全部动态, topics, search results).
 import { IntentLink } from "../../components/ui/IntentLink";
 import { useMemo } from "react";
-import type { FeedItemSummary } from "@aihot/contracts/site";
+import type { FeedItemSummary, TopicPageRow } from "@aihot/contracts/site";
 import { IconChevronRight } from "../../components/icons";
 import { beijingDate } from "@aihot/contracts/time";
 import { byBeijingDay } from "../../lib/format";
@@ -11,8 +11,10 @@ import { DayHeader, TimelineSlot } from "./Timeline";
 import { FeedItem } from "./FeedItem";
 import { useT } from "../../lib/i18n";
 
-export function DayList({ items, todayCount = null, headerAside, tagTopics, currentTopicSlug }: {
+export function DayList({ items, rows, todayCount = null, headerAside, tagTopics, currentTopicSlug }: {
   items: FeedItemSummary[];
+  /** Each item's row, as home folds it (topic pages): placed by the row's time, with its counts and developments. */
+  rows?: TopicPageRow[];
   todayCount?: number | null;
   headerAside?: React.ReactNode;
   tagTopics?: Record<string, string>;
@@ -20,16 +22,19 @@ export function DayList({ items, todayCount = null, headerAside, tagTopics, curr
 }) {
   const readSet = useReadSet();
   const today = beijingDate(Date.now());
-  const days = useMemo(() => byBeijingDay(items, (it) => it.timelineAt), [items]);
+  const days = useMemo(
+    () => byBeijingDay(items.map((it, i) => ({ it, row: rows?.[i], at: rows?.[i]?.anchorAt ?? it.timelineAt })), (e) => e.at),
+    [items, rows],
+  );
   return (
     <div>
       {days.map(({ day, entries: list }, i) => (
         <section key={day} aria-label={day}>
           <DayHeader day={day} today={today} count={day === today ? todayCount : null} aside={i === 0 ? headerAside : undefined} />
           <ol className="lg:pt-1">
-            {list.map((it) => (
-              <TimelineSlot key={it.id} at={it.timelineAt}>
-                <FeedItem item={it} read={readSet.has(it.id)} onOpen={markRead} showTags tagTopics={tagTopics} currentTopicSlug={currentTopicSlug} at={it.timelineAt} />
+            {list.map(({ it, row, at }) => (
+              <TimelineSlot key={it.id} at={at}>
+                <FeedItem item={it} group={row?.group} developments={row?.developments} read={readSet.has(it.id)} onOpen={markRead} showTags tagTopics={tagTopics} currentTopicSlug={currentTopicSlug} at={at} />
               </TimelineSlot>
             ))}
           </ol>

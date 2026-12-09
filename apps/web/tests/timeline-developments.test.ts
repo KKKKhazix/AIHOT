@@ -44,7 +44,7 @@ const followupExcludes: string[] = [];
 /** The event has gained its third development: what the list answers from then on. */
 let grown = false;
 
-const api = fakeApi((url) => {
+const api = fakeApi((url, res) => {
   const p = url.pathname;
   if (p === "/api/site/topics") return { groups: [], topics: [] };
   if (p === "/api/site/hot") return { computedAt: at, windowHours: 48, entries: [] };
@@ -74,6 +74,22 @@ const api = fakeApi((url) => {
   if (p.startsWith("/api/site/items/")) {
     const id = p.split("/").at(-1)!;
     return itemDetail({ id, title: `文章 ${id}`, originalTitle: `文章 ${id}` });
+  }
+  // A topic's rows: the event's day led by a report that arrived after midnight, and a report on its own.
+  if (p === "/api/site/topics/zhipu") {
+    // A page past the end: the api names the last page, as it does for a merged story.
+    if (url.searchParams.get("page") === "3") {
+      res.statusCode = 308;
+      res.setHeader("Location", "/api/site/topics/zhipu?page=1");
+      return { mergedInto: "1" };
+    }
+    const late = { ...eventCard.item, timelineAt: "2026-10-04T16:30:00.000Z" };
+    return {
+      topic: { slug: "zhipu", name: "智谱", group: "company", definition: "智谱的动态", brand: null, total: 2, recent: 2, indexable: true, latest: null, groupName: "公司", poolTotal: 5 },
+      modules: {}, page: 1, pageCount: 1, pageSize: 20, tagTopics: {},
+      items: [late, plainCard.item],
+      rows: [{ anchorAt: "2026-10-04T15:30:00.000Z", group: eventCard.group, developments }, { anchorAt: plainCard.anchorAt, group: null }],
+    };
   }
 });
 
@@ -194,5 +210,37 @@ test("the page of a row's lead offers the row's developments and other reports, 
     } finally {
       await page.close();
     }
+  }
+});
+
+// Failure cases: a topic page listing an event's day without its developments or other reports, or splitting
+// the row onto the next day because its lead arrived after midnight.
+test("a topic page shows an event's day as home does: one row, under the day it began", async () => {
+  const page = await chrome.newPage({ viewport: { width: 1280, height: 900 } });
+  try {
+    await visit(page, `${origin}/topics/zhipu`);
+    const day = page.locator("section[aria-label='2026-10-04']");
+    const row = day.locator("article", { has: page.getByRole("heading", { name: "官方发布新模型" }) });
+    await expect(row).toHaveCount(1);
+    await expect(page.locator("section[aria-label='2026-10-05']")).toHaveCount(0);
+    await row.getByRole("button", { name: "2 条进展" }).filter({ visible: true }).click();
+    await expect(row.getByRole("link", { name: "模型接入搜索", exact: true }).filter({ visible: true })).toBeVisible();
+    await expect(row.getByRole("button", { name: "另外 3 家也报道了" }).filter({ visible: true })).toBeVisible();
+    assert.equal(await day.locator("article", { has: page.getByRole("heading", { name: "另一条新闻" }) }).getByRole("button", { name: /条进展|报道/ }).count(), 0,
+      "a report standing alone offers neither");
+  } finally {
+    await page.close();
+  }
+});
+
+// Failure case: an address of a page that once existed answering 404 after the topic's pages shrank.
+test("a topic page past the end leads to the topic's last page", async () => {
+  const page = await chrome.newPage({ viewport: { width: 1280, height: 900 } });
+  try {
+    const res = await page.goto(`${origin}/topics/zhipu/page/3`);
+    assert.equal(new URL(page.url()).pathname, "/topics/zhipu");
+    assert.equal(res?.status(), 200);
+  } finally {
+    await page.close();
   }
 });

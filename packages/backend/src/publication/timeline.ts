@@ -4,7 +4,7 @@
 // only that event joins its row. Standalone and independent-source articles keep their own cards.
 // Each fact stays at its first appearance.
 import { isCacheNotifyConnected, matchesCacheScope, registerLocalCacheInvalidator } from "../lib/cache-notify.ts";
-import { STORY_INDEX_MIN_SOURCES, type GroupInfo, type GroupReport, type TimelineCard, type TimelineFilters, type TimelineResponse } from "@aihot/contracts/site";
+import type { GroupInfo, GroupReport, TimelineCard, TimelineFilters, TimelineResponse } from "@aihot/contracts/site";
 import { BEIJING_TIMEZONE, beijingDate, beijingMidnight } from "@aihot/contracts/time";
 import { sql } from "../db.ts";
 import { cachedByKey } from "../lib/cache.ts";
@@ -15,7 +15,7 @@ import {
   type ItemRow,
 } from "./items.ts";
 import { publicSourceName } from "./rules.ts";
-import { compositeCondition, digestStory, evidenceCondition, foldableSelectionCondition, listedCondition, ownFactEvidenceCondition, selectedCondition, storyReportCondition } from "./scope.ts";
+import { compositeCondition, digestStory, evidenceCondition, foldableSelectionCondition, listedCondition, ownFactEvidenceCondition, selectedCondition } from "./scope.ts";
 
 export interface TimelineQuery extends TimelineFilters {
   cursor?: string | null;
@@ -234,25 +234,6 @@ async function assembleRows(page: Grouped[], q: TimelineQuery, now: Date): Promi
   const rows = new Map(shown.length ? (await sql<ItemRow[]>`
     SELECT ${ITEM_COLUMNS} ${ITEM_FROM} WHERE p.article_id IN ${sql(shown)}
       AND ${selectedCondition(now)} ${filterSql(q)}`).map((row) => [row.id, row]) : []);
-  const storyPublicIds = [...new Set(planned.map((p) => rows.get(p.id)?.story_public_id).filter((id): id is string => !!id))];
-  const indexableStories = storyPublicIds.length
-    ? new Set((await sql<{ public_id: string }[]>`
-        SELECT st.public_id::text
-        FROM stories st
-        WHERE st.public_id::text = ANY(${storyPublicIds}::text[])
-          AND st.merged_into IS NULL
-          AND EXISTS (
-            SELECT 1 FROM facts f JOIN fact_articles fa ON fa.fact_id = f.id JOIN publications p ON p.article_id = fa.article_id
-            WHERE f.story_id = st.id AND ${evidenceCondition()} AND ${listedCondition(now)}
-          )
-          AND (
-            SELECT count(DISTINCT p.source_id)
-            FROM facts f JOIN fact_articles fa ON fa.fact_id = f.id JOIN publications p ON p.article_id = fa.article_id
-            JOIN sources s ON s.id = p.source_id
-            WHERE f.story_id = st.id AND ${storyReportCondition(now)}
-          ) >= ${STORY_INDEX_MIN_SOURCES}
-      `).map((r) => r.public_id))
-    : new Set<string>();
   const cards: TimelineCard[] = planned.flatMap(({ id, key, anchorAt, group, developments }) => {
     const row = rows.get(id);
     if (!row) return [];
@@ -263,11 +244,7 @@ async function assembleRows(page: Grouped[], q: TimelineQuery, now: Date): Promi
         timelineAt: new Date(at ?? r.timeline_at.getTime()).toISOString(), originalUrl: r.url,
       }] : [];
     }).sort((a, b) => b.timelineAt.localeCompare(a.timelineAt) || a.id.localeCompare(b.id));
-    const item = toFeedItemSummary(row);
-    if (row.story_public_id && row.story_title && indexableStories.has(row.story_public_id)) {
-      item.story = { publicId: row.story_public_id, title: row.story_title, indexable: true };
-    }
-    return [{ key, anchorAt, item, group, ...(others.length ? { developments: others } : {}) }];
+    return [{ key, anchorAt, item: toFeedItemSummary(row), group, ...(others.length ? { developments: others } : {}) }];
   });
   return cards;
 }

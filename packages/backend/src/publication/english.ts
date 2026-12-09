@@ -224,7 +224,6 @@ export function feedItem(it: FeedItemSummary, c: Copy): FeedItemSummary {
     // A quoted post is shown as written; its Chinese translation is for Chinese readers.
     x: it.x && { ...it.x, quoted: it.x.quoted && { ...it.x.quoted, translation: null } },
     ...(it.sameEvent ? { sameEvent: { ...it.sameEvent, title: c.one("headline", it.sameEvent.title, it.sameEvent.id) } } : {}),
-    ...(it.story ? { story: { ...it.story, title: c.one("headline", it.story.title) } } : {}),
   };
 }
 

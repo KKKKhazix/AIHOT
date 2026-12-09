@@ -93,8 +93,6 @@ export interface FeedItemSummary extends Pick<ItemSummary, "id" | "title" | "sum
    * so the card can say "同一件事，精选收录的是《…》" instead of claiming a seat of its own.
    */
   sameEvent?: { id: string; title: string } | null;
-  /** Indexable multi-source event this card belongs to, for linking from feed cards. */
-  story?: StoryRef | null;
 }
 
 export interface GroupInfo {
@@ -149,8 +147,6 @@ export interface TimelineFilters {
 export interface TimelineResponse {
   filters: TimelineFilters;
   cards: TimelineCard[];
-  /** Of the cards' tags, each that is a topic's own, with that topic's slug. */
-  tagTopics?: Record<string, string>;
   nextCursor: string | null;
   hot: HotStripEntry[] | null;
   dayCounts: Record<string, number>;

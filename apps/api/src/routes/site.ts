@@ -21,7 +21,7 @@ import { loadChangelog, siteMeta } from "@aihot/backend/site/meta";
 import { loadContact, loadMakerAvatar } from "@aihot/backend/site/contact";
 import { loadSiteStats } from "@aihot/backend/site/stats";
 import { itemAvailability } from "@aihot/backend/publication/availability";
-import { listTopicSummaries, loadTopicPage, tagTopics, topicBrowseLinks, topicLastPage } from "@aihot/backend/publication/topics";
+import { listTopicSummaries, loadTopicPage, topicBrowseLinks, topicLastPage } from "@aihot/backend/publication/topics";
 import * as english from "@aihot/backend/publication/english";
 import { registerFeedback } from "./feedback.ts";
 import { loadHot, loadStoriesArchive, loadStoryDetail, resolveStory, storiesArchiveLastPage } from "@aihot/backend/publication/stories";
@@ -112,8 +112,7 @@ function registerReading(app: FastifyInstance, lang: Locale, base: string) {
     ]);
     // Any cache in front and the home page built from this answer share one absolute deadline.
     reply.header("X-Accel-Expires", `@${Math.floor(Date.now() / 1000) + 60}`);
-    const topics = tagTopics([...new Set(data.cards.flatMap((c) => c.item.tags))]);
-    return send(req, reply, { ...data, hot, tagTopics: topics }, english.timeline, { etagPrefix: "tl", cacheControl: "public, max-age=60, s-maxage=60" });
+    return send(req, reply, { ...data, hot }, english.timeline, { etagPrefix: "tl", cacheControl: "public, max-age=60, s-maxage=60" });
   }));
 
   app.get(`${base}/pool`, siteHandler(async (req, reply) => {

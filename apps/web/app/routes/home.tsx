@@ -1,13 +1,12 @@
 import { redirect, useLoaderData } from "react-router";
-import { SITE, subjectAfter } from "@aihot/site";
+import { SITE } from "@aihot/site";
 import type { Route } from "./+types/home";
 import type { TimelineResponse } from "@aihot/contracts/site";
 import { displayTagIn } from "@aihot/contracts/taxonomy";
 import { cachedPage, loadOr404, pagePathname } from "../lib/api.server";
 import { pageReuse } from "../lib/page-reuse";
 import { filterKeep, filterParams, hasFeedFilters, itemListLd, listPath, pageMeta, readFilters, siteLd } from "../lib/seo";
-import { evergreenHubLinks, hotInNav } from "../components/shell/nav";
-import { IntentLink } from "../components/ui/IntentLink";
+import { hotInNav } from "../components/shell/nav";
 import type { Screen } from "../components/shell/screens";
 import { Timeline } from "../features/feed/Timeline";
 import { HotTopics } from "../features/feed/HotTopics";
@@ -62,9 +61,7 @@ export default function Home() {
       <ActiveFilters base="/" category={filters.category} channel={filters.channel} tag={filters.tag} />
       <div className="lg:flex lg:items-center lg:gap-1.5">
         <h1 className="sr-only lg:not-sr-only lg:text-ui-heading-lg lg:font-semibold lg:leading-[1.3] lg:text-ink">
-          {shownTag
-            ? `#${shownTag}`
-            : t(subjectAfter("今日", "资讯精选"), SITE.subject ? `Today's Top ${SITE.subject} News` : "Today's Top News")}
+          {shownTag ? `#${shownTag}` : t("精选", "Top Picks")}
         </h1>
         {filters.tag && <TagClear base="/" tag={filters.tag} />}
       </div>
@@ -76,27 +73,6 @@ export default function Home() {
       {data.hot && hotInNav && <HotTopics entries={data.hot} />}
 
       <Timeline initial={data} filters={data.filters} />
-
-      {!hasFeedFilters(filters) && (() => {
-        const hubs = evergreenHubLinks(locale);
-        return hubs.length > 0 ? (
-          <nav aria-label={t("常青栏目索引", "Explore hubs")} className="mt-4 border-t border-line pt-5">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="mr-1 text-ui-caption font-medium text-ink-4">{t("常青索引", "Explore")}</span>
-              {hubs.map((hub) => (
-                <IntentLink
-                  key={hub.to}
-                  viewTransition
-                  to={hub.to}
-                  className="inline-flex min-h-9 items-center rounded-full border border-line bg-surface px-3 py-1 text-ui-caption-lg text-ink-3 transition-colors hover:border-accent/40 hover:text-accent touch:min-h-11"
-                >
-                  {t(hub.label)}
-                </IntentLink>
-              ))}
-            </div>
-          </nav>
-        ) : null;
-      })()}
     </div>
   );
 }

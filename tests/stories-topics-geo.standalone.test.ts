@@ -1,7 +1,7 @@
 // Engine-pure standalone tests for Phase B Topics, Multi-Source Stories Archive, Link Graph & Bilingual GEO:
 // - /stories & /en/stories SSR pagination, JSON-LD, hreflang reciprocity, redirects & cache eviction;
 // - Expanded entity/tag topics in industry/topics.json & /topics quality-gate filtering (zero thin hubs);
-// - Homepage SSR evergreen hub navigation, crawlable archive links, subtle topic/story card pills & Organization.sameAs;
+// - Homepage SSR Organization.sameAs without deprecated JSON-LD and clean original UI on existing pages;
 // - Deterministic mentions expansion (Agent, MCP, Coding, RAG + registered hubs only);
 // - Bilingual /llms.txt & /en/llms.txt dynamic discovery.
 import assert from "node:assert/strict";
@@ -12,7 +12,6 @@ import { ENGLISH } from "@aihot/contracts/english";
 import { originCacheKey, pageCacheKey, shouldEvictPath } from "@aihot/contracts/http-cache";
 import { isApiOwned, resolveRedirect } from "@aihot/contracts/http-policy";
 import { builtinMentionTargets, linkMentions, prepareMentionLookup, withoutSharedNames } from "@aihot/contracts/mentions";
-import { hasRegisteredPage } from "@aihot/contracts/reader-pages";
 import { MCP_TOOLS } from "@aihot/contracts/mcp";
 import type { StoriesArchiveResponse, TopicPage, TopicsResponse } from "@aihot/contracts/site";
 import { ENTITIES } from "@aihot/industry/taxonomy";
@@ -118,13 +117,11 @@ const api = fakeApi((url, res) => {
       id: "home-card-1",
       title: locale === "en" ? "OpenAI releases reasoning model" : "OpenAI 发布新推理模型",
       tags: ["模型发布", "Agent", "OpenAI"],
-      story: { publicId: "11111111-1111-4111-8111-111111111111", title: locale === "en" ? "OpenAI Reasoning Rollout" : "OpenAI 推理模型发布事件", indexable: true },
     });
     const it2 = feedItem({
       id: "home-card-2",
       title: locale === "en" ? "Single source note" : "单信源报道",
       tags: ["RAG"],
-      story: { publicId: "99999999-9999-4999-8999-999999999999", title: "Should Not Link", indexable: false },
     });
     return {
       filters: { channel: "all", category: null, tag: null },
@@ -132,7 +129,6 @@ const api = fakeApi((url, res) => {
         { key: it1.id, anchorAt: FIXTURE_AT, item: it1, group: null },
         { key: it2.id, anchorAt: FIXTURE_AT, item: it2, group: null },
       ],
-      tagTopics: { "模型发布": "model-releases", Agent: "agent", OpenAI: "openai", RAG: "rag" },
       nextCursor: "cursor-next",
       hot: null,
       dayCounts: { "2026-10-04": 2 },
@@ -235,7 +231,7 @@ test("expanded industry/topics.json covers all ENTITIES + RAG/search and /topics
   assert.equal($("#topics-genre").length, 0, "empty topic group must not render");
 });
 
-test("homepage renders Organization.sameAs, evergreen hub bar, crawlable archive links, and subtle card topic/story pills without deprecated JSON-LD", async () => {
+test("homepage renders Organization.sameAs without deprecated JSON-LD and keeps original clean UI on existing pages", async () => {
   const res = await fetch(`${web.origin}/`);
   assert.equal(res.status, 200);
   const $ = cheerio.load(await res.text());
@@ -249,29 +245,17 @@ test("homepage renders Organization.sameAs, evergreen hub bar, crawlable archive
   assert.equal("potentialAction" in (website ?? {}), false, "must not emit deprecated WebSite SearchAction");
   assert.equal(ld.some((n) => n["@type"] === "FAQPage"), false, "must not emit deprecated FAQPage JSON-LD");
 
-  // Crawlable archive links + evergreen hub navigation
-  assert.ok($('a[href="/stories"]').length >= 2, "homepage should link /stories in feed end and hub bar");
-  assert.ok($('a[href="/daily/archive"]').length >= 2, "homepage should link /daily/archive in feed end and hub bar");
-  assert.ok($('nav[aria-label="常青栏目索引"] a[href="/topics"]').length === 1);
-  // Every link inside the evergreen hub nav must be a registered page on this edition (zero broken links in OSS or prod).
-  $('nav[aria-label="常青栏目索引"] a').each((_, el) => {
-    const href = $(el).attr("href")!;
-    assert.equal(hasRegisteredPage(href), true, `hub link ${href} must be registered`);
-  });
+  // Existing homepage UI stays untouched: original H1, no extra evergreen hub nav, no card topic/story pills, no FeedEnd archive block.
+  assert.equal($("h1").text().trim(), "精选");
+  assert.equal($('nav[aria-label="常青栏目索引"]').length, 0);
+  assert.equal($('article[data-item-id="home-card-1"] a[href^="/topics/"]').length, 0);
+  assert.equal($('article[data-item-id="home-card-1"] a[href^="/story/"]').length, 0);
+  assert.equal($('main a[href="/stories"]').length, 0);
 
-  // Subtle topic & indexable story pills on cards (and never single-source noindex stories)
-  assert.ok($('article[data-item-id="home-card-1"] a[href="/topics/model-releases"]').length === 1);
-  assert.ok($('article[data-item-id="home-card-1"] a[href="/topics/agent"]').length === 1);
-  assert.ok($('article[data-item-id="home-card-1"] a[href="/story/11111111-1111-4111-8111-111111111111"]').length === 1);
-  assert.equal($('article[data-item-id="home-card-2"] a[href^="/story/"]').length, 0, "noindex story must not be linked from homepage cards");
-
-  // Company topic cross-link to reset tracker when codex-reset module is registered
+  // Topic pages stay untouched without injected reset-tracker header pills.
   const openaiRes = await fetch(`${web.origin}/topics/openai`);
   const $openai = cheerio.load(await openaiRes.text());
-  assert.equal($openai('main a[href="/codex-reset"]').length, hasRegisteredPage("/codex-reset") ? 1 : 0);
-  const deepseekRes = await fetch(`${web.origin}/topics/deepseek`);
-  const $deepseek = cheerio.load(await deepseekRes.text());
-  assert.equal($deepseek('main a[href$="-reset"]').length, 0);
+  assert.equal($openai('main a[href="/codex-reset"]').length, 0);
 });
 
 test("deterministic mentions expand cleanly to field topics and registered feature hubs while respecting perText density", () => {

@@ -665,6 +665,6 @@ test("single-source backend helpers agree on body fetching, Jina prefixes, X sno
 
   assert.deepEqual(
     [...ANALYSIS_PURPOSES].sort(),
-    ["mend_wording", "prefilter_article", "score_article", "structure_article", "summarize_article", "understand_article"],
+    ["mend_wording", "prefilter_article", "score_article", "structure_article", "structure_summarize_article", "summarize_article", "understand_article"],
   );
 });

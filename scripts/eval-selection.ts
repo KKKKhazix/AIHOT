@@ -1,6 +1,6 @@
 // Checks the selection against your own labelled samples (a "gold set"): each case runs the site's
-// selection steps (editorial/analyze.ts) — the prefilter, then the score prompt twice with every model in
-// --models, the two scores deciding against the case's tier threshold (gold cases carry no source class) — and is compared with your
+// selection steps (editorial/analyze.ts) — the prefilter, then scoring with critical-band dual-vote
+// early stop against the case's tier threshold (gold cases carry no source class) — and is compared with your
 // decision. A threshold sweep shows what another threshold would have done. The gold file has one case
 // per line as eval-selection-core.ts describes; lines starting with // are skipped.
 // Usage: node --env-file=.env scripts/eval-selection.ts [--gold .data/gold.jsonl] [--models default,deepseek-flash] [--n 200] [--split all] [--label "..."]
@@ -19,6 +19,7 @@ import {
   buildScoreInput,
   runSelectionPrefilter,
   runSelectionScores,
+  scoresAtThreshold,
   scoresSelect,
   selectionThreshold,
   shownScore,
@@ -81,7 +82,10 @@ function toInput(r: SelectionGoldRow): AnalyzeInputArticle {
 interface Outcome {
   r: SelectionGoldRow;
   relevance: "pass" | "block" | "unknown" | null;
+  /** Production-projected scores at the case's tier threshold (1 or 2 votes per critical-band rule). */
   scores: AnalysisRun["scores"];
+  /** Both raw votes collected once for exact multi-threshold sweep projection. */
+  rawScores: AnalysisRun["scores"];
   receiptIds: number[];
   error: string | null;
 }
@@ -102,8 +106,12 @@ try {
     const results = await pmap(sample, concurrency, async (r): Promise<Outcome> => {
       const input = toInput(r);
       const receiptIds: number[] = [];
-      const outcome = (relevance: Outcome["relevance"], scores: AnalysisRun["scores"] = null, error: string | null = null): Outcome =>
-        ({ r, relevance, scores, receiptIds, error });
+      const outcome = (
+        relevance: Outcome["relevance"],
+        scores: AnalysisRun["scores"] = null,
+        error: string | null = null,
+        rawScores: AnalysisRun["scores"] = scores,
+      ): Outcome => ({ r, relevance, scores, rawScores, receiptIds, error });
       // Only a title: the site waits for material, without a model call.
       if (awaitsMaterial(input)) return outcome("unknown");
       try {
@@ -116,7 +124,8 @@ try {
         let request = scoreRequests.get(key);
         if (!request) {
           const sharedReceiptIds: number[] = [];
-          request = runSelectionScores(input, { scoreModel: model }, (id) => sharedReceiptIds.push(id)).then(
+          // Collect both votes once so the threshold sweep evaluates every candidate threshold faithfully.
+          request = runSelectionScores(input, { scoreModel: model, allVotes: true }, (id) => sharedReceiptIds.push(id)).then(
             (scores) => ({ scores, receiptIds: sharedReceiptIds, error: null }),
             (error: unknown) => ({ scores: null, receiptIds: sharedReceiptIds, error: String(error).slice(0, 200) }),
           );
@@ -125,8 +134,9 @@ try {
         const shared = await request;
         receiptIds.push(...shared.receiptIds);
         if (shared.error) return outcome(null, null, shared.error);
-        // Model output is independent of source tier; the decision threshold is not.
-        return outcome("pass", shared.scores ? { ...shared.scores, threshold } : null);
+        // Project raw votes onto the case's tier threshold with the exact production critical-band rule.
+        const projected = shared.scores ? scoresAtThreshold(shared.scores, threshold) : null;
+        return outcome("pass", projected, null, shared.scores);
       } catch (error) {
         return outcome(null, null, String(error).slice(0, 200));
       }
@@ -149,7 +159,7 @@ try {
     };
     console.log(JSON.stringify(summary));
     // Threshold sweep keeps valid-output metrics, while coverage and completeAcc charge decisive failures.
-    const thresholdCases = results.map((x) => ({ gold: x.r.gold.decision, available: x.error === null, passed: x.relevance === "pass", scores: x.scores }));
+    const thresholdCases = results.map((x) => ({ gold: x.r.gold.decision, available: x.error === null, passed: x.relevance === "pass", scores: x.rawScores }));
     const sweep = [];
     for (let t = defaults.sweep[0]; t <= defaults.sweep[1]; t += 2) {
       sweep.push(selectionThresholdMetrics(thresholdCases, t));
@@ -164,6 +174,7 @@ try {
       gold: x.r.gold.decision,
       decision: decide(x),
       score: shownScore(x.scores),
+      scores: x.scores?.values ?? null,
       relevance: x.relevance,
       receiptId: x.receiptIds[0] ?? null,
       error: x.error,

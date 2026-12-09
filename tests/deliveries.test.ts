@@ -497,7 +497,7 @@ test("the Feishu report group receives each new current edition once and never s
       updated_at = now() - interval '16 minutes'
       WHERE target_key = ${FEISHU_REPORT_TARGET} AND dedupe_key = ${`report:${splitSubject}:part:1`} AND status = 'failed' RETURNING id`;
     await sql`DELETE FROM deliveries WHERE target_key = ${FEISHU_REPORT_TARGET} AND subject_kind = 'report'
-      AND subject_id = ${splitSubject} AND id <> ${interrupted!.id}`;
+      AND subject_id LIKE ${`${splitSubject}:part:%`} AND id <> ${interrupted!.id}`;
     calls.length = 0;
     await pushDueReports(nextDay);
     assert.equal(calls.length, 0);

@@ -77,7 +77,8 @@ export async function pushDueReports(now = new Date()) {
       const last = index === cards.length - 1;
       const part = `${subjectId}:part:${index + 1}`;
       const partKey = last ? dedupeKey : `report:${part}`;
-      const [delivery] = await deliverContent({ subjectKind: "report", subjectId,
+      // Each card of a split issue names its part, so the admin can tell which one is in doubt.
+      const [delivery] = await deliverContent({ subjectKind: "report", subjectId: cards.length === 1 ? subjectId : part,
         dedupeKey: partKey, contentAt: issue.created_at, card });
       if (delivery) results[last ? subjectId : part] = delivery.status;
       else if (!last) {

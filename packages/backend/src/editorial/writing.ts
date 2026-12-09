@@ -13,9 +13,33 @@ import { promptText } from "./prompts.ts";
 export const PREFILTER_SYSTEM = promptText("prefilter");
 export const UNDERSTAND_SYSTEM = promptText("understand");
 
-/** A body longer than this is cut (whole bodies are sent; a few run past the context). */
-export const MAX_BODY_CHARS = 60_000;
-const capBody = (s: string) => (s.length > MAX_BODY_CHARS ? s.slice(0, MAX_BODY_CHARS) : s);
+/** Long bodies are truncated head+tail (9,000 head + 3,000 tail codepoints) so opening facts and closing conditions both stay visible. */
+export const MAX_BODY_CHARS = 12_000;
+export const MAX_BODY_HEAD_CHARS = 9_000;
+export const MAX_BODY_TAIL_CHARS = 3_000;
+
+/** Codepoint-safe head+tail truncation that never splits UTF-16 surrogate pairs (e.g. emojis). */
+export function truncateBodyHeadTail(
+  s: string,
+  maxChars = MAX_BODY_CHARS,
+  headChars = MAX_BODY_HEAD_CHARS,
+  tailChars = MAX_BODY_TAIL_CHARS,
+): string {
+  const limit = Math.max(0, Math.floor(maxChars));
+  // UTF-16 length <= limit guarantees Unicode codepoint count <= limit without allocating.
+  if (s.length <= limit) return s;
+  const cps = Array.from(s);
+  if (cps.length <= limit) return s;
+  const head = Math.min(Math.max(0, Math.floor(headChars)), limit);
+  const tail = Math.min(Math.max(0, Math.floor(tailChars)), limit - head);
+  const omitted = cps.length - head - tail;
+  const headText = cps.slice(0, head).join("");
+  if (tail === 0) return `${headText}\n【原文共 ${cps.length} 字符，后文省略 ${omitted} 字符】`;
+  const tailText = cps.slice(cps.length - tail).join("");
+  return `${headText}\n\n【原文共 ${cps.length} 字符，此处省略中段 ${omitted} 字符，以下为文末摘录】\n\n${tailText}`;
+}
+
+const capBody = (s: string) => truncateBodyHeadTail(s);
 
 // Text helpers
 
@@ -97,11 +121,12 @@ export function renderContext(a: AnalyzeInputArticle, opts: { annotateQuoted?: b
   const quoted = a.xPost?.quoted?.text ? a.xPost.quoted : null;
   if (quoted) {
     const label = quoted.handle ? `@${quoted.handle}` : "原推";
+    const quotedBody = capBody(String(quoted.text));
     if (opts.annotateQuoted) {
       lines.push(`【引用 ${label}】（以下是作者转发/引用的**他人**内容，不是作者本人的产出）`);
-      lines.push(String(quoted.text));
+      lines.push(quotedBody);
     } else {
-      lines.push(`【引用 ${label}】${quoted.text}`);
+      lines.push(`【引用 ${label}】${quotedBody}`);
     }
   }
   lines.push("");
@@ -162,6 +187,7 @@ export interface TranslateInput {
   quotedAuthor?: string;
   publishedAt?: Date;
   publicationTime?: string | null;
+  discoveredAt?: Date | null;
 }
 
 export function translateInputOf(a: AnalyzeInputArticle): TranslateInput {
@@ -179,6 +205,7 @@ export function translateInputOf(a: AnalyzeInputArticle): TranslateInput {
     quotedAuthor: a.xPost?.quoted?.handle ? String(a.xPost.quoted.handle) : undefined,
     publishedAt: a.publishedAt ?? undefined,
     publicationTime: a.publicationTime,
+    discoveredAt: a.discoveredAt ?? null,
   };
 }
 
@@ -275,6 +302,22 @@ const sourceName = (name?: string) => name?.trim() || "（未注明）";
 function anchorDate(d: Date | undefined): string {
   if (!d || Number.isNaN(d.getTime())) return "未注明";
   return beijingDate(d);
+}
+
+export function buildWritingDirectives(input: TranslateInput): string {
+  const isX = input.sourceKind === "x_search";
+  const short = isShortTweetInput(input);
+  const mode = short ? "short_post" : isX ? "long_post" : "article";
+  const lines = ["<writing>", `【文案模式】${mode}`];
+  // Never embed wall-clock `new Date()` here: cross-midnight retries must keep the exact same
+  // user prompt hash so completed structure_summarize_article receipts are reused without double billing.
+  if (mode === "article") {
+    const publishedDate = input.publicationTime?.length === 10 ? input.publicationTime : anchorDate(input.publishedAt);
+    const discoveredDate = input.discoveredAt && !Number.isNaN(input.discoveredAt.getTime()) ? beijingDate(input.discoveredAt) : null;
+    lines.push(`【时间锚点】原文发布日期：${publishedDate}${discoveredDate ? `；收录日期：${discoveredDate}` : ""}（仅供理解时序，不要把相对时间换算成年份写进摘要）`);
+  }
+  lines.push(identityPrompt(input), "</writing>");
+  return lines.join("\n");
 }
 
 export function buildArticlePrompt(input: TranslateInput): string {

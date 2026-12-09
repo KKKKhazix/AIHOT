@@ -1,7 +1,7 @@
 // Selection evaluation cases (one human gold decision per line) and their metrics. Whether a case is
 // selected is the site's own rule (editorial/analyze.ts), never a copy of it.
 import { z } from "zod";
-import { scoresSelect, type AnalysisRun } from "@aihot/backend/editorial/analyze";
+import { scoresAtThreshold, scoresSelect, shownScore, type AnalysisRun } from "@aihot/backend/editorial/analyze";
 import { binaryMetrics, nonEmpty, nullableString, parseCasesJsonl, round, SamplingContext } from "./eval-tools.ts";
 
 /** "either": both decisions are acceptable; such cases stay out of the decisive metrics. */
@@ -82,10 +82,14 @@ export interface SelectionThresholdCase {
 
 /** The decisions had every case been held against `threshold` instead of its source tier's. */
 export function selectionThresholdMetrics(cases: SelectionThresholdCase[], threshold: number) {
-  const metrics = selectionMetrics(cases.map((row) => ({
-    gold: row.gold,
-    decision: row.available ? (row.passed && scoresSelect(row.scores, threshold) ? "select" : "reject") : null,
-  })));
+  const metrics = selectionMetrics(cases.map((row) => {
+    if (!row.available) return { gold: row.gold, decision: null };
+    if (!row.passed) return { gold: row.gold, decision: "reject" as const };
+    const projected = scoresAtThreshold(row.scores, threshold);
+    // An early-stopped single vote cannot answer a swept threshold where s1 would have triggered vote 2.
+    if (projected && !projected.refused && shownScore(projected) === null) return { gold: row.gold, decision: null };
+    return { gold: row.gold, decision: scoresSelect(projected, threshold) ? "select" as const : "reject" as const };
+  }));
   return {
     t: threshold,
     acc: metrics.accuracy,

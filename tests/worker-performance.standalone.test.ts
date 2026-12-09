@@ -545,7 +545,7 @@ test("committed digest writes, clears and receipt releases wake the next English
   `], {timeout: 10_000, stdio: "pipe"});
 });
 
-test("scores and structure overlap, and only successful structure allows a paid writing step", () => {
+test("analysis merges unselected structure+summary on a shared model, overlaps structure+score when split, and gates writing on structure", () => {
   execFileSync(process.execPath, ["--experimental-test-module-mocks", "--input-type=module", "-e", `
     import assert from "node:assert/strict";
     import { mock } from "node:test";
@@ -553,9 +553,11 @@ test("scores and structure overlap, and only successful structure allows a paid 
     import * as models from "@aihot/backend/editorial/models";
     import { ProviderRejectedError } from "@aihot/backend/providers/receipts";
     const written = new Error("reached writing");
-    let score, structure, scored, calls;
+    let score, structure, scored, calls, splitModels = false;
     mock.module("@aihot/backend/editorial/models", {namedExports: {
-      ...models, modelFor: async () => "fixture", modelRoute: async () => ({model: "fixture"}),
+      ...models,
+      modelFor: async () => "fixture",
+      modelRoute: async (cap) => ({model: splitModels && cap === "structure" ? "fixture-struct" : "fixture"}),
     }});
     mock.module("@aihot/backend/providers/llm", {namedExports: {
       ...provider, chatJson: async ({purpose}) => {
@@ -573,6 +575,33 @@ test("scores and structure overlap, and only successful structure allows a paid 
     const article = {id: "fixture", revision: 1, title: "Analysis fixture", url: "https://example.test/report",
       bodyStatus: "ok", bodyText: "The report explains the evaluation results.".repeat(10), media: [],
       xPost: null, source: {name: "Fixture", kind: "rss", tier: "T1", firstParty: true}};
+
+    // 1. Shared model (default): unselected merges into structure_summarize_article; selected gates understand on structure.
+    splitModels = false;
+    for (const failure of [new Error("structure failed"), new ProviderRejectedError("content_filter", 400, false), null]) {
+      score = 100;
+      calls = [];
+      structure = Promise.withResolvers();
+      scored = Promise.withResolvers();
+      const done = assert.rejects(runAnalysis(article), error => error === (failure ?? written));
+      await scored.promise;
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(calls.filter(p => p === "score_article").length, 1, "out-of-band score early-stops after 1 vote");
+      assert.ok(calls.includes("structure_article"));
+      assert.deepEqual(calls.filter(p => p === "understand_article"), []);
+      if (failure) structure.reject(failure);
+      else structure.resolve({data:{subjects: [], tags: [], scope: "single"}});
+      await done;
+      assert.deepEqual(calls.filter(p => p === "understand_article"), failure ? [] : ["understand_article"]);
+    }
+    score = 0;
+    calls = [];
+    scored = Promise.withResolvers();
+    await assert.rejects(runAnalysis(article), error => error === written);
+    assert.deepEqual(calls, ["prefilter_article", "score_article", "structure_summarize_article"]);
+
+    // 2. Split models (admin override): score and structure still overlap in parallel, and only successful structure allows writing.
+    splitModels = true;
     for (const failure of [new Error("structure failed"), new ProviderRejectedError("content_filter", 400, false), null]) {
       for (score of [0, 100]) {
         calls = [];
@@ -591,6 +620,87 @@ test("scores and structure overlap, and only successful structure allows a paid 
       }
     }
   `], {timeout: 10_000, stdio: "pipe"});
+});
+
+test("critical-band scoring early-stops outside [threshold - 12, threshold + 12] and fails closed on incomplete in-band votes", async () => {
+  const { SCORE_CRITICAL_BAND, scoreNeedsSecondVote, scoresAtThreshold, scoresSelect, shownScore, STRUCTURE_SUMMARIZE_SYSTEM } = await import("@aihot/backend/editorial/analyze");
+  const { buildWritingDirectives } = await import("@aihot/backend/editorial/writing");
+  const { selectionThresholdMetrics } = await import("../scripts/eval-selection-core.ts");
+  assert.equal(SCORE_CRITICAL_BAND, 12);
+  const T = 60;
+  assert.equal(scoreNeedsSecondVote(T - 13, T), false);
+  assert.equal(scoreNeedsSecondVote(T - 12, T), true);
+  assert.equal(scoreNeedsSecondVote(T, T), true);
+  assert.equal(scoreNeedsSecondVote(T + 12, T), true);
+  assert.equal(scoreNeedsSecondVote(T + 13, T), false);
+
+  const mk = (values: number[], threshold = T, refused = false) => ({ model: "m", threshold, values, receiptIds: values.map((_, i) => i + 1), reused: false, ...(refused ? { refused: true } : {}) });
+  // Out-of-band single-vote early stop.
+  assert.equal(shownScore(mk([T + 13])), T + 13);
+  assert.equal(scoresSelect(mk([T + 13])), true);
+  assert.equal(shownScore(mk([T - 13])), T - 13);
+  assert.equal(scoresSelect(mk([T - 13])), false);
+  // In-band single vote without 2nd vote must fail closed.
+  assert.equal(shownScore(mk([T])), null);
+  assert.equal(scoresSelect(mk([T])), false);
+  assert.equal(shownScore(mk([T + 12])), null);
+  assert.equal(scoresSelect(mk([T + 12])), false);
+  // In-band two votes.
+  assert.equal(shownScore(mk([T + 1, T - 1])), T);
+  assert.equal(scoresSelect(mk([T + 1, T - 1])), true);
+  assert.equal(shownScore(mk([T, T - 1])), T - 1);
+  assert.equal(scoresSelect(mk([T, T - 1])), false);
+  // Refused scores always fail closed.
+  assert.equal(shownScore(mk([T + 20], T, true)), null);
+  assert.equal(scoresSelect(mk([T + 20], T, true)), false);
+
+  // Threshold sweep projects raw 2-vote runs onto each swept threshold's exact critical band
+  // and marks incomplete 1-vote in-band cases unavailable rather than falsely rejected.
+  assert.deepEqual(scoresAtThreshold(mk([74, 82], 60), 60)?.values, [74]);
+  assert.deepEqual(scoresAtThreshold(mk([74, 82], 60), 76)?.values, [74, 82]);
+  const sweepFull = selectionThresholdMetrics([{ gold: "select", available: true, passed: true, scores: mk([74, 82], 60) }], 76);
+  assert.equal(sweepFull.sel, 1, "raw 2-vote [74, 82] selects at swept threshold 76");
+  const sweepIncomplete = selectionThresholdMetrics([{ gold: "select", available: true, passed: true, scores: mk([74], 60) }], 76);
+  assert.equal(sweepIncomplete.decisive, 0, "1-vote [74] cannot falsely decide swept threshold 76 where vote 2 would have run");
+
+  // Merged writing directives never embed wall-clock `new Date()`, keeping receipts deterministic across midnight.
+  const baseInput = { title: "Launch", text: "Go build!", sourceKind: "x_search", mainText: "Go build!", publishedAt: new Date("2026-12-09T15:59:00Z"), discoveredAt: new Date("2026-12-09T15:59:30Z") };
+  assert.doesNotMatch(buildWritingDirectives(baseInput), /今天：|【时间锚点】/, "X posts carry no wall-clock date");
+  const articleDirectives = buildWritingDirectives({ ...baseInput, sourceKind: "rss", mainText: undefined, text: "A lab launched a model with full pricing details." });
+  assert.doesNotMatch(articleDirectives, /今天：/, "article directives anchor on immutable discoveredAt, never wall-clock today");
+  assert.match(articleDirectives, /收录日期：2026-12-09/);
+
+  // Merged prompt preserves short_post quote-teaser exception and scopes answer-first summary to article/long_post.
+  assert.match(STRUCTURE_SUMMARIZE_SYSTEM, /引用式 teaser 例外/);
+  assert.match(STRUCTURE_SUMMARIZE_SYSTEM, /仅适用于 `article` 与 `long_post` 模式/);
+});
+
+test("truncateBodyHeadTail preserves head and tail without splitting UTF-16 surrogate pairs", async () => {
+  const { MAX_BODY_CHARS, MAX_BODY_HEAD_CHARS, MAX_BODY_TAIL_CHARS, truncateBodyHeadTail } = await import("@aihot/backend/editorial/writing");
+  assert.equal(MAX_BODY_CHARS, 12_000);
+  assert.equal(MAX_BODY_HEAD_CHARS, 9_000);
+  assert.equal(MAX_BODY_TAIL_CHARS, 3_000);
+
+  const short = "🚀".repeat(MAX_BODY_CHARS);
+  assert.equal(truncateBodyHeadTail(short), short, "exact codepoint limit stays untouched even when UTF-16 length is 2x");
+
+  // Place emojis right across both the 9,000-codepoint head cut and the 3,000-codepoint tail cut.
+  const body = "a".repeat(8_999) + "🚀🔥" + "m".repeat(5_000) + "🎯✨" + "z".repeat(2_999);
+  const out = truncateBodyHeadTail(body);
+  assert.ok(out.startsWith("a".repeat(8_999) + "🚀"), "keeps exact 9,000 head codepoints including boundary emoji");
+  assert.ok(out.endsWith("✨" + "z".repeat(2_999)), "keeps exact 3,000 tail codepoints including boundary emoji");
+  assert.match(out, /此处省略中段 5002 字符/);
+  // Verify zero unpaired UTF-16 surrogates anywhere in the output.
+  for (let i = 0; i < out.length; i++) {
+    const c = out.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff) {
+      const next = out.charCodeAt(i + 1);
+      assert.ok(next >= 0xdc00 && next <= 0xdfff, `unpaired high surrogate at ${i}`);
+      i++;
+    } else {
+      assert.ok(c < 0xdc00 || c > 0xdfff, `unpaired low surrogate at ${i}`);
+    }
+  }
 });
 
 test("the English worker avoids SQL SHA-256 full-table scans on publications", () => {

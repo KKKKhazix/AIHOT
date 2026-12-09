@@ -154,7 +154,23 @@ export async function loadTimeline(q: TimelineQuery): Promise<Omit<TimelineRespo
 
   const page = groups.slice(0, limit);
   const hasMore = groups.length > limit;
+  const cards = await assembleRows(page, q, now);
 
+  // Day header counts for the days on this page, over the full grouped set.
+  const days = new Set(page.map((g) => beijingDate(g.anchor)));
+  const dayCounts = countTimelineDays(grouped, days);
+
+  const last = page[page.length - 1];
+  const nextCursor = hasMore && last ? encodeCursor(CURSOR, { a: last.anchor, g: last.gk, b: bind }) : null;
+  return { filters: { channel: q.channel, category: q.category, tag: q.tag }, cards, nextCursor, dayCounts };
+}
+
+/**
+ * The rows as home shows them: for each event's day its lead (the most reported fact, as the daily
+ * orders an event's facts), the day's other developments under it, and the counts "另外 N 家" shows.
+ * The article page of a row's lead reads its row here too, so both say the same.
+ */
+async function assembleRows(page: Grouped[], q: TimelineQuery, now: Date): Promise<TimelineCard[]> {
   const factIds = [...new Set(page.flatMap((g) => g.facts))];
 
   // Read only ranking fields for the whole group; bodies, media and translations are hydrated for this page's representatives.
@@ -231,12 +247,27 @@ export async function loadTimeline(q: TimelineQuery): Promise<Omit<TimelineRespo
     }).sort((a, b) => b.timelineAt.localeCompare(a.timelineAt) || a.id.localeCompare(b.id));
     return [{ key, anchorAt, item: toFeedItemSummary(row), group, ...(others.length ? { developments: others } : {}) }];
   });
+  return cards;
+}
 
-  // Day header counts for the days on this page, over the full grouped set.
-  const days = new Set(page.map((g) => beijingDate(g.anchor)));
-  const dayCounts = countTimelineDays(grouped, days);
+const UNFILTERED: TimelineFilters = { channel: "all", category: null, tag: null };
+const rowsByFact = new WeakMap<Grouped[], Map<number, Grouped>>();
 
-  const last = page[page.length - 1];
-  const nextCursor = hasMore && last ? encodeCursor(CURSOR, { a: last.anchor, g: last.gk, b: bind }) : null;
-  return { filters: { channel: q.channel, category: q.category, tag: q.tag }, cards, nextCursor, dayCounts };
+/**
+ * The row of home's unfiltered timeline that an article leads: its group and developments, exactly as
+ * the row shows them. Null when the article leads no row there (a development, a report that is not its
+ * fact's representative, an independent source's own card) or its row names nothing besides it.
+ */
+export async function leadRowOf(articleId: string, factId: number, now?: Date): Promise<{ group: GroupInfo; developments?: GroupReport[] } | null> {
+  const grouped = now ? await queryGroupedAnchors(UNFILTERED, now) : await groupedAnchors(UNFILTERED);
+  let byFact = rowsByFact.get(grouped);
+  if (!byFact) {
+    byFact = new Map(grouped.flatMap((g) => g.facts.map((f) => [f, g] as const)));
+    rowsByFact.set(grouped, byFact);
+  }
+  const row = byFact.get(factId);
+  if (!row) return null;
+  const [card] = await assembleRows([row], UNFILTERED, now ?? new Date());
+  if (!card || card.item.id !== articleId || !card.group) return null;
+  return { group: card.group, ...(card.developments ? { developments: card.developments } : {}) };
 }

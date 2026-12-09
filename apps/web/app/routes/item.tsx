@@ -477,10 +477,10 @@ function ItemView({ item, followups, arrived = false }: Loaded & { arrived?: boo
             </p>
           )}
 
-          {item.group && item.group.reportCount > 1 && (
+          {((item.group && item.group.reportCount > 1) || !!item.developments?.length) && (
             <div className="mt-5">
-              <div className="hidden lg:block"><GroupSources group={item.group} parentId={item.id} /></div>
-              <GroupButton group={item.group} parentId={item.id} />
+              <div className="hidden lg:block"><GroupSources group={item.group} developments={item.developments} parentId={item.id} /></div>
+              <GroupButton group={item.group} developments={item.developments} parentId={item.id} />
             </div>
           )}
 

@@ -197,7 +197,10 @@ export interface SiteItemDetail extends ItemSummary {
   /** Indexable, but its own text says no more than its summary: only Google is asked not to index it. */
   googleNoindex: boolean;
   markdownAvailable: boolean;
+  /** Its row's on home when it leads one (counts and other reports over the row's facts); else its own fact's. */
   group: GroupInfo | null;
+  /** When it leads its row on home: the row's other developments of that day, as the row lists them. */
+  developments?: GroupReport[];
   hasTranslation: boolean;
   bodyLanguage: "zh" | "original";
   /** The pages its summary names (mentions.ts). */

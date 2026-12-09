@@ -15,6 +15,7 @@ import { hasItemPage, publicSourceName } from "./rules.ts";
 import { matchTopicSlugs, tagTopics, topicLinks } from "./topics.ts";
 import { firstDaily } from "./reports.ts";
 import { mentionsIn } from "./mentions.ts";
+import { leadRowOf } from "./timeline.ts";
 
 interface DetailRow extends ItemRow {
   published_day: string | null;
@@ -112,8 +113,14 @@ function readingBody(
  * lists leave out (low relevance, merged duplicates, no Chinese summary yet) keep a noindex page;
  * withdrawn and hot_signal items are a 404.
  */
-export async function loadItemDetail(id: string, language: "zh" | "original" = "zh", now = new Date()): Promise<DetailResult> {
-  const detail = await loadRow(id, now, true);
+/**
+ * An article's page. When it leads its row on home, its group and developments are that row's, so the
+ * page and the row say the same; any other article shows the reports of its own fact. A given `now`
+ * reads afresh.
+ */
+export async function loadItemDetail(id: string, language: "zh" | "original" = "zh", now?: Date): Promise<DetailResult> {
+  const at = now ?? new Date();
+  const detail = await loadRow(id, at, true);
   if (!detail) return { kind: "not_found" };
   const { row, group, related } = detail;
   if (!hasItemPage({ visibility: row.visibility, sourceMode: row.source_mode })) return { kind: "not_found" };
@@ -187,7 +194,10 @@ export async function loadItemDetail(id: string, language: "zh" | "original" = "
       (html) => withOutline(proxyBodyImages(withCover(html, row.cover, row.body_html))));
   }
 
-  const [holders, daily, mentions] = await Promise.all([seatHolders([row], now), firstDaily(id), mentionsIn([summary.summary])]);
+  const [holders, daily, mentions, lead] = await Promise.all([
+    seatHolders([row], at), firstDaily(id), mentionsIn([summary.summary]),
+    row.selected && row.fact_id !== null ? leadRowOf(row.id, Number(row.fact_id), now) : null,
+  ]);
   const sameEvent = holders.get(row.id) ?? null;
   const item: SiteItemDetail = {
     ...summary,
@@ -205,7 +215,8 @@ export async function loadItemDetail(id: string, language: "zh" | "original" = "
     indexable: row.indexable,
     googleNoindex: row.indexable && (row.thin || (!row.seo_manual && row.story_indexable)),
     markdownAvailable: markdownAvailable(row),
-    group,
+    group: lead?.group ?? group,
+    ...(lead?.developments ? { developments: lead.developments } : {}),
     hasTranslation: reading.hasTranslation,
     bodyLanguage: reading.bodyLanguage,
     mentions,

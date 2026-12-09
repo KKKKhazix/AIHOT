@@ -69,7 +69,7 @@ export function isSignInRedirect(asked: string, landed: string): boolean {
 }
 
 /** Restore only completed React streaming boundaries, without evaluating any page script. */
-function settleStreamedContent(document: ReturnType<typeof parseHTML>["document"]) {
+export function settleStreamedContent(document: ReturnType<typeof parseHTML>["document"]) {
   for (const script of document.querySelectorAll("script:not([src])")) {
     const type = script.getAttribute("type")?.toLowerCase();
     if (type && type !== "text/javascript" && type !== "application/javascript") continue;

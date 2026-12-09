@@ -11,7 +11,7 @@ import { sha256 } from "../lib/ids.ts";
 import { isXVideoUrl } from "../lib/video-url.ts";
 import { FetchError, type Candidate, type SourceRow } from "./types.ts";
 import { xHandle } from "./account.ts";
-import { readsWhole } from "./uses.ts";
+import { wantsUnfilteredX } from "./uses.ts";
 
 function avatar(url: string | undefined): string | null {
   // Larger avatar than the default 48px thumbnail.
@@ -390,16 +390,23 @@ const SHARD_QUERY_MAX = 470;
 const DELAYED_SHARD_QUERY_MAX = 442;
 const SHARD_MAX_ACCOUNTS = 24;
 /**
- * Minimum likes and maturity delay for pure hot-signal X shards (not editorial and not used by any
- * module). Waiting an hour lets posts settle past X's search index lag (eliminating ten-minute
- * overlap duplicates) and accumulate likes before server-side filtering drops low-engagement noise.
+ * Minimum likes and maturity delay for engagement-filtered hot-signal X shards. Waiting an hour lets
+ * posts settle past X's search index lag (eliminating ten-minute overlap duplicates) and accumulate
+ * likes before server-side filtering drops low-engagement noise.
  */
 export const HOT_SIGNAL_MIN_FAVES = 5;
 export const HOT_SIGNAL_DELAY_MS = 60 * 60_000;
+const OFFICIAL_TIERS = new Set(["T1", "T1_5"]);
 
-/** Pure hot-signal X source: contributes only heat signals, with no editorial or module readers. */
-export function signalFilteredX(s: Pick<SourceRow, "participation_mode"> & { uses?: readonly string[] }): boolean {
-  return s.participation_mode === "hot_signal" && !readsWhole({ participation_mode: s.participation_mode, uses: s.uses ?? [] });
+/**
+ * Hot-signal X source eligible for delayed, engagement-filtered shards (`min_faves:5`, 60m delay):
+ * stays filtered even when modules also read it, unless it is an official account (`T1`/`T1_5`) or
+ * one of its uses explicitly asks for unfiltered real-time X reads (`unfilteredX`).
+ */
+export function signalFilteredX(s: Pick<SourceRow, "participation_mode"> & { tier?: string | null; uses?: readonly string[] }): boolean {
+  if (s.participation_mode !== "hot_signal") return false;
+  if (s.tier && OFFICIAL_TIERS.has(s.tier)) return false;
+  return !wantsUnfilteredX(s.uses ?? []);
 }
 
 /** The account a source reads, when it can share a search: a plain query and a watermark already set. */
@@ -434,12 +441,12 @@ export interface XShard {
 
 /**
  * Accounts that can share a search, per participation mode, reply policy (plain posts vs. verified
- * publishers with self-threads), and engagement filter (pure hot-signal vs. full-fidelity), in a
+ * publishers with self-threads), and engagement filter (filtered hot-signal vs. full-fidelity), in a
  * stable order (by source id) and packed into queries under the length limit. Separating these
- * policies avoids nested OR filter clauses, protects sources used by modules from engagement
- * filtering, and leaves room for `max_id` on delayed hot-signal shards.
+ * policies avoids nested OR filter clauses, keeps official (`T1`/`T1_5`) and unfiltered-use accounts
+ * out of engagement filtering, and leaves room for `max_id` on delayed hot-signal shards.
  */
-export function planXShards(sources: Array<Pick<SourceRow, "id" | "kind" | "config" | "cursor" | "participation_mode"> & { uses?: readonly string[] }>): XShard[] {
+export function planXShards(sources: Array<Pick<SourceRow, "id" | "kind" | "config" | "cursor" | "participation_mode"> & { tier?: string | null; uses?: readonly string[] }>): XShard[] {
   const byGroup = new Map<string, { mode: string; selfThread: boolean; minFaves: number; list: Array<{ id: string; handle: string }> }>();
   for (const s of sources) {
     const handle = shardHandle(s);

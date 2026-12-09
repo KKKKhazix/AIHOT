@@ -271,11 +271,11 @@ async function storeCover(articleId: string, sourceId: string, created: boolean,
   if (cover) await sql`UPDATE articles SET cover = ${sql.json(cover as never)} WHERE id = ${articleId} AND cover IS NULL`;
 }
 
-async function store(sourceId: string, kind: string, candidates: CollectionCandidate[], backfill: string | null) {
+async function store(source: Pick<SourceRow, "id" | "kind" | "participation_mode">, candidates: CollectionCandidate[], backfill: string | null) {
   let created = 0;
   let revised = 0;
   for (const c of candidates) {
-    const material = { ...c, sourceId, via: "fetch" as const, backfill };
+    const material = { ...c, sourceId: source.id, via: "fetch" as const, backfill };
     let res;
     try { res = await upsertMaterial(material); }
     catch (error) {
@@ -288,8 +288,9 @@ async function store(sourceId: string, kind: string, candidates: CollectionCandi
     // the front of a listing would consume the detail budget forever and strand the remaining ones.
     if (c.detailRules) await sql`UPDATE articles SET raw = jsonb_set(
       CASE WHEN jsonb_typeof(raw) = 'object' THEN raw ELSE '{}'::jsonb END,
-      '{collectionDetail}', ${sql.json({ rules: c.detailRules })}) WHERE id = ${res.articleId} AND source_id = ${sourceId}`;
-    await storeCover(res.articleId, sourceId, res.created, c, kind);
+      '{collectionDetail}', ${sql.json({ rules: c.detailRules })}) WHERE id = ${res.articleId} AND source_id = ${source.id}`;
+    // Only editorial articles are shown on public pages with covers; skip cover page fetches for non-editorial feeds.
+    if (source.participation_mode === "editorial") await storeCover(res.articleId, source.id, res.created, c, source.kind);
     if (res.created) created += 1;
     if (res.revised) revised += 1;
     // Extraction first when the source wants full text and none came with the listing, else analysis.
@@ -441,7 +442,7 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; x
     if (found) { nextCursor.detailDatedOut = datedOut; nextCursor.detailRetries = reads.retries; }
     if (!d || !Object.keys(nextCursor.detailDatedOut ?? {}).length) delete nextCursor.detailDatedOut;
     if (!d || !Object.keys(nextCursor.detailRetries ?? {}).length) delete nextCursor.detailRetries;
-    const stored = await store(sourceId, source.kind, candidates, firstImport ? "first-import" : null);
+    const stored = await store(source, candidates, firstImport ? "first-import" : null);
     ({ created, revised } = stored);
     for (const id of await fillScheduledPublications(sourceId)) await queueProcessing(id);
 
@@ -511,8 +512,8 @@ export async function collectXShard(key: string, sourceIds: string[]): Promise<{
   let found = 0;
   let created = 0;
   try {
-    // Apply maturity delay and server-side engagement filtering only when every member is pure
-    // hot-signal (so a transition job after a member gains a module use still reads unfiltered).
+    // Apply maturity delay and server-side engagement filtering only when every member qualifies
+    // (so a transition job after a member becomes official or gains an unfiltered use reads unfiltered).
     // Align the ceiling to the half-hour receipt window so retries in the same window keep an
     // identical max_id query and reuse the paid receipt instead of paying twice.
     const signalFiltered = members.every(signalFilteredX);
@@ -535,7 +536,7 @@ export async function collectXShard(key: string, sourceIds: string[]): Promise<{
         : t.user.screen_name.toLowerCase() === shardHandle(m)?.toLowerCase());
     for (const m of members) {
       const mine = read.tweets.filter((t) => matchesAccount(m, t));
-      const stored = await store(m.id, m.kind, admitListing(mine.map(tweetToCandidate), m), null);
+      const stored = await store(m, admitListing(mine.map(tweetToCandidate), m), null);
       found += mine.length;
       created += stored.created;
       const newest = mine.reduce((a, t) => (BigInt(t.id_str) > BigInt(a) ? t.id_str : a), String(m.cursor!.lastTweetId));
@@ -551,7 +552,7 @@ export async function collectXShard(key: string, sourceIds: string[]): Promise<{
         FROM sources WHERE enabled AND ${sharded()}`;
       for (const account of accounts) {
         const mine = strays.filter((t) => matchesAccount(account, t));
-        if (mine.length) created += (await store(account.id, account.kind, admitListing(mine.map(tweetToCandidate), account), null)).created;
+        if (mine.length) created += (await store(account, admitListing(mine.map(tweetToCandidate), account), null)).created;
       }
     }
     // Only a fully stored search advances coverage. A failed write can replay every paid page;
@@ -604,8 +605,8 @@ const sharded = () => sql`kind = 'x_search' AND config->>'query' ~* ${SHARDABLE_
 
 /** Every minute: a shard is read when any of its accounts is due, all of them at once. */
 async function scheduleXShards(): Promise<number> {
-  const rows = await sql<Array<Pick<SourceRow, "id" | "kind" | "config" | "cursor" | "participation_mode" | "uses"> & { due: boolean }>>`
-    SELECT id, kind, config, cursor, participation_mode, uses, (next_fetch_at IS NULL OR next_fetch_at <= now()) AS due
+  const rows = await sql<Array<Pick<SourceRow, "id" | "kind" | "config" | "cursor" | "tier" | "participation_mode" | "uses"> & { due: boolean }>>`
+    SELECT id, kind, config, cursor, tier, participation_mode, uses, (next_fetch_at IS NULL OR next_fetch_at <= now()) AS due
     FROM sources WHERE enabled AND ${sharded()}`;
   const due = new Set(rows.filter((r) => r.due).map((r) => r.id));
   let enqueued = 0;
@@ -634,14 +635,14 @@ export async function scheduleDueSources(): Promise<{ enqueued: number; shards: 
   return { enqueued, shards: await scheduleXShards() };
 }
 
-/** Minutes between reads of a shard: editorial every half hour, module-used hot-signal hourly, pure hot-signal every two hours. */
+/** Minutes between reads of a shard: editorial every half hour, unfiltered hot-signal hourly, filtered hot-signal every two hours. */
 const X_SHARD_MINUTES: Record<string, number> = { editorial: 30, hot_signal: 60 };
-const PURE_HOT_SIGNAL_SHARD_MINUTES = 120;
+const FILTERED_HOT_SIGNAL_SHARD_MINUTES = 120;
 /** An account outside the news is read as often as its uses ask, hourly when none says. */
-const shardMinutes = (mode: SourceRow["participation_mode"], uses: readonly string[]) =>
-  signalFilteredX({ participation_mode: mode, uses })
-    ? PURE_HOT_SIGNAL_SHARD_MINUTES
-    : (X_SHARD_MINUTES[mode] ?? (Number.isFinite(usePace(uses)) ? usePace(uses) : 60));
+const shardMinutes = (s: Pick<SourceRow, "participation_mode" | "uses"> & { tier?: string | null }) =>
+  signalFilteredX(s)
+    ? FILTERED_HOT_SIGNAL_SHARD_MINUTES
+    : (X_SHARD_MINUTES[s.participation_mode] ?? (Number.isFinite(usePace(s.uses)) ? usePace(s.uses) : 60));
 
 /** Listings read through Jina, paid per read. */
 const paidListing = sql`coalesce(config->>'url', '') LIKE ${JINA_URL_PATTERN}`;
@@ -667,7 +668,7 @@ export async function adaptIntervals(): Promise<{ updated: number }> {
     const max = firstPartyFast ? 10 : r.participation_mode === "hot_signal" ? 180 : r.kind === "x_search" || r.paid_listing ? 120 : 60;
     const min = r.paid_listing ? PAID_LISTING_FLOOR : firstPartyFast ? 10 : 15;
     // X accounts read by shard follow the shard's pace, whatever their own volume.
-    const own = shardHandle(r) ? shardMinutes(r.participation_mode, r.uses) : perDay <= 0.15 ? max : Math.round(Math.min(max, Math.max(min, (24 * 60) / (perDay * 3))));
+    const own = shardHandle(r) ? shardMinutes(r) : perDay <= 0.15 ? max : Math.round(Math.min(max, Math.max(min, (24 * 60) / (perDay * 3))));
     // Another use may want the source sooner, never later, and a paid listing still waits its hour.
     const target = Math.max(r.paid_listing ? PAID_LISTING_FLOOR : 1, Math.min(own, usePace(r.uses)));
     const res = await sql`UPDATE sources SET interval_minutes = ${target} WHERE id = ${r.id} AND interval_minutes <> ${target}`;

@@ -50,6 +50,22 @@ export const rootFactOf = (story: ReturnType<typeof sql> | number) => sql`(
   ORDER BY coalesce(q.published_at, q.discovered_at), y.id
   LIMIT 1)`;
 
+/**
+ * The fact a story is mostly about: the one the most sources report, the earliest on a tie, over the
+ * same eligible reports. A launch is often not where its story started (a leak, a hands-on post, or a
+ * listing whose page gives only a date came earlier), yet its listings, evaluations and day-one support
+ * are developments of the launch: they attach here as well as to the root. Home and the daily also
+ * lead with the fact most sources report, counted within their own day or issue.
+ */
+export const mainFactOf = (story: ReturnType<typeof sql> | number) => sql`(
+  SELECT y.id FROM facts y
+  JOIN fact_articles z ON z.fact_id = y.id AND z.role IN ('primary', 'report') AND ${groupingEvidenceCondition(sql`z.article_id`)}
+  JOIN publications q ON q.article_id = z.article_id
+  WHERE y.story_id = ${story}
+  GROUP BY y.id
+  ORDER BY count(DISTINCT q.source_id) DESC, min(coalesce(q.published_at, q.discovered_at)), y.id
+  LIMIT 1)`;
+
 /** Overlapping decisions share this read. Each later decision sees committed withdrawals and editor moves. */
 const recallPool = shared<void, PoolRow[]>(() => "recallPool", async () => {
   // Correlate the analysis lookup with articles so its discovery window is applied first.
@@ -293,7 +309,8 @@ export async function recallSelectedBackground(queryId: string, queryText: strin
 
 /**
  * What the judge sees of a candidate fact: its representative report (first-party first, else the
- * earliest), its size, and whether it started its story (rootFactOf).
+ * earliest), its size, and whether it started its story (rootFactOf) or is what its story is mostly
+ * about (mainFactOf).
  */
 export async function candidateViews(recalled: Recalled[]): Promise<CandidateView[]> {
   if (recalled.length === 0) return [];
@@ -304,11 +321,12 @@ export async function candidateViews(recalled: Recalled[]): Promise<CandidateVie
   const [rows, selectedRows] = await Promise.all([sql<{
     fact_id: number; story_id: number; fact_title: string; subject: string | null; action: string | null; object: string | null; occurred_at: Date | null;
     title: string; summary: string | null; source: string; first_party: boolean; at: Date | null; publicationTime: string | null; members: number; root_fact_id: number;
+    main_fact_id: number;
   }[]>`
     SELECT DISTINCT ON (fa.fact_id) fa.fact_id, f.story_id, f.title AS fact_title, f.subject, f.action, f.object, f.occurred_at,
            p.title, p.summary, s.name AS source, (s.tier = 'T1') AS first_party, p.published_at AS at, a.publication_time AS "publicationTime",
            (SELECT count(*) FROM fact_articles x WHERE x.fact_id = fa.fact_id AND x.role IN ('primary', 'report') AND ${groupingEvidenceCondition(sql`x.article_id`)}) AS members,
-           ${rootFactOf(sql`f.story_id`)} AS root_fact_id
+           ${rootFactOf(sql`f.story_id`)} AS root_fact_id, ${mainFactOf(sql`f.story_id`)} AS main_fact_id
     FROM fact_articles fa
     JOIN facts f ON f.id = fa.fact_id
     JOIN publications p ON p.article_id = fa.article_id
@@ -337,6 +355,7 @@ export async function candidateViews(recalled: Recalled[]): Promise<CandidateVie
       factTitle: row.fact_title,
       members: Number(row.members),
       storyRoot: Number(row.root_fact_id) === r.factId,
+      storyMain: Number(row.main_fact_id) === r.factId,
       score: r.score,
       selected: selected !== null,
       selectedReport: selected ? { title: selected.title, summary: selected.summary, source: selected.source, firstParty: selected.first_party, at: selected.at, publicationTime: selected.publicationTime } : null,

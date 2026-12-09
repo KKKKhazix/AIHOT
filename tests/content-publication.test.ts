@@ -425,12 +425,17 @@ test("an editor moves a report into the fact it repeats: no false development re
   const repost = await report(s, { ...g, factId: Number(dup!.id) }, { title: "官方线程里的重复发布", hours: 1 });
   await sql`INSERT INTO story_signals (story_id,article_id,source_id,participant_key,kind,observed_at) VALUES (${g.storyId},${repost},${s},${`source:${s}`},'editorial',${at(1)})`;
   // Moving re-derives the publication from its analysis, which carries no test tag: read the unfiltered timeline.
-  const cards = async () => (await loadTimeline({ channel: "all", category: null, tag: null, limit: 40, now: new Date() })).cards.filter(c => [launch, repost].includes(c.item.id));
-  assert.equal((await cards()).length, 2);
+  // Home shows an event once a Beijing day, so whether the repost has a row of its own or is a development
+  // under the launch's row depends on whether midnight falls between them: read both the same way.
+  const rows = async () => (await loadTimeline({ channel: "all", category: null, tag: null, limit: 40, now: new Date() })).cards
+    .filter(c => [c.item.id, ...(c.developments ?? []).map(d => d.id)].some(id => [launch, repost].includes(id)));
+  const sides = (list: Awaited<ReturnType<typeof rows>>) => list.flatMap(c => [c.item.id, ...(c.developments ?? []).map(d => d.id)]).sort();
+  assert.deepEqual(sides(await rows()), [launch, repost].sort(), "before the move the repost reads as a development of its own");
   assert.deepEqual(await moveToFact(repost, g.factPublicId, "同一次发布的官方重复帖", "test"), { fact: g.factId, story: g.storyId, left: 1 });
-  const after = await cards();
+  const after = await rows();
   assert.equal(after.length, 1);
   assert.equal(after[0]!.item.id, launch);
+  assert.equal((after[0]!.developments ?? []).length, 0, "no false development remains");
   assert.equal(after[0]!.group!.reportCount, 2);
   assert.deepEqual([...await sql`SELECT fact_id, role, manual, evidence FROM fact_articles WHERE article_id=${repost}`].map(r => ({ ...r, fact_id: Number(r.fact_id) })),
     [{ fact_id: g.factId, role: "report", manual: true, evidence: "Tasks consume usage." }]);

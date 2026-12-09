@@ -5,7 +5,9 @@
 // Identity: one four-way relation judgement over the candidate
 // facts with their representative reports fully described (relate.ts); a merge that is not obvious
 // from similarity is confirmed by a second vendor before it is written; a development attaches only
-// to the fact that started its story, so stories do not grow by chaining. Manual corrections
+// to the fact that started its story or the one most of its sources report (its launch, which a leak
+// or an early-dated listing may precede; a development that outgrows the launch leads the story
+// instead), never through any other fact, so stories do not grow by chaining. Manual corrections
 // (corrections.ts) are never overwritten; a revision keeps its membership unless an editor asks for a regroup or its
 // structure identifies it as composite. Composite material only mentions facts, never starts or
 // joins a fact/story and never supplies a root or bridge. When a
@@ -43,7 +45,7 @@ import { mergeFactInto, mergeStoryInto } from "./merge.ts";
 import { bestPerFact, candidateViews, similarSignalPosts, RECALL_DAYS, recallFacts, recallFactsByPosts, recallSelectedBackground, relatedPosts, type Recalled, type CardRow } from "./recall.ts";
 import {
   BATCH_SYSTEM, BATCH_PROMPT_VERSION, BatchSchema, PAIR_SYSTEM, PairSchema, RELATE_PROMPT_VERSION, SIGNAL_SYSTEM, SignalSchema, TIE_MIN_CONFIDENCE,
-  batchUser, completeDecisions, firmlyTied, pairUser, reportText, sameOccurrence, signalTarget, signalText, storyForDevelopment, verdictsByFact,
+  batchUser, completeDecisions, developmentAnchor, firmlyTied, pairUser, reportText, sameOccurrence, signalTarget, signalText, storyForDevelopment, verdictsByFact,
   type CandidateView, type ReadingContext, type Relation, type ReportView, type SelectionValue, type Verdict,
 } from "./relate.ts";
 
@@ -514,7 +516,7 @@ async function decide(articleId: string, opts: GroupOptions, revision: number, r
           factId = pick.factId;
           break;
         }
-        if (review.relation === "SAME_STORY" && pick.storyRoot) {
+        if (review.relation === "SAME_STORY" && developmentAnchor(pick)) {
           storyId = pick.storyId;
           break;
         }

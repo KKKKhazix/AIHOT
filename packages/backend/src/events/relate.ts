@@ -46,8 +46,14 @@ export interface CandidateView {
   factTitle: string;
   /** Reports already attached to the fact. */
   members: number;
-  /** The fact that started its story: developments attach only here (no chaining through developments). */
+  /** The fact that started its story: a development attaches here. */
   storyRoot: boolean;
+  /**
+   * The fact most sources of its story report (usually its launch): a development attaches here too, and
+   * through no other fact. A development that outgrows the launch takes this place, as it takes the
+   * lead on home.
+   */
+  storyMain: boolean;
   /** Recall similarity with the query (cosine of the two embeddings, or the lexical fallback's overlap). */
   score: number;
   report: ReportView;
@@ -158,9 +164,12 @@ export function sameOccurrence(cands: CandidateView[], verdicts: Map<number, Ver
     .sort((a, b) => (verdicts.get(b.factId)!.confidence - verdicts.get(a.factId)!.confidence) || (b.score - a.score));
 }
 
-/** The story a development joins: the most similar candidate that is its story's root occurrence. */
+/** A development attaches to its story through the fact the story started with or the one it is mostly about. */
+export const developmentAnchor = (c: CandidateView) => c.storyRoot || c.storyMain;
+
+/** The story a development joins: the most similar candidate that anchors its story. */
 export function storyForDevelopment(cands: CandidateView[], verdicts: Map<number, Verdict>): CandidateView | null {
-  return cands.filter((c) => c.storyRoot && verdicts.get(c.factId)?.relation === "SAME_STORY").sort((a, b) => b.score - a.score)[0] ?? null;
+  return cands.filter((c) => developmentAnchor(c) && verdicts.get(c.factId)?.relation === "SAME_STORY").sort((a, b) => b.score - a.score)[0] ?? null;
 }
 
 /** A discussion post counts for a fact it reports, or one it clearly reacts to. */

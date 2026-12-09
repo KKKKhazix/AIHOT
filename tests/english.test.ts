@@ -237,11 +237,20 @@ test("once the worker has run, English answers carry no Chinese the site wrote, 
   assert.equal(item.title, `${english(`甲公司发布新模型${T}`)} (named after the original)`);
   assert.equal(item.source.name, english(`测试媒体${T}`));
   assert.equal(item.hasTranslation, false);
+  assert.equal(item.thinEnglish, false, "EN-origin item is not a Chinese-origin stub");
+  assert.equal(item.enIndexable, true, "translated EN-origin item is EN-indexable");
+  assert.equal((await get(`/api/site/items/${site.a}`)).enIndexable, true, "ZH item detail reports enIndexable=true when EN counterpart is ready");
   const zhBody = await get(`/api/site/en/items/${site.zhBody}`);
   assert.deepEqual([zhBody.body, zhBody.outline], [null, []], "a body written in Chinese is not sent");
+  assert.equal(zhBody.thinEnglish, true, "body-stripped Chinese item sets thinEnglish=true");
+  assert.equal(zhBody.enIndexable, false, "body-stripped Chinese item sets enIndexable=false");
+  assert.equal((await get(`/api/site/items/${site.zhBody}`)).enIndexable, false, "ZH detail for Chinese-origin body sets enIndexable=false");
   assert.ok((await get(`/api/site/items/${site.zhBody}`)).body?.zh, "the Chinese page reads it");
+  const multiStory = await get(`/api/site/stories/${site.story}`);
+  assert.equal(multiStory.enIndexable, true, "translated multi-source story reports enIndexable=true");
   const single = await get(`/api/site/en/stories/${site.single}`);
   assert.equal(single.digest, english(site.digest), "an event without a search page of its own reads in English too");
+  assert.equal(single.enIndexable, false, "single-source story stays enIndexable=false");
   const weekly = await get("/api/site/en/reports/weekly/2099-W01");
   const named = (zh: string) => `${english(zh)} (named after the original)`;
   assert.equal(weekly.overview, `This week: 2 top stories. The most watched: ${named(`甲公司发布新模型${T}`)}; ${named(`丁公司发布智能体${T}`)}.`, "the composed overview is said in English");
@@ -250,7 +259,10 @@ test("once the worker has run, English answers carry no Chinese the site wrote, 
   const daily = await get("/api/site/en/reports/daily/2099-01-02");
   assert.equal(daily.sections[0].items[1].title, english("编辑前的旧标题"), "an issue's own frozen words are translated as they stand");
   assert.deepEqual(await get("/api/site/timeline"), chineseBefore, "Chinese answers never read the English");
-  assert.deepEqual(await get("/api/site/reports/weekly/2099-W01"), reportBefore);
+  const reportAfter = await get("/api/site/reports/weekly/2099-W01");
+  assert.equal(reportBefore.enIndexable, false, "untranslated report starts enIndexable=false");
+  assert.equal(reportAfter.enIndexable, true, "translated report flips to enIndexable=true");
+  assert.deepEqual({ ...reportAfter, enIndexable: reportBefore.enIndexable }, reportBefore);
 
   const releases = (await get("/api/site/changelog")).releases;
   const translated = (await get("/api/site/en/changelog")).releases;

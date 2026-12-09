@@ -18,6 +18,8 @@ export interface NavItem {
   covers?: string[];
   /** Shows the unread dot while the changelog has news. */
   changelog?: boolean;
+  /** Keep crawlers from wasting budget on utility/disallowed entries (e.g. /starred, /feedback). */
+  nofollow?: boolean;
 }
 
 /** A sidebar section; one without a title sits apart by a line (the last one: "更多" there would name the 更多 menu below it). */
@@ -33,7 +35,7 @@ const SECTIONS: Section[] = [
       { to: "/hot", label: L("热点榜", "Trending"), icon: IconFlame },
       { to: "/daily", label: L(withSubject("日报"), `${SITE.subject} Daily`), icon: IconDoc, covers: ["/weekly", "/monthly"] },
       { to: "/topics", label: L("主题", "Topics"), icon: IconGrid },
-      { to: "/starred", label: L("收藏", "Saved"), icon: IconBookmark },
+      { to: "/starred", label: L("收藏", "Saved"), icon: IconBookmark, nofollow: true },
     ],
   },
   {
@@ -42,7 +44,7 @@ const SECTIONS: Section[] = [
       { to: "/agent", label: L("Agent 接入", "For Agents"), icon: IconPlug },
       { to: "/about", label: L("关于", "About"), icon: IconHeart },
       { to: "/changelog", label: L("更新日志", "Changelog"), icon: IconSparkles, changelog: true },
-      { to: "/feedback", label: L("反馈", "Feedback"), icon: IconMessage },
+      { to: "/feedback", label: L("反馈", "Feedback"), icon: IconMessage, nofollow: true },
     ],
   },
 ];

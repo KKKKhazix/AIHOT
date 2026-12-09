@@ -41,6 +41,9 @@ test("scope matching covers both languages, feeds, pages, JSON and Agent Markdow
   }
   assert.equal(shouldEvictPath("/daily/2026-10-01", "leaderboard"), false);
   assert.equal(shouldEvictPath("/leaderboard", "reset:codex"), false);
+  for (const path of ["/", "/all", "/items/abc", "/daily/2026-10-01", "/api/v1/hot-topics", "/api/site/items/abc"]) {
+    assert.equal(shouldEvictPath(path, "media-revocations"), false, `media-revocations must not evict ${path}`);
+  }
 });
 
 test("cache keys preserve data selectors and distinguish strict query errors", () => {
@@ -130,6 +133,11 @@ test("narrow invalidation affects only matching active misses, whose followers s
   assert.equal((await unrelated).headers["cache-control"], "public, max-age=60");
   assert.equal((await app.inject("/daily/2026-10-01")).body, "1");
   assert.deepEqual([...calls.values()].sort(), [1, 2]);
+
+  // media-revocations must never evict OriginCache HTTP entries or trigger SSE page-cache wipes.
+  cache.invalidate("media-revocations");
+  assert.equal((await app.inject("/daily/2026-10-01")).body, "1");
+  assert.equal(calls.get("/daily/2026-10-01"), 1);
 });
 
 test("identity and 304 allocate no compressed bytes, each requested encoding is stored once", async (t) => {

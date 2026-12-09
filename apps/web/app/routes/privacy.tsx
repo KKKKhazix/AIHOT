@@ -11,7 +11,7 @@ export const handle: Screen = { tab: "me" };
 const PRIVACY = prepareCopy(copy);
 
 export function headers() {
-  return edgeTtl(1800);
+  return edgeTtl(86_400);
 }
 
 export function meta() {

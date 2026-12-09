@@ -10,7 +10,7 @@ import sharp, { type Sharp } from "sharp";
 import { config } from "../config.ts";
 import { guardedFetch, HttpStatusError, type GuardedResponse } from "../lib/http-fetch.ts";
 import { AVIF_MODE_SUFFIX } from "@aihot/contracts/site";
-import { IMAGE_WIDTHS } from "./renditions.ts";
+import { IMAGE_WIDTHS, AVIF_MODES } from "./renditions.ts";
 import { GIF_VIDEO_MODE, isGifUrl, X_VIDEO_MODE } from "./imgproxy.ts";
 import { isXVideoUrl } from "../lib/video-url.ts";
 import { luma, ssim } from "./similarity.ts";
@@ -75,6 +75,55 @@ export function setHotImageCacheLimit(maxBytes: number): void {
     hotImages.delete(key);
     hotImageBytes -= entry.body.length;
   }
+}
+
+const EVICTABLE_MODES = [
+  ...Object.keys(IMAGE_WIDTHS),
+  ...AVIF_MODES.map((m) => `${m}${AVIF_MODE_SUFFIX}`),
+  GIF_VIDEO_MODE,
+  X_VIDEO_MODE,
+];
+
+/** Drops in-memory cached images and originals (e.g. when another process revokes media). */
+export function clearHotMediaCaches(): void {
+  hotImages.clear();
+  hotImageBytes = 0;
+  recentOriginals.clear();
+  originalBytes = 0;
+}
+
+/** Evicts every cached rendition on disk and in memory for revoked upstream media URLs. */
+export async function evictCachedMedia(urls: Iterable<string>): Promise<void> {
+  const unique = [...new Set(urls)];
+  if (unique.length === 0) return;
+  const urlSet = new Set(unique);
+  for (const [key, orig] of recentOriginals) {
+    const sep = key.indexOf("|");
+    if (sep >= 0 && urlSet.has(key.slice(sep + 1))) {
+      originalBytes -= orig.value.body.length;
+      recentOriginals.delete(key);
+    }
+  }
+  for (const key of failures.keys()) {
+    const sep = key.indexOf("|");
+    if (sep >= 0 && urlSet.has(key.slice(sep + 1))) failures.delete(key);
+  }
+  const deletions: Promise<void>[] = [];
+  for (const url of unique) {
+    for (const mode of EVICTABLE_MODES) {
+      const key = `${mode}|${url}`;
+      const hot = hotImages.get(key);
+      if (hot) {
+        hotImageBytes -= hot.body.length;
+        hotImages.delete(key);
+      }
+      const file = cacheFile(url, mode);
+      for (const suffix of ["", ".type", ".etag", ".prepared"]) {
+        deletions.push(rm(`${file}${suffix}`, { force: true }).catch(() => {}));
+      }
+    }
+  }
+  await Promise.all(deletions);
 }
 
 function rememberHotImage(key: string, entry: HotImageEntry): void {

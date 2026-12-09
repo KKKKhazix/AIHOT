@@ -1,5 +1,5 @@
 import { REPORTS, SEO_TITLES, SITE } from "@aihot/site";
-import { ENGLISH } from "@aihot/contracts/english";
+import { ENGLISH, needsEnglish } from "@aihot/contracts/english";
 import { TOPIC_GROUP_EN } from "@aihot/industry/english";
 import { topicDefinition, topicName } from "@aihot/contracts/taxonomy";
 import { data, redirect, useLoaderData, useNavigation } from "react-router";
@@ -63,9 +63,26 @@ function description(data: TopicPage, parts: Part[], locale: Locale): string {
   const { topic } = data;
   const t = translator(locale);
   let text = topicDefinition(topic.slug, topic.definition, locale);
-  const news = parts.flatMap((p) => p.news(p.data)).slice(0, 2).map((title) => title.replace(/[。.]$/u, "")).join(t("；", "; "));
-  // The headlines are Chinese: English says only when the topic last changed.
-  if (news && topic.latest) text = t(`${monthDay(beijingDate(topic.latest.at))}更新：${news}。${topic.definition}`, `Updated ${monthDay(beijingDate(topic.latest.at), Date.now(), "en")}. ${text}`);
+  const partHeadlines = parts.flatMap((p) => p.news(p.data));
+  const enHeadlines = locale === "en"
+    ? [...new Set([...partHeadlines, ...data.items.map((item) => item.title)])]
+      .map((title) => title.trim().replace(/[。.]$/u, ""))
+      .filter((title) => title && !needsEnglish(title))
+      .slice(0, 2)
+    : [];
+  const news = locale === "zh"
+    ? partHeadlines.slice(0, 2).map((title) => title.replace(/[。.]$/u, "")).join(t("；", "; "))
+    : enHeadlines.join("; ");
+  if (news && topic.latest) {
+    text = t(
+      `${monthDay(beijingDate(topic.latest.at))}更新：${news}。${topic.definition}`,
+      `Updated ${monthDay(beijingDate(topic.latest.at), Date.now(), "en")}: ${news}. ${text}`,
+    );
+  } else if (locale === "en" && news) {
+    text = `${news}. ${text}`;
+  } else if (locale === "en" && partHeadlines.length && topic.latest) {
+    text = `Updated ${monthDay(beijingDate(topic.latest.at), Date.now(), "en")}. ${text}`;
+  }
   return text.length > 150 ? `${text.slice(0, 149)}…` : text;
 }
 

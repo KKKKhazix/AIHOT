@@ -37,7 +37,7 @@ export function meta({ location }: Route.MetaArgs) {
  * "我的", the phone's last tab (the address stays /more): this browser's bookmarks and appearance first,
  * then the tools, then the site's own pages.
  */
-type Row = { to: string; label: Text; icon: ReactNode; detail?: ReactNode };
+type Row = { to: string; label: Text; icon: ReactNode; detail?: ReactNode; nofollow?: boolean };
 
 /** Whether a row shows on a page in this language: an English page leaves out rows to pages without an English edition. */
 const shown = (row: Row, locale: Locale) => locale === "zh" || hasEnglish(row.to.split(/[?#]/)[0]!);
@@ -67,7 +67,7 @@ function RowLink({ row, dot = false }: { row: Row; dot?: boolean }) {
   if (!shown(row, locale)) return null;
   return (
     <li>
-      <Link viewTransition to={row.to} className="flex min-h-[52px] items-center gap-3 px-4 text-ui-body-lg font-medium text-ink transition-colors active:bg-bg-sunk lg:hover:bg-bg-sunk">
+      <Link viewTransition to={row.to} rel={row.nofollow ? "nofollow" : undefined} className="flex min-h-[52px] items-center gap-3 px-4 text-ui-body-lg font-medium text-ink transition-colors active:bg-bg-sunk lg:hover:bg-bg-sunk">
         <span className="text-ink-3">{row.icon}</span>
         <span className="flex flex-1 items-center gap-2">
           {t(row.label)}
@@ -96,7 +96,7 @@ export default function MorePage() {
       <div className="wide:grid wide:grid-cols-2 wide:items-start wide:gap-x-4 2xl:grid-cols-3">
         <Group>
           {Account && <Account place="me" />}
-          <RowLink row={{ to: "/starred", label: L("收藏", "Saved"), icon: <IconBookmark size={20} />, detail: here && starred.length > 0 ? <span className="num">{starred.length}</span> : undefined }} />
+          <RowLink row={{ to: "/starred", label: L("收藏", "Saved"), icon: <IconBookmark size={20} />, detail: here && starred.length > 0 ? <span className="num">{starred.length}</span> : undefined, nofollow: true }} />
           <li className="flex min-h-[56px] items-center gap-3 px-4 text-ui-body-lg font-medium text-ink">
             <span className="text-ink-3">
               <IconMoon size={20} />
@@ -127,7 +127,7 @@ export default function MorePage() {
         <Group title={t("关于", "About")}>
           <RowLink row={{ to: "/about", label: L(`关于 ${SITE.name}`, `About ${SITE.name}`), icon: <IconHeart size={20} /> }} />
           <RowLink row={{ to: "/changelog", label: L("更新日志", "Changelog"), icon: <IconSparkles size={20} /> }} dot={changelogDot} />
-          <RowLink row={{ to: "/feedback", label: L("反馈", "Feedback"), icon: <IconMessage size={20} /> }} />
+          <RowLink row={{ to: "/feedback", label: L("反馈", "Feedback"), icon: <IconMessage size={20} />, nofollow: true }} />
         </Group>
       </div>
       <div className="mt-6 flex flex-wrap justify-center gap-x-4 gap-y-1 text-ui-caption leading-[2] text-ink-4">

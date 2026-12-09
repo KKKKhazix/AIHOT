@@ -1,5 +1,5 @@
 import { redirect, useLoaderData } from "react-router";
-import { SITE } from "@aihot/site";
+import { SITE, subjectAfter } from "@aihot/site";
 import type { Route } from "./+types/home";
 import type { TimelineResponse } from "@aihot/contracts/site";
 import { displayTagIn } from "@aihot/contracts/taxonomy";
@@ -36,7 +36,14 @@ export function meta({ loaderData, location }: Route.MetaArgs) {
   const path = listPath("/", loaderData ? filterParams(loaderData.filters) : {});
   const titles = loaderData?.data.cards.map((c) => c.item.title) ?? [];
   const jsonLd = path === "/" ? [...siteLd(locale), itemListLd("/", t("精选", "Top Picks"), titles, locale)] : undefined;
-  const tags = pageMeta({ locale, path, noindex: hasFeedFilters(loaderData?.filters), jsonLd });
+  const tags = pageMeta({
+    locale,
+    path,
+    markdown: path === "/" ? "/api/v1/agent/latest" : undefined,
+    markdownEn: path === "/" ? "/api/v1/agent/latest?lang=en" : undefined,
+    noindex: hasFeedFilters(loaderData?.filters),
+    jsonLd,
+  });
   // Webmaster platforms look for their verification tag on the (Chinese) home page only.
   if (path !== "/" || locale === "en") return tags;
   return [...tags, ...Object.entries(SITE.siteVerification).map(([name, content]) => ({ name, content }))];
@@ -54,7 +61,9 @@ export default function Home() {
       <ActiveFilters base="/" category={filters.category} channel={filters.channel} tag={filters.tag} />
       <div className="lg:flex lg:items-center lg:gap-1.5">
         <h1 className="sr-only lg:not-sr-only lg:text-ui-heading-lg lg:font-semibold lg:leading-[1.3] lg:text-ink">
-          {shownTag ? `#${shownTag}` : t("精选", "Top Picks")}
+          {shownTag
+            ? `#${shownTag}`
+            : t(subjectAfter("今日", "资讯精选"), SITE.subject ? `Today's Top ${SITE.subject} News` : "Today's Top News")}
         </h1>
         {filters.tag && <TagClear base="/" tag={filters.tag} />}
       </div>

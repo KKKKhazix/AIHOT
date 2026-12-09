@@ -182,9 +182,9 @@ export function attachOriginCache(app: FastifyInstance, opts: OriginCacheOptions
 
   function invalidate(scope: string): void {
     const normalized = scope || "all";
-    store.invalidate(normalized);
+    if (normalized !== "media-revocations") store.invalidate(normalized);
     dispatchLocalCacheInvalidation(normalized);
-    broadcastRaw(`data: ${normalized}\n\n`);
+    if (normalized !== "media-revocations") broadcastRaw(`data: ${normalized}\n\n`);
   }
 
   function closeSseClients(): void {

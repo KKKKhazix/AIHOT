@@ -27,7 +27,7 @@ export async function loader({ request }: { request: Request }) {
     apiGet<SiteContact>("/api/site/contact", { signal: request.signal }).catch(() => null),
     apiGet<SiteStats>(apiIn("/stats", localeOf(pagePathname(request))), { signal: request.signal }).catch(() => null),
   ]);
-  return cachedPage(contact && stats ? 1800 : 60, { contact, stats });
+  return cachedPage(contact && stats ? 86_400 : 60, { contact, stats });
 }
 
 export function meta({ location }: Route.MetaArgs) {

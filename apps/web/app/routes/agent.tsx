@@ -5,7 +5,8 @@ import type { Route } from "./+types/agent";
 import { PUBLIC_INTERFACE_VERSION } from "@aihot/contracts/http-policy";
 import { SEO_TITLES, SITE, withSubject } from "@aihot/site";
 import { ENGLISH } from "@aihot/contracts/english";
-import { apiGet, cachedPage } from "../lib/api.server";
+import { cachedPage } from "../lib/api.server";
+import { isCrawlerUserAgent } from "../lib/hydration";
 import { pageReuse } from "../lib/page-reuse";
 import { breadcrumbLd, listPath, pageMeta, siteUrl } from "../lib/seo";
 import { IconArrowUpRight, IconCode, IconPlug, IconRss } from "../components/icons";
@@ -60,11 +61,8 @@ const BANNERS = AGENT_PARTS.flatMap((p) => (p.Banner ? [p.Banner] : []));
 /** The tag's value: a hook, called on every render. */
 const useTag = TAG?.useValue ?? (() => null);
 
-export async function loader({ request }: Route.LoaderArgs) {
-  // Only whether the api answers, within three seconds.
-  const healthy = await apiGet("/api/health", { signal: AbortSignal.any([request.signal, AbortSignal.timeout(3000)]) }).then(() => true, () => false);
-  return cachedPage(healthy ? 1800 : 60, {
-    healthy,
+export function loader() {
+  return cachedPage(86_400, {
     // The examples show the configured public address, the same on the server and in the browser.
     base: siteUrl(),
   });
@@ -136,6 +134,8 @@ export function meta({ location }: Route.MetaArgs) {
     title: copy.title,
     description: copy.description,
     path,
+    markdown: "/api/v1/agent",
+    markdownEn: "/api/v1/agent?lang=en",
     image: "/og/pages/agent.png",
     jsonLd: breadcrumbLd([
       { name: SITE.name, path: "/" },
@@ -146,7 +146,24 @@ export function meta({ location }: Route.MetaArgs) {
 }
 
 export default function AgentPage() {
-  const { healthy, base } = useLoaderData<typeof loader>();
+  const { base } = useLoaderData<typeof loader>();
+  const [healthy, setHealthy] = useState(true);
+  useEffect(() => {
+    if (isCrawlerUserAgent()) return;
+    const controller = new AbortController();
+    let timedOut = false;
+    let unmounted = false;
+    const timer = setTimeout(() => { timedOut = true; controller.abort(); }, 3000);
+    fetch("/api/health", { signal: controller.signal })
+      .then((res) => { if (!unmounted) setHealthy(res.ok); })
+      .catch(() => { if (!unmounted && (timedOut || !controller.signal.aborted)) setHealthy(false); })
+      .finally(() => clearTimeout(timer));
+    return () => {
+      unmounted = true;
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, []);
   const [params] = useSearchParams();
   const navigate = useNavigate();
   const t = useT();

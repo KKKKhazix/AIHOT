@@ -144,6 +144,7 @@ const OWNERS: Record<string, string> = {
   selectbench_runs: "admin/selectbench.ts", selectbench_results: "admin/selectbench.ts",
   audit_log: "audit.ts",
   feedback_submission_state: "operations/feedback.ts",
+  media_revocations: "media/revocations.ts",
 };
 
 // Engine settings keys that belong to one owner; callers read and write them through that owner's functions.

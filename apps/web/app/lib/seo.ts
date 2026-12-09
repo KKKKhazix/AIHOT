@@ -38,12 +38,16 @@ export interface PageMetaInput {
   rawTitle?: boolean;
   description?: string | null;
   path: string;
-  /** Optional in-site Markdown representation for machine readers. */
+  /** Optional in-site Markdown representation for machine readers (Chinese edition). */
   markdown?: string;
+  /** Optional in-site Markdown representation for the English edition (only when an EN endpoint exists). */
+  markdownEn?: string;
   image?: string | null;
   noindex?: boolean;
   /** Only Google is asked not to index the page; other engines index it unless `noindex`. */
   googleNoindex?: boolean;
+  /** Whether the English edition is indexable; `false` suppresses `hreflang` on both editions for reciprocity. */
+  enIndexable?: boolean;
   nofollow?: boolean;
   type?: "website" | "article";
   jsonLd?: Record<string, unknown> | Array<Record<string, unknown>>;
@@ -137,14 +141,15 @@ export function pageMeta(input: PageMetaInput): MetaDescriptor[] {
     { name: "twitter:description", content: description },
     { name: "twitter:image", content: image },
   ];
-  // The Markdown versions are the Chinese pages'.
-  if (input.markdown && input.locale === "zh") tags.push({ tagName: "link", rel: "alternate", type: "text/markdown", href: `${base}${input.markdown}` });
+  const markdownHref = input.locale === "en" ? input.markdownEn : input.markdown;
+  if (markdownHref) tags.push({ tagName: "link", rel: "alternate", type: "text/markdown", href: `${base}${markdownHref}` });
   // An English page whose own title is still Chinese (its words not translated yet) stays out of search until they are.
   const noindex = input.noindex || waitingForTitle(input.locale, input.title);
   if (noindex) tags.push({ name: "robots", content: input.nofollow ? "noindex, nofollow" : "noindex, follow" });
   else {
-    // A page in both languages names both, the Chinese as the default, so search engines show readers their own.
-    if (ENGLISH && hasEnglish(input.path.split(/[?#]/)[0]!)) {
+    // Strict hreflang reciprocity: emit alternate language links only when both editions are indexable
+    // (never when this page is noindex/googleNoindex, and never when the English counterpart is not indexable).
+    if (ENGLISH && !input.googleNoindex && input.enIndexable !== false && hasEnglish(input.path.split(/[?#]/)[0]!)) {
       const zh = address(input.path, "zh");
       tags.push(
         { tagName: "link", rel: "alternate", hrefLang: SITE.locale, href: zh },
@@ -397,6 +402,33 @@ export function reportLd(r: ReportDetail, path: string, description: string, loc
   });
 }
 
+/** The latest-issue hub (`/daily`, `/weekly`, `/monthly`): a CollectionPage pointing at the dated issue canonical. */
+export function reportHubLd(r: ReportDetail, hubPath: string, title: string, description: string, locale: Locale) {
+  const base = siteUrl();
+  const url = address(hubPath, locale);
+  const issueUrl = address(`/${r.kind}/${r.key}`, locale);
+  return {
+    "@context": "https://schema.org",
+    "@type": "CollectionPage",
+    "@id": `${url}#collection`,
+    url,
+    name: title,
+    description,
+    inLanguage: inLanguage(locale),
+    isPartOf: websiteRef(locale),
+    image: `${base}${ogPath(`/og/reports/${r.kind}/${r.key}.png`, locale)}`,
+    publisher: siteOrganization(),
+    dateModified: r.generatedAt,
+    mainEntity: {
+      "@type": "NewsArticle",
+      "@id": `${issueUrl}#article`,
+      url: issueUrl,
+      headline: reportTitle(r, locale),
+      datePublished: r.generatedAt,
+    },
+  };
+}
+
 /** The event page collects public reports; their publication times do not date the page itself. */
 export function storyLd(story: StoryDetail, locale: Locale) {
   const base = siteUrl();
@@ -431,20 +463,22 @@ export function storyLd(story: StoryDetail, locale: Locale) {
 }
 
 /**
- * An indexable event page with a site-authored digest also carries a NewsArticle node, dated by the
- * digest's own time (never a third-party report's publication time).
+ * An indexable event page with a site-authored digest or summary also carries a NewsArticle node,
+ * dated by its digest time (or latest coverage time when no digest timestamp exists yet).
  */
 export function storyArticleLd(story: StoryDetail, locale: Locale) {
-  if (story.sourceCount < STORY_INDEX_MIN_SOURCES || !story.digest || !story.digestUpdatedAt) return null;
+  const description = story.digest?.trim() || story.summary?.trim();
+  const publishedAt = story.digestUpdatedAt ?? story.latestAt;
+  if (story.sourceCount < STORY_INDEX_MIN_SOURCES || !description || !publishedAt) return null;
   const updated = [story.latestAt, story.digestUpdatedAt]
     .filter((at): at is string => !!at).sort((a, b) => Date.parse(b) - Date.parse(a))[0];
   return articleLd({
     locale,
     path: `/story/${story.publicId}`,
     headline: story.title,
-    description: story.digest,
-    publishedAt: story.digestUpdatedAt,
-    modifiedAt: updated && updated !== story.digestUpdatedAt ? updated : undefined,
+    description,
+    publishedAt,
+    modifiedAt: updated && updated !== publishedAt ? updated : undefined,
     image: `/og/stories/${story.publicId}.png`,
     section: story.topics.map((t) => topicName(t.slug, t.name, locale)),
   });

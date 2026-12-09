@@ -30,3 +30,13 @@ export function useHydratedFlag() {
     hydrated = true;
   }, []);
 }
+
+const CRAWLER_UA = /\b(?:Googlebot|Bingbot|Baiduspider|YisouSpider|Sogou|360Spider|YandexBot|Applebot|DuckDuckBot|OAI-SearchBot|PerplexityBot|Claude-SearchBot|GPTBot|ClaudeBot|Bytespider|PetalBot)\b/i;
+
+/**
+ * True when running inside a known search or AI crawler user-agent. Used only to skip post-hydration
+ * scroll fetches and floating prompt bars without changing main visible content.
+ */
+export function isCrawlerUserAgent(): boolean {
+  return typeof navigator !== "undefined" && CRAWLER_UA.test(navigator.userAgent);
+}

@@ -143,6 +143,7 @@ const TOPIC_PATH = /^\/(?:en\/)?topics(?:\/|\.data|$)|^\/api\/site\/(?:en\/)?top
  */
 export function shouldEvictPath(pathname: string, scope: string): boolean {
   if (!scope || scope === "all") return true;
+  if (scope === "media-revocations") return false;
   const path = canonicalCachePath(pathname);
   if (scope === "lists") {
     return LIST_AND_STORY_PATH.test(path) || LIST_AND_STORY_API.test(path);

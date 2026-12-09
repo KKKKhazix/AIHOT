@@ -55,8 +55,8 @@ function Masthead({ report, index, quiet }: { report: ReportDetail; index: Repor
               {/* What the issue is searched by, as its title says, with its full date. */}
               {t(SEO_TITLES.latestReport(report.kind, dateLine(report.kind, report.key)), (ENGLISH?.seoTitles ?? SEO_TITLES).latestReport(report.kind, dateLine(report.kind, report.key, locale)))}
             </span>
-            <Nameplate which={report.kind} className="block h-[44px] w-auto @[520px]:h-[58px] @[880px]:h-[74px] @[1040px]:h-[84px]" />
           </h1>
+          <Nameplate which={report.kind} className="block h-[44px] w-auto @[520px]:h-[58px] @[880px]:h-[74px] @[1040px]:h-[84px]" />
           <p className={`mt-3 text-ui-caption-md ${t("tracking-[0.36em]", "uppercase tracking-[0.08em]")} text-ink-4 @[880px]:mt-4 @[880px]:text-ui-caption-lg`}>{t(REPORTS.imprint, ENGLISH?.reports.imprint ?? REPORTS.imprint)}</p>
           {windowLabel && <p className="num mt-1.5 text-ui-caption text-ink-4">{windowLabel}</p>}
         </div>

@@ -13,7 +13,7 @@ import { EDITION_WHEN, REPORTS, SITE, subjectAfter } from "@aihot/site";
 import { config } from "../config.ts";
 import { sql } from "../db.ts";
 import { escapeXml } from "../lib/text.ts";
-import { proxyBodyImages } from "../media/imgproxy.ts";
+import { LONGEST_CACHE_SECONDS, proxyBodyImages } from "../media/imgproxy.ts";
 import { withCover, type Cover } from "../content/cover.ts";
 import { feedIssues, type FeedIssue } from "./reports.ts";
 import { textToHtml } from "../content/sanitize.ts";
@@ -126,8 +126,8 @@ type FeedRow = Pick<ItemRow, "id" | "title" | "summary" | "url" | "category" | "
     syndicate: boolean; body_text: string | null; body_html: string | null; cover: Cover | null; tr_html: string | null; tr_complete: boolean | null;
   }>;
 
-/** Readers keep feed items for days: body images in full RSS are signed for a week, not a day. */
-const FEED_IMAGE_SECONDS = 7 * 86400;
+/** Align full RSS body image signatures with the 30-day web window so RSS and web share one edge cache entry. */
+const FEED_IMAGE_SECONDS = LONGEST_CACHE_SECONDS;
 
 /**
  * The body a full feed carries, in Chinese when the page has it: an X post's translation (with the post

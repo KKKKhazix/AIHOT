@@ -54,6 +54,8 @@ export function meta({ loaderData, location }: Route.MetaArgs) {
       `${lead && `${lead} `}The 10 most-discussed ${SITE.subject} stories of the last 48 hours, with their heat, trend and who is covering them.`,
     ),
     path: "/hot",
+    markdown: "/api/v1/agent/hot",
+    markdownEn: "/api/v1/agent/hot?lang=en",
     image: "/og/pages/hot.png",
     jsonLd: [
       ...(entries.length ? [archiveLd("/hot", title, entries.map((e) => ({ path: `/story/${e.story.publicId}`, name: e.story.title })), locale)] : []),

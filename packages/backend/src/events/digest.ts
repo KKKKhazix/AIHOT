@@ -5,7 +5,7 @@ import { modelRoute } from "../editorial/models.ts";
 import { invalidateEnglishIdleMark } from "../editorial/english.ts";
 import { beijingDate, beijingTime } from "@aihot/contracts/time";
 import { sql } from "../db.ts";
-import { editorialPolicy } from "../modules.ts";
+import { editorialPolicy, emit } from "../modules.ts";
 import { chatJson } from "../providers/llm.ts";
 import { completeReceipt } from "../providers/receipts.ts";
 import { publicSourceName } from "../publication/rules.ts";
@@ -254,13 +254,17 @@ export function buildStoryDigestInput(story: { title: string; digest: string | n
  * only when its reports change.
  */
 export async function composeStoryDigest(storyId: number, opts: { rewrite?: boolean } = {}): Promise<{ updated: boolean; version?: number }> {
-  const [story] = await sql<{ id: number; title: string; digest: string | null; digest_version: number | null; version: number; origin: string }[]>`
-    SELECT id, title, digest, digest_version, version, origin FROM stories WHERE id = ${storyId} AND merged_into IS NULL`;
+  const [story] = await sql<{ id: number; public_id: string; title: string; digest: string | null; digest_version: number | null; version: number; origin: string }[]>`
+    SELECT id, public_id::text, title, digest, digest_version, version, origin FROM stories WHERE id = ${storyId} AND merged_into IS NULL`;
   if (!story) return { updated: false };
   const allReports = await digestReports(sql, [storyId]);
   if (allReports.length === 0) {
-    const cleared = await sql`UPDATE stories SET digest = NULL, digest_updated_at = NULL, digest_version = NULL, updated_at = now()
-      WHERE id = ${storyId} AND version = ${story.version} AND merged_into IS NULL AND digest IS NOT NULL`;
+    const cleared = await sql.begin(async (tx) => {
+      const res = await tx`UPDATE stories SET digest = NULL, digest_updated_at = NULL, digest_version = NULL, updated_at = now()
+        WHERE id = ${storyId} AND version = ${story.version} AND merged_into IS NULL AND digest IS NOT NULL`;
+      if (res.count) await emit("storyChanged", { publicIds: [story.public_id], reason: `story digest cleared: ${story.public_id}` }, tx);
+      return res;
+    });
     if (cleared.count) invalidateEnglishIdleMark();
     return { updated: cleared.count > 0 };
   }
@@ -326,6 +330,7 @@ export async function composeStoryDigest(storyId: number, opts: { rewrite?: bool
                version = ${version}, updated_at = now()
              WHERE id = ${storyId}`;
     for (const rid of new Set(allReceipts)) await completeReceipt(tx, rid);
+    await emit("storyChanged", { publicIds: [story.public_id], reason: `story digest updated: ${story.public_id}` }, tx);
     return true;
   });
   if (updated) invalidateEnglishIdleMark();

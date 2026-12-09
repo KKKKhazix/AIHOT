@@ -9,6 +9,7 @@ import { DEPLOYMENT } from "@aihot/site";
 import { assertProductionSecrets, config } from "@aihot/backend/config";
 import { closeDb, setDbSessionTimeouts, sql } from "@aihot/backend/db";
 import { stopBoss } from "@aihot/backend/jobs/queue";
+import { dispatchLocalCacheInvalidation, listenPublicCache } from "@aihot/backend/lib/cache-notify";
 import { errorSignature, logError } from "@aihot/backend/lib/log-error";
 import { installModules, notifyServerError, serverModules, stopModules } from "@aihot/backend/modules";
 import { SERVER_MODULES } from "@aihot/site/modules/server";
@@ -148,6 +149,16 @@ if (import.meta.main) {
     ...DEPLOYMENT.requiredSecrets,
   ]);
   const app = await buildMediaApp();
+  const stopCacheListen = await listenPublicCache(
+    (scope) => dispatchLocalCacheInvalidation(scope),
+    {
+      onConnect: () => dispatchLocalCacheInvalidation("media-revocations"),
+      onDisconnect: () => dispatchLocalCacheInvalidation("media-revocations"),
+    },
+  ).catch((error) => {
+    app.log.warn({ err: error }, "media cache LISTEN unavailable; checking revocations directly against DB");
+    return null;
+  });
   await app.listen({ port: config.apiPort, host: process.env.API_HOST || "127.0.0.1" });
 
   process.on("unhandledRejection", (reason) => {
@@ -159,6 +170,7 @@ if (import.meta.main) {
     if (stopping) return;
     stopping = true;
     setTimeout(() => process.exit(1), 10_000).unref();
+    await stopCacheListen?.();
     await app.close();
     await stopModules();
     await stopBoss();

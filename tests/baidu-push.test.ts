@@ -206,6 +206,27 @@ test('the report goes first, then pages that answer lasting searches, then stori
   assert.ok(at('/items/baidu-older') < at('/about-new'), 'any other page last');
 });
 
+test('root hub routes (/daily, /leaderboard, /free-tokens, /codex-reset, /topics) keep top priority without trailing slash', async () => {
+  const { requests } = baidu(100);
+  let dynamic: string[] = [];
+  pages(() => dynamic);
+  await submitBaiduPush(DAY1);
+  // Simulate newly discovered hub pages alongside an item and a generic page.
+  await sql`UPDATE discovery_push_state SET value = jsonb_set(value, '{known}', (
+    SELECT jsonb_agg(v) FROM jsonb_array_elements_text(value->'known') v WHERE v NOT IN ('/daily', '/topics')
+  )) WHERE key = 'baidu-push.state'`;
+  dynamic = ['/about-misc', '/items/baidu-hub-item', '/codex-reset', '/free-tokens', '/leaderboard'];
+  await submitBaiduPush(DAY1_LATER);
+  const sent = requests.flat().map(url => new URL(url).pathname);
+  const at = (path: string) => sent.indexOf(path);
+  assert.ok(at('/daily') >= 0 && at('/daily') < at('/leaderboard'), '/daily ranks ahead of /leaderboard');
+  for (const hub of ['/leaderboard', '/free-tokens', '/codex-reset']) {
+    assert.ok(at(hub) > at('/daily') && at(hub) < at('/topics'), `${hub} ranks ahead of /topics and items`);
+  }
+  assert.ok(at('/topics') < at('/items/baidu-hub-item'), '/topics ranks ahead of single items');
+  assert.ok(at('/items/baidu-hub-item') < at('/about-misc'), 'single items rank ahead of fallback pages');
+});
+
 test('legacy Baidu state supplies the inventory and quota until the next acknowledged push', async () => {
   let paths = ['/p/legacy'];
   pages(() => paths);

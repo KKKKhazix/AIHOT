@@ -24,6 +24,7 @@ const PROBLEM_TITLES: Record<number, string> = {
   404: "Not found",
   405: "Method not allowed",
   409: "Conflict",
+  410: "Gone",
   429: "Too many requests",
   500: "Internal error",
   503: "Temporarily unavailable",

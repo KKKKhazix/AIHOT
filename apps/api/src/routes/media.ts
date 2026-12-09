@@ -5,9 +5,10 @@
 import type { FastifyInstance } from "fastify";
 import { createHash } from "node:crypto";
 import { enqueue, QUEUES } from "@aihot/backend/jobs/queue";
-import { type PreparedImage, cachedGifVideo, failureSeconds, ImageBudgetExceeded, preparedImageEtag, produceAvif, produceImage } from "@aihot/backend/media/images";
+import { type PreparedImage, cachedGifVideo, evictCachedMedia, failureSeconds, ImageBudgetExceeded, preparedImageEtag, produceAvif, produceImage } from "@aihot/backend/media/images";
 import { AVIF_MODE_SUFFIX } from "@aihot/contracts/site";
 import { GIF_VIDEO_MODE, LONGEST_CACHE_SECONDS, X_VIDEO_MODE, verifyProxyRequest } from "@aihot/backend/media/imgproxy";
+import { isMediaRevoked } from "@aihot/backend/media/revocations";
 import { etagMatches, looseQuery, QueryError } from "../http/respond.ts";
 
 function imageCacheControl(exp: string, limit: number): string {
@@ -39,6 +40,12 @@ export function registerMedia(app: FastifyInstance) {
         .header("X-Img-Proxy-Sig", verdict.reason === "expired" ? "expired" : "invalid")
         .type("text/plain; charset=utf-8").send(malformed ? "invalid query\n" : "forbidden\n");
     }
+    if (await isMediaRevoked(verdict.url)) {
+      return reply.code(410)
+        .header("Cache-Control", "no-store")
+        .header("X-Img-Proxy-Sig", "revoked")
+        .type("text/plain; charset=utf-8").send("gone\n");
+    }
     reply.header("X-Img-Proxy-Sig", "valid");
     try {
       const video = verdict.mode === GIF_VIDEO_MODE;
@@ -60,6 +67,15 @@ export function registerMedia(app: FastifyInstance) {
         } catch (error) {
           req.log.warn({ err: error }, "img-proxy preparation enqueue failed");
         }
+      }
+      // Re-check revocation after all async work (download, transcode, queue enqueue) so an in-flight
+      // request that raced with a withdrawal never emits a cacheable 200/304 or leaves a rendition on disk.
+      if (await isMediaRevoked(verdict.url)) {
+        await evictCachedMedia([verdict.url]);
+        return reply.code(410)
+          .header("Cache-Control", "no-store")
+          .header("X-Img-Proxy-Sig", "revoked")
+          .type("text/plain; charset=utf-8").send("gone\n");
       }
       // A validator describes the actual representation, including a GIF replaced by prepared WebP.
       // It is deliberately checked after signature verification and image preparation.

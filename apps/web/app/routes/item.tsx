@@ -27,6 +27,7 @@ import { StoryFollowups } from "../features/item/StoryFollowups";
 import { MediaGallery } from "../features/item/MediaGallery";
 import { QuotedPost } from "../features/item/QuotedPost";
 import { ArticleBody } from "../features/item/ArticleBody";
+import { resolveArticleBody } from "../features/item/ssr-body";
 import { MentionText } from "../components/ui/MentionText";
 import { ActionsSheet, inWeChat, ReaderToolbar, type ActionRow } from "../features/item/ReaderTools";
 import { ItemGone, ItemPreview, ReadingProgress, shareOrCopy, sharesBySheet, Toast, useToast } from "../features/item/ItemChrome";
@@ -52,6 +53,16 @@ export function loader({ params, request, pattern }: Route.LoaderArgs) {
 type Loaded = { item: SiteItemDetail; followups: StoryFollowupsResponse | null };
 type Preview = { item: null; preview: FeedItemSummary; detail: Promise<Loaded> };
 
+/** Capture SSR-rendered body HTML from the DOM before hydration effects mutate code blocks, preserving back-nav reuse. */
+function hydrateBody<T extends Loaded>(loaded: T): T {
+  const html = resolveArticleBody(loaded.item);
+  if (html && loaded.item.body) {
+    if (loaded.item.bodyLanguage === "zh" && !loaded.item.body.zh) loaded.item.body.zh = html;
+    else if (loaded.item.bodyLanguage === "original" && !loaded.item.body.original) loaded.item.body.original = html;
+  }
+  return loaded;
+}
+
 /**
  * Phones: an article tapped in a list opens at once with what the card showed (title, summary, reason),
  * while its full text loads. Opened any other way, or on desktop, the page waits for its data as usual.
@@ -61,8 +72,8 @@ export const { shouldRevalidate } = reuse;
 export async function clientLoader(args: ClientLoaderFunctionArgs) {
   const { params } = args;
   const preview = isPhone() && params.id && !args.pattern.endsWith("/original") ? takePreview(params.id) : null;
-  if (!preview) return reuse.clientLoader(args);
-  return { item: null, preview, detail: reuse.clientLoader(args) } satisfies Preview;
+  if (!preview) return hydrateBody(await reuse.clientLoader(args));
+  return { item: null, preview, detail: reuse.clientLoader(args).then(hydrateBody) } satisfies Preview;
 }
 clientLoader.hydrate = true as const;
 
@@ -72,16 +83,20 @@ export function meta({ loaderData, location }: Route.MetaArgs) {
   if (!loaderData) return [{ title: titled(t("内容不存在", "Article not found")) }, { name: "robots", content: "noindex" }];
   const { item } = loaderData;
   if (!item) return [{ title: titled(loaderData.preview.title) }];
+  const thinEnglish = locale === "en" && item.thinEnglish === true;
+  const enNotReady = locale === "en" && item.enIndexable === false;
   const section = [...new Set([...(item.category ? [categoryLabel(item.category, locale)] : []), ...item.topics.map((topic) => topicName(topic.slug, topic.name, locale))])];
   return pageMeta({
     locale,
     title: item.title,
     description: item.summary ?? undefined,
     path: `/items/${item.id}`,
+    markdown: item.markdownAvailable ? `/items/${item.id}/markdown` : undefined,
     image: `/og/items/${item.id}.png`,
     type: "article",
-    noindex: !item.indexable,
+    noindex: !item.indexable || thinEnglish || enNotReady,
     googleNoindex: item.googleNoindex,
+    enIndexable: thinEnglish ? false : item.enIndexable,
     jsonLd: [
       articleLd({ locale, path: `/items/${item.id}`, headline: item.title, description: item.summary, publishedAt: item.publishedDay ?? item.publishedAt ?? item.discoveredAt, image: `/og/items/${item.id}.png`, basedOn: item.links.original, section }),
       breadcrumbLd([
@@ -230,7 +245,7 @@ function ItemView({ item, followups, arrived = false }: Loaded & { arrived?: boo
     }
   };
 
-  const bodyHtml = lang === "zh" ? (item.body?.zh ?? item.body?.original) : (item.body?.original ?? item.body?.zh);
+  const bodyHtml = resolveArticleBody(item);
   const bodyLabel = !item.body ? null : lang === "zh" && item.body.zhKind === "translation" ? t("正文 · AI 翻译", "Full text · AI translation") : lang === "original" ? t("正文 · 原文", "Full text · Original") : t("正文", "Full text");
   const isX = item.channel === "x" && !!item.x;
   // A post reads under its author; one that publishes a long X Article reads like an article, under its headline.
@@ -498,7 +513,7 @@ function ItemView({ item, followups, arrived = false }: Loaded & { arrived?: boo
                     active={lang}
                     items={[
                       { key: "zh", label: t("中文", "Chinese"), prefetchOnPress: true, replace: true, to: `/items/${item.id}` },
-                      { key: "original", label: t("原文", "Original"), prefetchOnPress: true, replace: true, to: `/items/${item.id}/original` },
+                      { key: "original", label: t("原文", "Original"), prefetchOnPress: true, replace: true, to: `/items/${item.id}/original`, rel: "nofollow" },
                     ]}
                   />
                 )}
@@ -507,7 +522,7 @@ function ItemView({ item, followups, arrived = false }: Loaded & { arrived?: boo
                 <p className="mb-5 rounded-control bg-bg-sunk px-3 py-2 text-ui-label text-ink-3">{t("译文尚不完整，完整内容请切换到原文。", "The translation isn't complete yet. Switch to the original for the full text.")}</p>
               )}
               <div key={lang} className={switched || arrived ? "anim-fade-in" : undefined}>
-                <ArticleBody html={bodyHtml} />
+                <ArticleBody bodyKey={`${item.id}:${lang}`} html={bodyHtml} />
               </div>
             </section>
           )}

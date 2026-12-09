@@ -40,6 +40,7 @@ let web: WebServer;
 let origin: string;
 let chrome: Browser;
 const reportQueries: string[] = [];
+const followupExcludes: string[] = [];
 /** The event has gained its third development: what the list answers from then on. */
 let grown = false;
 
@@ -57,6 +58,18 @@ const api = fakeApi((url) => {
       report("lead-1", "官方发布新模型", "官方"), ...developments, report("other-1", "媒体跟进报道", "某媒体"), report("other-2", "又一家的报道", "另一家媒体"),
       ...(also.includes("f-review") ? [report("dev-review", "模型的第三方评测", "评测方"), report("other-3", "评测后的新报道", "第三家媒体")] : []),
     ] };
+  }
+  // The lead's own page reads its row: the same group and developments, under the event it belongs to.
+  if (p === "/api/site/items/lead-1") {
+    return itemDetail({ id: "lead-1", title: "官方发布新模型", story: { publicId: "story-1", title: "新模型发布", indexable: true }, group: eventCard.group, developments });
+  }
+  if (p === "/api/site/stories/story-1/followups") {
+    const exclude = (url.searchParams.get("exclude") ?? "").split(",").filter(Boolean);
+    followupExcludes.push(exclude.join(","));
+    const followup = (factId: string, id: string, title: string, timelineAt: string) => ({ factId, representative: { id, title, source: { name: "官方博客" }, timelineAt } });
+    // The same development's fact, picked by another report than the row's: only the fact says it is the same.
+    const items = [followup("f-search", "dev-search-other", "模型接入搜索", "2026-10-04T09:07:00.000Z"), followup("f-older", "older-1", "上周的预告", "2026-09-27T09:00:00.000Z")];
+    return { items: items.filter((i) => !exclude.includes(i.factId)), more: false };
   }
   if (p.startsWith("/api/site/items/")) {
     const id = p.split("/").at(-1)!;
@@ -150,5 +163,36 @@ test("phone: one button opens a sheet with the developments first and the other 
     assert.equal(await lone.getByRole("heading", { level: 3 }).count(), 0, "no heading over a list that is not there");
   } finally {
     await page.close();
+  }
+});
+
+// Failure cases: the page of a row's lead counting other reports the row does not ("另外 N 家" not
+// matching home), leaving the day's developments out, or listing them a second time under 事件后续.
+test("the page of a row's lead offers the row's developments and other reports, and 事件后续 does not repeat them", async () => {
+  for (const viewport of [{ width: 1280, height: 900 }, { width: 390, height: 844 }]) {
+    const page = await chrome.newPage({ viewport });
+    try {
+      await visit(page, `${origin}/items/lead-1`);
+      const phone = viewport.width < 768;
+      if (phone) {
+        await page.getByRole("button", { name: "2 条进展 · 另外 3 家也报道了" }).click();
+        const sheet = page.getByRole("dialog", { name: "这件事的进展和其他报道", exact: true });
+        await expect(sheet.getByRole("link", { name: /媒体跟进报道/ })).toBeVisible();
+        assert.deepEqual(await sheet.locator("li a[href^='/items/'] span.line-clamp-2").allTextContents(), ["模型上架第三方平台", "模型接入搜索", "媒体跟进报道", "又一家的报道"]);
+        await sheet.getByRole("button", { name: "关闭" }).click();
+      } else {
+        await page.getByRole("button", { name: "2 条进展" }).filter({ visible: true }).click();
+        await expect(page.getByRole("link", { name: "模型上架第三方平台", exact: true }).filter({ visible: true })).toBeVisible();
+        await page.getByRole("button", { name: "另外 3 家也报道了" }).filter({ visible: true }).click();
+        await expect(page.getByRole("link", { name: "媒体跟进报道", exact: true })).toBeVisible();
+      }
+      // 事件后续 keeps the event's earlier developments and leaves out the row's facts listed above, by fact.
+      const followups = page.locator("section", { has: page.getByRole("heading", { name: /事件后续/ }) });
+      await expect(followups.getByRole("link", { name: /上周的预告/ })).toBeVisible();
+      assert.equal(await followups.getByRole("link", { name: /模型接入搜索/ }).count(), 0, "a development of the row is not repeated");
+      assert.deepEqual(followupExcludes.splice(0), ["f-lead,f-listing,f-search"], "the page asks to leave out its row's facts");
+    } finally {
+      await page.close();
+    }
   }
 });

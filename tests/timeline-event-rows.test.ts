@@ -11,6 +11,8 @@ import { after, test } from "node:test";
 import { closeDb, sql } from "@aihot/backend/db";
 import { InvalidCursorError } from "@aihot/backend/lib/cursor";
 import { installModules } from "@aihot/backend/modules";
+import { loadItemDetail } from "@aihot/backend/publication/detail";
+import { loadStoryFollowups } from "@aihot/backend/publication/followups";
 import { loadGroupReports } from "@aihot/backend/publication/groups";
 import { loadTimeline } from "@aihot/backend/publication/timeline";
 
@@ -132,4 +134,91 @@ test("the home timeline shows one row per event a day, with the day's other deve
   assert.deepEqual(new Set(reports!.reports.map((r) => r.id)), new Set([released, covered, `${T}-release-unselected`, late, listed, ...picked]));
   const alone = await loadGroupReports({ factPublicId: listing.publicId, channel: "all", category: null, tag: T }, now);
   assert.deepEqual(alone!.reports.map((r) => r.id), [...picked.reverse(), listed]);
+});
+
+// Failure cases: the page of a row's lead counting only its own fact ("另外 N 家" differing from the row's),
+// leaving out the day's developments the row lists, or a development's page claiming the row's.
+test("the article page of a row's lead shows the row's developments and counts, read from the row itself", async () => {
+  const T = `lead-page-${tag()}`;
+  // 2026-02-02 10:00 Beijing, and the rest of that day: well clear of midnight on both sides.
+  const at = new Date("2026-02-02T02:00:00Z");
+  const hours = (n: number) => new Date(+at + n * 3_600_000);
+  const now = hours(10);
+  const source = async (name: string, tier = "T2") => {
+    const id = `${T}-${name}`;
+    await sql`INSERT INTO sources (id, name, kind, tier) VALUES (${id}, ${id}, 'rss', ${tier})`;
+    return id;
+  };
+  const publicId = randomUUID();
+  const [story] = await sql<{ id: number }[]>`INSERT INTO stories (public_id, title) VALUES (${publicId}, ${T}) RETURNING id`;
+  const fact = async (name: string) => (await sql<{ id: number; public_id: string }[]>`
+    INSERT INTO facts (public_id, title, story_id) VALUES (${`${T}-${name}`}, ${`${T}-${name}`}, ${story!.id}) RETURNING id, public_id`)[0]!;
+  const report = async (name: string, sourceId: string, hour: number, f: { id: number }) => {
+    const id = `${T}-${name}`;
+    const time = hours(hour);
+    await sql`INSERT INTO articles (id, source_id, identity_key, url, title, discovered_at, timeline_at)
+      VALUES (${id}, ${sourceId}, ${id}, ${`https://example.org/${id}`}, ${id}, ${time}, ${time})`;
+    await sql`INSERT INTO publications (article_id, source_id, title, url, discovered_at, timeline_at, sort_at, visible_after,
+      selected, eligible, visibility, channel, tags, fact_id)
+      VALUES (${id}, ${sourceId}, ${id}, ${`https://example.org/${id}`}, ${time}, ${time}, ${time}, ${time}, true, true, 'public', 'news', ${[T]}, ${f.id})`;
+    await sql`INSERT INTO fact_articles (fact_id, article_id, role) VALUES (${f.id}, ${id}, 'report')`;
+    return id;
+  };
+  const [official, outlet, wire, partner] = await Promise.all([source("official", "T1"), source("outlet"), source("wire"), source("partner")]);
+  const launch = await fact("launch"), listing = await fact("listing");
+  const released = await report("launch", official, 1, launch);
+  await report("launch-outlet", outlet, 2, launch);
+  await report("launch-wire", wire, 2, launch);
+  const listed = await report("listing", partner, 3, listing);
+  await report("listing-outlet", outlet, 4, listing);
+
+  // The page reads home's unfiltered row, so compare it with that row.
+  const timeline = await loadTimeline({ channel: "all", category: null, tag: null, limit: 40, now });
+  const row = timeline.cards.find((c) => c.key === `s:${publicId}:2026-02-02`)!;
+  assert.equal(row.item.id, released, "the most reported fact leads");
+  assert.deepEqual(row.developments?.map((d) => d.id), [listed]);
+  const lead = await loadItemDetail(released, "zh", now);
+  assert.equal(lead.kind, "found");
+  if (lead.kind !== "found") return;
+  assert.deepEqual(lead.item.group, row.group, "the same counts and the same other reports as the row");
+  assert.deepEqual(lead.item.developments, row.developments, "the same developments as the row");
+
+  const development = await loadItemDetail(listed, "zh", now);
+  assert.equal(development.kind, "found");
+  if (development.kind !== "found") return;
+  assert.equal(development.item.developments, undefined, "a development's page lists no developments of its own");
+  assert.equal(development.item.group?.factId, listing.public_id, "a development's page counts its own fact, not the row");
+  assert.equal(development.item.group?.reportCount, 2);
+  assert.equal(development.item.group?.additionalSourceCount, 1);
+});
+
+// Failure cases: the facts a lead page lists above left out only after the list is cut, so a page whose row
+// has many developments shows nothing older under 事件后续; or "more" counted before they were left out.
+test("事件后续 leaves out the facts a page lists above before it cuts the list", async () => {
+  const T = `followups-${tag()}`;
+  const at = new Date("2026-02-03T02:00:00Z");
+  const hours = (n: number) => new Date(+at + n * 3_600_000);
+  const now = hours(20);
+  await sql`INSERT INTO sources (id, name, kind, tier) VALUES (${T}, ${T}, 'rss', 'T2')`;
+  const publicId = randomUUID();
+  const [story] = await sql<{ id: number }[]>`INSERT INTO stories (public_id, title) VALUES (${publicId}, ${T}) RETURNING id`;
+  const facts: string[] = [];
+  for (let i = 0; i < 10; i++) {
+    const [f] = await sql<{ id: number; public_id: string }[]>`
+      INSERT INTO facts (public_id, title, story_id) VALUES (${`${T}-f${i}`}, ${`${T}-f${i}`}, ${story!.id}) RETURNING id, public_id`;
+    const id = `${T}-r${i}`, time = hours(i);
+    await sql`INSERT INTO articles (id, source_id, identity_key, url, title, discovered_at, timeline_at)
+      VALUES (${id}, ${T}, ${id}, ${`https://example.org/${id}`}, ${id}, ${time}, ${time})`;
+    await sql`INSERT INTO publications (article_id, source_id, title, url, discovered_at, timeline_at, sort_at, visible_after,
+      selected, eligible, visibility, channel, tags, fact_id, story_id)
+      VALUES (${id}, ${T}, ${id}, ${`https://example.org/${id}`}, ${time}, ${time}, ${time}, ${time}, true, true, 'public', 'news', ${[T]}, ${f!.id}, ${story!.id})`;
+    await sql`INSERT INTO fact_articles (fact_id, article_id, role) VALUES (${f!.id}, ${id}, 'report')`;
+    facts.push(f!.public_id);
+  }
+  const all = await loadStoryFollowups(publicId, now);
+  assert.deepEqual(all!.items.map((d) => d.factId), facts.slice(2).reverse(), "the eight newest facts");
+  assert.equal(all!.more, true);
+  const below = await loadStoryFollowups(publicId, now, facts.slice(8));
+  assert.deepEqual(below!.items.map((d) => d.factId), facts.slice(0, 8).reverse(), "the two listed above left out, the next eight shown");
+  assert.equal(below!.more, false, "nothing more once the listed facts are left out");
 });

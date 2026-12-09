@@ -11,6 +11,7 @@ const MORE_HIT = "relative touch:before:absolute touch:before:inset-x-0 touch:be
  * "事件后续": the other developments of the event this report belongs to, newest first, with a link to
  * the whole event. When all reports belong to a single development yet the event stands in search, still
  * link visibly to the event page so both readers and crawlers reach it without relying on <noscript>.
+ * The developments a row's lead lists above are left out by the server (page.server.ts).
  */
 export function StoryFollowups({ followups, story, currentId }: { followups: StoryFollowupsResponse | null; story: StoryRef; currentId: string }) {
   const t = useT();

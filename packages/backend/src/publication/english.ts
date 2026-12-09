@@ -252,6 +252,7 @@ export const itemDetail: Overlay<SiteItemDetail> = async (d, c) => {
     story: d.story && { ...d.story, title: c.one("headline", d.story.title) },
     relatedStories: d.relatedStories.map((s) => ({ ...s, title: c.one("headline", s.title) })),
     ...(d.sameEvent ? { sameEvent: { ...d.sameEvent, title: c.one("headline", d.sameEvent.title, d.sameEvent.id) } } : {}),
+    ...(d.developments ? { developments: d.developments.map((x) => groupReport(x, c)) } : {}),
     topics: d.topics.map(topicLink),
     x: d.x && { ...d.x, quoted: d.x.quoted && { ...d.x.quoted, translationHtml: null } },
     body: chinese ? null : d.body && { ...d.body, zh: null, zhKind: null },

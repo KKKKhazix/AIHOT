@@ -150,7 +150,9 @@ function registerReading(app: FastifyInstance, lang: Locale, base: string) {
   }
 
   app.get(`${base}/stories/:publicId/followups`, siteHandler(async (req, reply) => {
-    const result = await loadStoryFollowups((req.params as { publicId: string }).publicId);
+    // The facts the page lists above (its row's of the day) are left out before the list is cut.
+    const exclude = [...new Set((looseQuery(req).exclude ?? "").split(",").filter((id) => /^[A-Za-z0-9_-]{6,40}$/.test(id)))].slice(0, MAX_ALSO_FACTS + 1);
+    const result = await loadStoryFollowups((req.params as { publicId: string }).publicId, undefined, exclude);
     if (!result) return sendProblem(req, reply, { status: 404, code: "not_found", detail: "story not found" });
     return reply.header("Cache-Control", "no-store").send(await shown(result, english.followups));
   }));

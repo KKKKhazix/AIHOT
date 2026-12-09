@@ -57,6 +57,16 @@ export function compositeCondition() {
 }
 
 /**
+ * The one event a digest (a composite report) names, when every fact it names belongs to that event; else
+ * null. Home folds such a digest into that event's row of its day, and a content group into that event's
+ * card of the day.
+ */
+export function digestStory(article: ReturnType<typeof sql>) {
+  return sql`(SELECT CASE WHEN count(DISTINCT digest_f.story_id) = 1 AND count(*) = count(digest_f.story_id) THEN min(digest_f.story_id) END
+    FROM fact_articles digest_fa JOIN facts digest_f ON digest_f.id = digest_fa.fact_id WHERE digest_fa.article_id = ${article})`;
+}
+
+/**
  * The same rule over the latest analysis of report `article`, for grouping (recall, story roots,
  * consolidation) and for publish.ts when it picks a publication's fact. They decide from the newest
  * analysis, which `p.analysis_id` only points to once the publication is rebuilt from it, and recall

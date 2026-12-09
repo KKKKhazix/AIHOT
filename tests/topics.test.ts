@@ -123,7 +123,8 @@ test("withdrawn articles stay out of lists and counts", async () => {
   assert.equal(summary.latest?.title, `Kimi 发布新模型 ${T}`, "the index shows the newest public article");
 });
 
-// A page past the end once had content: as a topic's pages shrink, its address leads to the last page.
+// A page past the end once had content: as a topic's pages shrink, its address leads to the last page, for
+// now only (307), since the page comes back as the topic grows; a permanent redirect would outlive it.
 test("every topic has a page; unknown topics have none, and a page past the end leads to the last one", async () => {
   const empty = await page("cursor");
   assert.equal(empty.topic.indexable, false, "a topic without content is not indexed");
@@ -132,7 +133,7 @@ test("every topic has a page; unknown topics have none, and a page past the end 
   assert.equal(await loadTopicPage("cursor", 2, new Date()), null);
   for (const base of ["/api/site", ...(ENGLISH ? ["/api/site/en"] : [])]) {
     const past = await app.inject({ method: "GET", url: `${base}/topics/cursor?page=2` });
-    assert.equal(past.statusCode, 308);
+    assert.equal(past.statusCode, 307, "for now, not for good");
     assert.equal(past.headers.location, `${base}/topics/cursor?page=1`);
     assert.deepEqual(JSON.parse(past.body), { mergedInto: "1" });
     assert.equal((await app.inject({ method: "GET", url: `${base}/topics/not-a-topic?page=2` })).statusCode, 404);

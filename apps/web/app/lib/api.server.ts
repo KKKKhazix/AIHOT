@@ -82,7 +82,7 @@ export async function apiGet<T>(path: string, init?: { signal?: AbortSignal; hea
     });
     if (!res.ok) {
       const body = (await res.json().catch(() => null)) as { mergedInto?: string } | null;
-      throw new ApiError(res.status, res.status === 308 ? (body?.mergedInto ?? null) : null, res.headers.get("X-Request-Id"));
+      throw new ApiError(res.status, res.status === 307 || res.status === 308 ? (body?.mergedInto ?? null) : null, res.headers.get("X-Request-Id"));
     }
     res.headers.forEach((value, name) => init?.responseHeaders?.set(name, value));
     return (await res.json()) as T;
@@ -97,8 +97,9 @@ export async function apiGet<T>(path: string, init?: { signal?: AbortSignal; hea
 }
 
 /**
- * Maps API failures to route responses: real 404s, the permanent redirect of a merged page (`merged`
- * gives the page of the id it was merged into), the search-busy page, otherwise 503.
+ * Maps API failures to route responses: real 404s, the redirect of a page whose content is elsewhere
+ * (`merged` gives the page of the id the api names: for good when the api says so with 308, a merged story;
+ * for now with 307, a topic page past its end), the search-busy page, otherwise 503.
  */
 export async function loadOr404<T>(path: string, opts: { busyRedirect?: string; merged?: (id: string) => string; responseHeaders?: Headers; signal?: AbortSignal } = {}): Promise<T> {
   try {
@@ -107,7 +108,7 @@ export async function loadOr404<T>(path: string, opts: { busyRedirect?: string; 
     if (opts.signal?.aborted) throw error;
     if (error instanceof ApiError) {
       if (error.status === 404) throw data({ message: "not_found" }, { status: 404 });
-      if (error.mergedInto && opts.merged) throw redirect(opts.merged(error.mergedInto), 308);
+      if (error.mergedInto && opts.merged) throw redirect(opts.merged(error.mergedInto), error.status === 307 ? 307 : 308);
       if (error.status === 503 && opts.busyRedirect) throw redirect(opts.busyRedirect);
       if (error.status === 400) throw data({ message: "bad_request" }, { status: 400 });
     }

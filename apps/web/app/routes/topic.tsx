@@ -37,7 +37,7 @@ export async function loader({ params, request }: Route.LoaderArgs) {
   const locale = localeOf(pagePathname(request));
   const pageAt = (p: string) => localizePath(p === "1" ? `/topics/${encodeURIComponent(params.slug)}` : `/topics/${encodeURIComponent(params.slug)}/page/${p}`, locale);
   if (params.page === "1") throw redirect(pageAt("1"), 308);
-  // A page past the end leads to the topic's last page (308): its pages shrink, its addresses stay.
+  // A page past the end leads to the topic's last page for now (307): its pages shrink and grow back.
   const pageData = await loadOr404<TopicPage>(apiIn(`/topics/${encodeURIComponent(params.slug)}?page=${page}`, locale), { responseHeaders: upstream, signal: request.signal, merged: pageAt });
   // Page 1 is explicitly purged by ops.purge on withdrawals; page 2+ stays at 60 s.
   return cachedPage(page === 1 ? 300 : 60, { data: pageData }, upstream);

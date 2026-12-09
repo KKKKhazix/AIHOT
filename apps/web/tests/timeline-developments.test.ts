@@ -79,7 +79,7 @@ const api = fakeApi((url, res) => {
   if (p === "/api/site/topics/zhipu") {
     // A page past the end: the api names the last page, as it does for a merged story.
     if (url.searchParams.get("page") === "3") {
-      res.statusCode = 308;
+      res.statusCode = 307;
       res.setHeader("Location", "/api/site/topics/zhipu?page=1");
       return { mergedInto: "1" };
     }
@@ -234,12 +234,13 @@ test("a topic page shows an event's day as home does: one row, under the day it 
 });
 
 // Failure case: an address of a page that once existed answering 404 after the topic's pages shrank.
-test("a topic page past the end leads to the topic's last page", async () => {
+test("a topic page past the end leads to the topic's last page, for now", async () => {
   const page = await chrome.newPage({ viewport: { width: 1280, height: 900 } });
   try {
     const res = await page.goto(`${origin}/topics/zhipu/page/3`);
     assert.equal(new URL(page.url()).pathname, "/topics/zhipu");
     assert.equal(res?.status(), 200);
+    assert.equal(await res?.request().redirectedFrom()?.response().then((r) => r?.status()), 307, "a page that comes back is not moved for good");
   } finally {
     await page.close();
   }

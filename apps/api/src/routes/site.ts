@@ -190,10 +190,11 @@ function registerReading(app: FastifyInstance, lang: Locale, base: string) {
     const page = Number(looseQuery(req).page ?? 1);
     const data = await loadTopicPage(slug, page);
     if (!data) {
-      // A page past the end, as a topic's pages shrink, leads to its last page (the web page follows, like a merged story).
+      // A page past the end, as a topic's pages shrink, leads to its last page for now (307): the page comes
+      // back as the topic grows. The web page follows, as it follows a merged story for good (308).
       const last = Number.isInteger(page) && page > 1 ? await topicLastPage(slug) : null;
       if (last !== null && page > last) {
-        return reply.code(308).header("Location", `${base}/topics/${encodeURIComponent(slug)}?page=${last}`).header("Cache-Control", "public, max-age=60").send({ mergedInto: String(last) });
+        return reply.code(307).header("Location", `${base}/topics/${encodeURIComponent(slug)}?page=${last}`).header("Cache-Control", "public, max-age=60").send({ mergedInto: String(last) });
       }
       return sendProblem(req, reply, { status: 404, code: "not_found", detail: "topic page not found", cacheControl: "public, max-age=60" });
     }

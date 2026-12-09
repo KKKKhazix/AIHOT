@@ -15,7 +15,7 @@ import {
   type ItemRow,
 } from "./items.ts";
 import { publicSourceName } from "./rules.ts";
-import { compositeCondition, evidenceCondition, foldableSelectionCondition, listedCondition, ownFactEvidenceCondition, selectedCondition } from "./scope.ts";
+import { compositeCondition, digestStory, evidenceCondition, foldableSelectionCondition, listedCondition, ownFactEvidenceCondition, selectedCondition } from "./scope.ts";
 
 export interface TimelineQuery extends TimelineFilters {
   cursor?: string | null;
@@ -98,10 +98,8 @@ async function queryGroupedAnchors(q: TimelineQuery, now: Date): Promise<Grouped
       FROM fact_cards c JOIN facts f ON f.id = c.fact_id
     ),
     loose AS (
-      SELECT b.article_id, b.sort_at, CASE WHEN b.digest THEN (
-        SELECT CASE WHEN count(DISTINCT f.story_id) = 1 AND count(*) = count(f.story_id)
-          THEN 's' || min(f.story_id)::text || ':' || ${beijingDaySql(sql`b.sort_at`)} END
-        FROM fact_articles fa JOIN facts f ON f.id = fa.fact_id WHERE fa.article_id = b.article_id) END AS host
+      SELECT b.article_id, b.sort_at, CASE WHEN b.digest THEN
+        's' || ${digestStory(sql`b.article_id`)}::text || ':' || ${beijingDaySql(sql`b.sort_at`)} END AS host
       FROM base b WHERE b.fact_id IS NULL
     ),
     members AS (

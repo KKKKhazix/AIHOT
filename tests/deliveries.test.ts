@@ -333,6 +333,39 @@ test("an independent selected source neither takes nor waits for the event's car
   } finally { installModules([]); }
 });
 
+/** A selected digest (a composite report, a page of several items) naming `facts`, arriving `at`. */
+async function digestOf(facts: number[], at: Date) {
+  const id = await selectedItem();
+  const [analysis] = await sql<{ id: number }[]>`INSERT INTO analyses (article_id, input_revision, origin, relevance, category, title_zh, summary_zh, score, selected, output)
+    VALUES (${id}, 1, 'rule', 'pass', 'ai-models', ${id}, '汇总', 80, true, ${sql.json({ scope: "composite" })}) RETURNING id`;
+  await sql`UPDATE publications SET analysis_id = ${analysis!.id}, discovered_at = ${at}, timeline_at = ${at} WHERE article_id = ${id}`;
+  for (const fact of facts) await sql`INSERT INTO fact_articles (fact_id, article_id, role) VALUES (${fact}, ${id}, 'mention')`;
+  return id;
+}
+
+// Failure cases: a digest naming one event sent beside that event's card of the day; a digest arriving first
+// taking the event's card, so the event's own news is held back; a digest naming two events held by one of
+// them; the event's card of one day holding a digest of the next.
+test("a digest naming one event goes under that event's card of the day, and never takes it", async () => {
+  const story = await event(), other = await event();
+  const elsewhere = await reportOf(other, EVENING);
+  const first = await digestOf([elsewhere.fact], EVENING);
+  await pushSelected(first);
+  const launch = await reportOf(other, EVENING);
+  await pushSelected(launch.id);
+  assert.deepEqual([await cardsOf(first), await cardsOf(launch.id)], [[TARGET], [TARGET]], "arriving first it is sent, and the event still gets its card");
+
+  const news = await reportOf(story, EVENING), listing = await reportOf(story, EVENING);
+  await pushSelected(news.id);
+  const under = await digestOf([news.fact, listing.fact], LATER);
+  const both = await digestOf([news.fact, elsewhere.fact], LATER);
+  const nextDay = await digestOf([news.fact], MORNING);
+  for (const id of [under, both, nextDay]) await pushSelected(id);
+  assert.deepEqual(await cardsOf(under), [], "the event (both facts it names) had its card that day");
+  assert.deepEqual(await cardsOf(both), [TARGET], "a digest of two events stands on its own");
+  assert.deepEqual(await cardsOf(nextDay), [TARGET], "the event's card of one day does not hold the next day's");
+});
+
 test("enabling a group excludes earlier content and includes content arriving at its activation time", async () => {
   const enabledAt = new Date(Date.now() - 60_000);
   const before = requests.length;

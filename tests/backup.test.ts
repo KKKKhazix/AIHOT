@@ -128,7 +128,7 @@ async function save(relative: string, data = PNG) {
 }
 
 test("raw analytics events stay out of the dump, every other table's rows go in", async () => {
-  // The privacy notice keeps raw analytics events 30 days; a backup lives up to 100.
+  // The privacy notice keeps raw analytics events at most 30 days (7 days for non-pageview); a backup lives up to 100.
   await runBackup(NOW);
   const dump = objects.get(`monthly/${stem}-202611010400.dump`);
   assert.ok(dump, "backup must supply the real database dump");

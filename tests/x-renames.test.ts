@@ -201,3 +201,15 @@ test("other permission refusals and provider failures still fail the rename chec
     }
   } finally { privateResponse = { status: 403, message: PRIVATE_MESSAGE }; }
 });
+
+test("a quiet hot_signal X account whose x_post payload was compacted still resolves its tweet id from identity_key", async () => {
+  const { id, h, source, newest } = await accounts();
+  // Compact x_post to NULL on the renamed account's stored post (as 30d hot_signal retention does).
+  await sql`UPDATE sources SET participation_mode = 'hot_signal' WHERE id = ${id("renamed")}`;
+  await sql`UPDATE articles SET x_post = NULL WHERE source_id = ${id("renamed")}`;
+  const result = await followXRenames({ pauseMs: 0 });
+  assert.ok(result.renamed.some(r => r.sourceId === id("renamed") && r.to === h("newa")),
+    "rename check still discovers the handle change using identity_key x:<tweetId>");
+  assert.ok(lookups.includes(newest("renamed")));
+  assert.equal((await source("renamed")).config.query, `from:${h("newa")} -filter:replies`);
+});

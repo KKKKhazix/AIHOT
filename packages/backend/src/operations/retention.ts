@@ -1,10 +1,11 @@
 // Daily housekeeping: expired leases, old run history, events the hub took, feedback screenshots left behind,
-// derived caches, aged-out recall vectors, and raw provider payloads on settled receipts past their review
-// window (keeping every receipt row, logical key, request summary, usage and attempt ledger intact), plus the
-// site's modules' own periods (their server.ts retention).
+// derived caches, aged-out recall vectors, expired hot_signal raw payloads, and raw provider payloads on
+// settled receipts past their review window (keeping every receipt row, logical key, request summary, usage
+// and attempt ledger intact), plus the site's modules' own periods (their server.ts retention).
 import { readdir, stat, unlink } from "node:fs/promises";
 import path from "node:path";
 import { config } from "../config.ts";
+import { HOT_SIGNAL_PAYLOAD_DAYS, pruneExpiredHotSignalPayloads } from "../content/materials.ts";
 import { inBatches, sql } from "../db.ts";
 import { pruneStoryHeatHourly } from "../events/hot.ts";
 import { pruneGroupingDecisions } from "../events/related.ts";
@@ -22,7 +23,9 @@ const DAY_MS = 86_400_000;
 const DERIVED_CACHE_DAYS = 7;
 /** Soft disk budget across imgcache + ogcache combined; oldest entries evict first when exceeded. */
 export const DERIVED_CACHE_MAX_BYTES = 4 * 1024 * 1024 * 1024;
-/** Settled receipts keep raw provider payloads for a month of review before compacting to a marker. */
+/** Settled time-windowed collection feeds (Jina/SocialData/Dajiala) keep raw payloads for 3 days before archiving. */
+const RECEIPT_COLLECTION_PAYLOAD_DAYS = 3;
+/** Legacy un-slimmed settled chat receipts compact after a month (new completions slim immediately). */
 const RECEIPT_PAYLOAD_DAYS = 30;
 
 /** Removes files under `dir` last written more than `maxAgeMs` ago. */
@@ -111,7 +114,7 @@ export async function pruneOperationalData(now: Date) {
   const leases = await sql`DELETE FROM delivery_leases WHERE expires_at < ${now}`;
   const expiredFeedbackBans = await sql.begin(tx => expireFeedbackBans(tx, now));
   const expiredFeedbackState = await pruneFeedbackSubmissionState(now);
-  // Scheduled-task history: 30 days (failures 90) is enough for the runs view.
+  // Scheduled-task and fetch history: 30 days (failed jobs 90; fetch_runs always keep each source's latest row).
   const monthMs = 30 * DAY_MS;
   const monthAgo = new Date(+now - monthMs);
   const quarterAgo = new Date(+now - 90 * DAY_MS);
@@ -119,9 +122,11 @@ export async function pruneOperationalData(now: Date) {
     SELECT id FROM job_runs WHERE status <> 'running' AND started_at < ${monthAgo}
       AND (status <> 'failed' OR started_at < ${quarterAgo}) LIMIT ${limit} FOR UPDATE)`);
   const deletedFetchRuns = await inBatches(5000, limit => sql`DELETE FROM fetch_runs WHERE id IN (
-    SELECT f.id FROM fetch_runs f WHERE f.status <> 'running' AND f.started_at < ${quarterAgo}
+    SELECT f.id FROM fetch_runs f WHERE f.status <> 'running' AND f.started_at < ${monthAgo}
       AND EXISTS (SELECT 1 FROM fetch_runs newer WHERE newer.source_id = f.source_id
-        AND (newer.started_at, newer.id) > (f.started_at, f.id)) LIMIT ${limit} FOR UPDATE OF f)`);
+        AND (newer.started_at, newer.id) > (f.started_at, f.id)
+        AND (f.status = 'skipped' OR newer.status IN ('ok', 'failed')))
+    LIMIT ${limit} FOR UPDATE OF f)`);
   const deletedIngestEvents = await inBatches(5000, limit => sql`DELETE FROM ingest_events WHERE id IN (
     SELECT id FROM ingest_events WHERE created_at < ${quarterAgo} LIMIT ${limit} FOR UPDATE)`);
   const deletedStoryHeat = await pruneStoryHeatHourly(monthAgo);
@@ -142,7 +147,11 @@ export async function pruneOperationalData(now: Date) {
     { maxAgeMs: derivedCacheMs, maxBytes: DERIVED_CACHE_MAX_BYTES, now: now.getTime() },
   );
   const prunedMediaRevocations = await pruneExpiredMediaRevocations(now);
-  const prunedReceiptPayloads = await pruneCompletedReceiptResponses(new Date(now.getTime() - RECEIPT_PAYLOAD_DAYS * DAY_MS));
+  const prunedReceiptPayloads = await pruneCompletedReceiptResponses(
+    new Date(now.getTime() - RECEIPT_PAYLOAD_DAYS * DAY_MS),
+    { collectionBefore: new Date(now.getTime() - RECEIPT_COLLECTION_PAYLOAD_DAYS * DAY_MS) },
+  );
+  const prunedHotSignalPayloads = await pruneExpiredHotSignalPayloads(new Date(now.getTime() - HOT_SIGNAL_PAYLOAD_DAYS * DAY_MS));
   // Keep 65 days of editorial article vectors (60d active/reading window + 5d buffer) and prune any legacy kind='fact' rows.
   const prunedEmbeddings = await pruneExpiredEmbeddings({
     candidateBefore: new Date(now.getTime() - (RECALL_DAYS + 5) * DAY_MS),
@@ -164,6 +173,7 @@ export async function pruneOperationalData(now: Date) {
     prunedCache,
     prunedMediaRevocations,
     prunedReceiptPayloads,
+    prunedHotSignalPayloads,
     prunedEmbeddings,
   };
 }

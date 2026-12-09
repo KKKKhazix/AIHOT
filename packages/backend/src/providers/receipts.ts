@@ -454,11 +454,43 @@ export async function releaseUnknownReceipt(db: Db, id: number, error: string, o
   return released ?? null;
 }
 
-/** `storedElsewhere`: a top-level field of the answer the caller's write now keeps (embeddings: the vectors), dropped from the receipt. */
+/** Compact chat-completion response keeping only what zero-cost replay needs: content, finish_reason, usage. */
+function slimChatResponseSql(db: Db) {
+  return db`jsonb_strip_nulls(jsonb_build_object(
+    'choices', jsonb_build_array(jsonb_strip_nulls(jsonb_build_object(
+      'message', jsonb_build_object('content', response #>> '{choices,0,message,content}'),
+      'finish_reason', response #>> '{choices,0,finish_reason}'
+    ))),
+    'usage', response -> 'usage',
+    '_slimmed', true
+  ))`;
+}
+
+/** Non-eval chat completions whose response carries a choices[0].message.content payload not yet slimmed. */
+function slimmableChatWhere(db: Db) {
+  return db`NOT starts_with(purpose, 'eval_') AND purpose <> 'embedding'
+    AND service NOT IN ('jina', 'socialdata', 'dajiala')
+    AND jsonb_typeof(response -> 'choices') = 'array'
+    AND response #>> '{choices,0,message,content}' IS NOT NULL
+    AND NOT (response @> '{"_slimmed":true}'::jsonb)`;
+}
+
+/**
+ * Marks a receipt completed after its business write succeeds.
+ * - `storedElsewhere`: drops a top-level field now persisted in business tables (embeddings: `data`).
+ * - Non-eval chat completions immediately strip reasoning traces and redundant provider envelope metadata,
+ *   keeping `choices[0].message.content`, `finish_reason`, `usage` and all billing/attempt ledger columns
+ *   intact so zero-cost reruns continue to work without accumulating TOAST bloat.
+ */
 export async function completeReceipt(db: Db, receiptId: number, storedElsewhere?: string): Promise<void> {
-  const strip = storedElsewhere ? db`, response = response - ${storedElsewhere}::text` : db``;
-  await db`UPDATE receipts SET status = 'completed', completed_at = coalesce(completed_at, now()), updated_at = now()
-    ${strip} WHERE id = ${receiptId}`;
+  if (storedElsewhere) {
+    await db`UPDATE receipts SET status = 'completed', completed_at = coalesce(completed_at, now()), updated_at = now(),
+      response = response - ${storedElsewhere}::text WHERE id = ${receiptId}`;
+    return;
+  }
+  await db`UPDATE receipts SET status = 'completed', completed_at = coalesce(completed_at, now()), updated_at = now(),
+    response = CASE WHEN ${slimmableChatWhere(db)} THEN ${slimChatResponseSql(db)} ELSE response END
+    WHERE id = ${receiptId}`;
 }
 
 /** Marks a received response that could not be used (e.g. unparsable) so a fresh attempt can be made. */
@@ -467,22 +499,26 @@ export async function rejectReceivedResponse(receiptId: number, reason: string):
 }
 
 /**
- * Compacts bulky provider responses on settled receipts older than `before` without ever causing a
- * historical rerun to pay twice:
- * 1. Archive completed Jina reads and time-windowed collection feeds. Only known collection purposes
- *    can be settled while still received, so other consumers can pick up their original response.
- * 2. Settled chat-completion receipts strip reasoning traces and provider envelope fields while keeping
- *    `choices[0].message.content`, `finish_reason` and `usage` intact, so un-tagged reruns (and rolled-back
- *    releases) continue to reuse the paid answer directly at zero cost.
+ * Compacts bulky provider responses on settled receipts without ever causing a historical rerun to pay twice:
+ * 1. Archive completed Jina reads and time-windowed collection feeds older than `collectionBefore` (defaults
+ *    to `before`). Only known collection purposes can be settled while still received, so other consumers
+ *    can pick up their original response.
+ * 2. Settled chat-completion receipts older than `before` (legacy rows not slimmed at `completeReceipt`)
+ *    strip reasoning traces and provider envelope fields while keeping `choices[0].message.content`,
+ *    `finish_reason` and `usage` intact, so un-tagged reruns continue to reuse the paid answer at zero cost.
  */
-export async function pruneCompletedReceiptResponses(before: Date): Promise<number> {
+export async function pruneCompletedReceiptResponses(
+  before: Date,
+  opts: { collectionBefore?: Date } = {},
+): Promise<number> {
+  const collectionBefore = opts.collectionBefore ?? before;
   const archivedCollections = await inBatches(1000, limit => sql`
     UPDATE receipts SET response = ${sql.json(ARCHIVED_COLLECTION_RESPONSE)},
       status = 'completed', completed_at = coalesce(completed_at, received_at, updated_at)
     WHERE id IN (
       SELECT id FROM receipts WHERE (
-        (status = 'completed' AND coalesce(completed_at, created_at) < ${before})
-        OR (status = 'received' AND coalesce(received_at, updated_at) < ${before}
+        (status = 'completed' AND coalesce(completed_at, created_at) < ${collectionBefore})
+        OR (status = 'received' AND coalesce(received_at, updated_at) < ${collectionBefore}
           AND (service <> 'jina' OR purpose IN ('source_listing', 'source_detail', 'body_fallback')))
       ) AND (service = 'jina'
         OR (service = 'socialdata' AND purpose IN ('source_fetch', 'x_rename_check', 'monitor.scan', 'monitor.lookback'))
@@ -492,21 +528,10 @@ export async function pruneCompletedReceiptResponses(before: Date): Promise<numb
       LIMIT ${limit} FOR UPDATE)`);
   const slimmedChats = await inBatches(1000, limit => sql`
     UPDATE receipts
-    SET response = jsonb_strip_nulls(jsonb_build_object(
-      'choices', jsonb_build_array(jsonb_strip_nulls(jsonb_build_object(
-        'message', jsonb_build_object('content', response #>> '{choices,0,message,content}'),
-        'finish_reason', response #>> '{choices,0,finish_reason}'
-      ))),
-      'usage', response -> 'usage',
-      '_slimmed', true
-    ))
+    SET response = ${slimChatResponseSql(sql)}
     WHERE id IN (SELECT id FROM receipts
       WHERE status = 'completed' AND coalesce(completed_at, created_at) < ${before}
-        AND NOT starts_with(purpose, 'eval_') AND purpose <> 'embedding'
-        AND service NOT IN ('jina', 'socialdata', 'dajiala')
-        AND jsonb_typeof(response -> 'choices') = 'array'
-        AND response #>> '{choices,0,message,content}' IS NOT NULL
-        AND NOT (response @> '{"_slimmed":true}'::jsonb)
+        AND ${slimmableChatWhere(sql)}
       LIMIT ${limit} FOR UPDATE)`);
   return archivedCollections + slimmedChats;
 }

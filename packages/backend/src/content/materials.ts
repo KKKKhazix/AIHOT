@@ -1,6 +1,6 @@
 // The single entrance for new material from every channel (collectors, external reports, imports).
 // It owns identity, revisions and the timeline rule, so no entrance can bypass them.
-import { sql, type Db, type Tx } from "../db.ts";
+import { inBatches, sql, type Db, type Tx } from "../db.ts";
 import { newArticleId, sha256, stableJson } from "../lib/ids.ts";
 import { identityKeyForUrl, isWechatArticleAddress, normalizeUrl, wechatPostUrl } from "../lib/url.ts";
 import { collapseWhitespace, decodeEntities } from "../lib/text.ts";
@@ -80,6 +80,8 @@ export const STALE_ON_DISCOVERY_MS = 48 * 3600 * 1000;
 export const FUTURE_TOLERANCE_MS = 3600 * 1000;
 // A scheduled post can be listed up to a day before the time its page states (fillScheduledPublications).
 export const SCHEDULED_AHEAD_MS = 24 * 3600 * 1000;
+/** Days a hot_signal article retains its heavy raw/body/x_post payloads before retention compacts them. */
+export const HOT_SIGNAL_PAYLOAD_DAYS = 30;
 
 export interface TimelineDecision {
   publishedAt: Date | null;
@@ -278,8 +280,9 @@ type PresentationRow = {
   };
 
 async function lockMaterial(db: Db, identityKey: string, presentation: boolean) {
-  const [existing] = await db<(PresentationRow & { id: string; source_id: string; url: string; backfill: boolean; published_at: Date | null; publication_time: string | null })[]>`
-    SELECT a.id, a.source_id, a.url, a.revision, a.content_hash, a.backfill, a.published_at, a.publication_time,
+  const [existing] = await db<(PresentationRow & { id: string; source_id: string; url: string; backfill: boolean; published_at: Date | null; publication_time: string | null; discovered_at: Date; payload_empty: boolean })[]>`
+    SELECT a.id, a.source_id, a.url, a.revision, a.content_hash, a.backfill, a.published_at, a.publication_time, a.discovered_at,
+      (a.body_text IS NULL AND a.body_html IS NULL AND a.x_post IS NULL) AS payload_empty,
       a.title, a.body_text, a.excerpt, ${presentation ? db`a.body_html, a.cover, a.media, a.x_post, a.x_article`
         : db`NULL AS body_html, NULL AS cover, NULL AS media, NULL AS x_post, NULL AS x_article`}, s.participation_mode
     FROM articles a JOIN sources s ON s.id = a.source_id WHERE identity_key = ${identityKey} FOR UPDATE OF a`;
@@ -346,6 +349,18 @@ async function upsertIn(db: Db, m: MaterialInput): Promise<MaterialResult> {
       WHERE id = ${existing!.id}`;
   }
   const time = existing!.published_at ? null : await fillPublicationTime(db, existing!.id, m.publishedAt, FUTURE_TOLERANCE_MS, m.publicationTime);
+  // Compaction strips payloads from hot_signal articles past HOT_SIGNAL_PAYLOAD_DAYS. When a slow
+  // feed re-lists the same headline/date, skip rewriting cleared payloads or raising a fake revision;
+  // genuine title or date corrections still flow into reviseMaterial so revision bumps for compliance.
+  if (
+    existing!.participation_mode === "hot_signal"
+    && existing!.payload_empty
+    && !time
+    && sameBarringLoss(existing!.title, title)
+    && discoveredAt.getTime() - existing!.discovered_at.getTime() >= HOT_SIGNAL_PAYLOAD_DAYS * 86_400_000
+  ) {
+    return unchanged;
+  }
   // What the row will hold after this report: a listing without body keeps the stored (extracted) body.
   const bodyText = m.bodyText ?? existing!.body_text;
   const excerpt = m.excerpt ?? existing!.excerpt;
@@ -511,4 +526,58 @@ export async function reviseMaterial(db: Db, articleId: string, revision: { set:
       ...(previousMediaUrls.length ? { extraMediaUrls: previousMediaUrls } : {}),
     }, db);
   }
+}
+
+/**
+ * Strips heavy payload columns (`body_text`, `body_html`, `x_post`, and bulky `raw` fields) from
+ * `hot_signal` articles older than `before`, keeping the row, dedup keys (`id`, `identity_key`,
+ * `url`, `content_hash`), `title`, timestamps, and `story_signals` intact.
+ * - Articles that carry a passing editorial analysis for their current revision (or an editorial
+ *   override) keep their payloads so downgrading an editorial source to `hot_signal` and restoring
+ *   it later never loses full text, X posts, quotes, or media.
+ * - Retains only the tiny `collectionDetail`, `externalId`, and `mpBrowser` markers inside `raw`
+ *   when present so slow listings never re-fetch detail pages, break external-ID identity reuse,
+ *   or lose WeChat capture window stoppers.
+ */
+export async function pruneExpiredHotSignalPayloads(before: Date): Promise<number> {
+  return inBatches(1000, limit => sql`
+    UPDATE articles SET
+      body_text = NULL,
+      body_html = NULL,
+      x_post = NULL,
+      raw = nullif(
+        jsonb_strip_nulls(jsonb_build_object(
+          'collectionDetail', CASE WHEN jsonb_typeof(raw) = 'object' THEN raw -> 'collectionDetail' END,
+          'externalId', CASE WHEN jsonb_typeof(raw) = 'object' THEN raw -> 'externalId' END,
+          'mpBrowser', CASE WHEN jsonb_typeof(raw) = 'object' THEN raw -> 'mpBrowser' END
+        )),
+        '{}'::jsonb
+      )
+    WHERE id IN (
+      SELECT a.id FROM articles a
+      JOIN sources s ON s.id = a.source_id
+      WHERE s.participation_mode = 'hot_signal'
+        AND a.discovered_at < ${before}
+        AND NOT EXISTS (
+          SELECT 1 FROM analyses an
+          WHERE an.article_id = a.id AND an.input_revision = a.revision AND an.relevance = 'pass'
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM editorial_overrides eo WHERE eo.article_id = a.id
+        )
+        AND (
+          a.body_text IS NOT NULL
+          OR a.body_html IS NOT NULL
+          OR a.x_post IS NOT NULL
+          OR (a.raw IS NOT NULL AND a.raw IS DISTINCT FROM nullif(
+            jsonb_strip_nulls(jsonb_build_object(
+              'collectionDetail', CASE WHEN jsonb_typeof(a.raw) = 'object' THEN a.raw -> 'collectionDetail' END,
+              'externalId', CASE WHEN jsonb_typeof(a.raw) = 'object' THEN a.raw -> 'externalId' END,
+              'mpBrowser', CASE WHEN jsonb_typeof(a.raw) = 'object' THEN a.raw -> 'mpBrowser' END
+            )),
+            '{}'::jsonb
+          ))
+        )
+      LIMIT ${limit} FOR UPDATE OF a
+    )`);
 }

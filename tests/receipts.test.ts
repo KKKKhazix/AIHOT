@@ -459,20 +459,59 @@ test("freshTokens clamps cached > prompt to zero and stopsBatchRun classifies ru
   assert.equal(stopsBatchRun(new ReceiptUnknownError(1, "lost")), false);
 });
 
-test("settled receipt payload pruning slims chat traces and archives windowed feeds without ever paying twice on rerun", async () => {
+test("completeReceipt slims chat traces on write while pruneCompletedReceiptResponses compacts legacy chat and 3d collection feeds without paying twice", async () => {
   const service = `invariant-prune-${tag()}`;
-  const cutoff = new Date("2026-10-01T00:00:00Z");
+  const chatCutoff = new Date("2026-10-01T00:00:00Z");
+  const collectionCutoff = new Date("2026-10-28T00:00:00Z");
   const oldAt = new Date("2026-09-15T00:00:00Z");
-  const recentAt = new Date("2026-10-15T00:00:00Z");
+  const midAt = new Date("2026-10-20T00:00:00Z");
+  const freshAt = new Date("2026-10-29T00:00:00Z");
   const chatSubject = `prune-chat-${tag()}`;
+  const immediateSubject = `slim-now-${tag()}`;
   const reqEval = { service, model: "m1", purpose: "eval_relation_pair", subject: "eval-item", identity: { k: "eval" }, requestSummary: { promptVersion: "v1" } };
   const reqReceived = { service, model: "m1", purpose: "analyze", subject: "received-item", identity: { k: "rec" } };
-  const reqRecent = { service, model: "m1", purpose: "analyze", subject: "recent-item", identity: { k: "recent" } };
-  const reqJina = { service: "jina", model: null, purpose: "source_listing", subject: `jina-${tag()}`, identity: { url: "https://example.org", day: "2026-09-15" }, requestSummary: { url: "https://example.org" } };
+  const reqLegacyRecent = { service, model: "m1", purpose: "analyze", subject: "recent-item", identity: { k: "recent" } };
+  const reqJinaMid = { service: "jina", model: null, purpose: "source_listing", subject: `jina-mid-${tag()}`, identity: { url: "https://example.org/mid", day: "2026-10-20" }, requestSummary: { url: "https://example.org/mid" } };
+  const reqJinaFresh = { service: "jina", model: null, purpose: "source_listing", subject: `jina-fresh-${tag()}`, identity: { url: "https://example.org/fresh", day: "2026-10-29" }, requestSummary: { url: "https://example.org/fresh" } };
   const reqTweet = { service: "socialdata", model: null, purpose: "x_article", subject: `tweet-${tag()}`, identity: { article: "12345" } };
   answer = () => '{"ok":true}';
   await sql`UPDATE budgets SET per_minute = 1000, per_hour = 1000, per_day = 1000 WHERE service = 'deepseek'`;
   try {
+    // 1. Write-time slimming: completeReceipt immediately strips reasoning/envelope while keeping chatJson zero-cost replay + ledger intact.
+    const immediateReq = {
+      model: "deepseek-flash",
+      purpose: "score_article",
+      subject: immediateSubject,
+      promptVersion: "v2",
+      system: "s",
+      user: `input ${immediateSubject}`,
+      schema: z.object({ ok: z.boolean() }),
+    };
+    const immediateChat = await chatJson(immediateReq);
+    await sql`UPDATE receipts SET response = jsonb_set(response, '{choices,0,message,reasoning_content}', '"long-thought"'::jsonb),
+        request_id = 'req-now', cost = 0.12, currency = 'CNY', cost_basis = 'estimated'
+      WHERE id = ${immediateChat.receiptId}`;
+    await completeReceipt(sql, immediateChat.receiptId);
+    const [nowRow] = await sql<{ status: string; request_id: string; usage: Record<string, unknown>; cost: string; currency: string; response: Record<string, any> }[]>`
+      SELECT status, request_id, usage, cost, currency, response FROM receipts WHERE id = ${immediateChat.receiptId}`;
+    assert.equal(nowRow!.status, "completed");
+    assert.equal(nowRow!.request_id, "req-now");
+    assert.deepEqual(nowRow!.usage, usage);
+    assert.equal(Number(nowRow!.cost), 0.12);
+    assert.equal(nowRow!.currency, "CNY");
+    assert.deepEqual(nowRow!.response, {
+      choices: [{ message: { content: '{"ok":true}' } }],
+      usage,
+      _slimmed: true,
+    });
+    const immediateHitsBefore = provider.hits();
+    const immediateReused = await chatJson(immediateReq);
+    assert.equal(provider.hits() - immediateHitsBefore, 0, "write-time slimmed receipt reuses via chatJson at zero cost");
+    assert.equal(immediateReused.reused, true);
+    assert.equal(immediateReused.receiptId, immediateChat.receiptId);
+    assert.deepEqual(immediateReused.data, { ok: true });
+
+    // 2. Legacy un-slimmed chat row older than chatCutoff still compacts via pruneCompletedReceiptResponses and replays at 0 cost.
     const oldChat = await chatJson({
       model: "deepseek-flash",
       purpose: "group_article",
@@ -483,7 +522,7 @@ test("settled receipt payload pruning slims chat traces and archives windowed fe
       schema: z.object({ ok: z.boolean() }),
     });
     await completeReceipt(sql, oldChat.receiptId);
-    // Attach bulky reasoning_content and envelope metadata like reasoning models emit in production.
+    // Simulate a legacy pre-slimming row carrying bulky reasoning_content and envelope metadata.
     await sql`UPDATE receipts
               SET created_at = ${oldAt}, completed_at = ${oldAt},
                   response = jsonb_build_object(
@@ -497,9 +536,12 @@ test("settled receipt payload pruning slims chat traces and archives windowed fe
                   )
               WHERE id = ${oldChat.receiptId}`;
 
-    const jinaRes = await paidRequest(reqJina, async () => ({ response: { text: "x".repeat(20_000), status: 200 }, usage: { bytes: 20_000 } }));
-    // Listing consumers historically left the receipt received after using its response.
-    await sql`UPDATE receipts SET created_at = ${oldAt}, received_at = ${oldAt} WHERE id = ${jinaRes.receiptId}`;
+    // 3. Collection feed between chatCutoff and collectionCutoff (e.g. 8 days old) compacts under collectionBefore (3d), while a 1d feed stays warm.
+    const jinaMid = await paidRequest(reqJinaMid, async () => ({ response: { text: "x".repeat(20_000), status: 200 }, usage: { bytes: 20_000 } }));
+    await sql`UPDATE receipts SET created_at = ${midAt}, received_at = ${midAt} WHERE id = ${jinaMid.receiptId}`;
+
+    const jinaFresh = await paidRequest(reqJinaFresh, async () => ({ response: { text: "fresh-body", status: 200 }, usage: { bytes: 10 } }));
+    await sql`UPDATE receipts SET created_at = ${freshAt}, received_at = ${freshAt} WHERE id = ${jinaFresh.receiptId}`;
 
     const tweetRes = await paidRequest(reqTweet, async () => ({ response: { id_str: "12345", full_text: "kept" } }));
     await completeReceipt(sql, tweetRes.receiptId);
@@ -512,13 +554,12 @@ test("settled receipt payload pruning slims chat traces and archives windowed fe
     const recRes = await paidRequest(reqReceived, async () => ({ response: { choices: [{ message: { content: '{"unapplied":true}', reasoning_content: "keep" } }] }, usage }));
     await sql`UPDATE receipts SET created_at = ${oldAt} WHERE id = ${recRes.receiptId}`;
 
-    const recentRes = await paidRequest(reqRecent, async () => ({ response: { choices: [{ message: { content: '{"fresh":true}', reasoning_content: "keep" } }] }, usage }));
-    await completeReceipt(sql, recentRes.receiptId);
-    await sql`UPDATE receipts SET created_at = ${recentAt}, completed_at = ${recentAt} WHERE id = ${recentRes.receiptId}`;
+    const recentLegacyRes = await paidRequest(reqLegacyRecent, async () => ({ response: { choices: [{ message: { content: '{"fresh":true}', reasoning_content: "keep" } }] }, usage }));
+    await sql`UPDATE receipts SET status = 'completed', created_at = ${midAt}, completed_at = ${midAt} WHERE id = ${recentLegacyRes.receiptId}`;
 
-    const count = await pruneCompletedReceiptResponses(cutoff);
-    assert.equal(count, 2, "only settled >60d non-eval chat and time-windowed collection payloads are compacted");
-    assert.equal(await pruneCompletedReceiptResponses(cutoff), 0, "compaction is idempotent");
+    const count = await pruneCompletedReceiptResponses(chatCutoff, { collectionBefore: collectionCutoff });
+    assert.equal(count, 2, "only legacy >chatCutoff chat and >collectionCutoff windowed collection payloads are compacted");
+    assert.equal(await pruneCompletedReceiptResponses(chatCutoff, { collectionBefore: collectionCutoff }), 0, "compaction is idempotent");
 
     const [slimmedChat] = await sql<{ status: string; request: Record<string, unknown>; response: Record<string, any>; usage: Record<string, unknown> }[]>`
       SELECT status, request, response, usage FROM receipts WHERE id = ${oldChat.receiptId}`;
@@ -543,24 +584,26 @@ test("settled receipt payload pruning slims chat traces and archives windowed fe
     assert.equal(reusedChat.receiptId, oldChat.receiptId);
     assert.deepEqual(reusedChat.data, { ok: true });
 
-    // Windowed Jina feed blob is archived, and calling the exact archived key refuses rather than paying twice.
-    const [archivedJina] = await sql<{ response: unknown }[]>`SELECT response FROM receipts WHERE id = ${jinaRes.receiptId}`;
+    // Windowed Jina feed past collectionBefore is archived; fresh feed stays readable; calling archived key refuses rather than paying twice.
+    const [archivedJina] = await sql<{ response: unknown }[]>`SELECT response FROM receipts WHERE id = ${jinaMid.receiptId}`;
     assert.equal(isArchivedReceiptResponse(archivedJina!.response), true);
+    const [warmJina] = await sql<{ response: Record<string, unknown> }[]>`SELECT response FROM receipts WHERE id = ${jinaFresh.receiptId}`;
+    assert.equal(warmJina!.response.text, "fresh-body");
     let jinaSent = 0;
-    await assert.rejects(paidRequest(reqJina, async () => { jinaSent += 1; return { response: {} }; }), ReceiptArchivedError);
+    await assert.rejects(paidRequest(reqJinaMid, async () => { jinaSent += 1; return { response: {} }; }), ReceiptArchivedError);
     assert.equal(jinaSent, 0, "archived collection receipt never triggers a second paid call");
 
-    // Non-windowed single-tweet lookup, eval replays, uncompleted received rows, and recent rows stay untouched.
+    // Non-windowed single-tweet lookup, eval replays, uncompleted received rows, and recent legacy rows stay untouched.
     const [tweetRow] = await sql<{ response: unknown }[]>`SELECT response FROM receipts WHERE id = ${tweetRes.receiptId}`;
     assert.deepEqual(tweetRow!.response, { id_str: "12345", full_text: "kept" });
     const [evalRow] = await sql<{ response: Record<string, any> }[]>`SELECT response FROM receipts WHERE id = ${evalRes.receiptId}`;
     assert.equal(evalRow!.response.choices[0].message.reasoning_content, "keep-eval-trace");
     const [recRow] = await sql<{ response: Record<string, any> }[]>`SELECT response FROM receipts WHERE id = ${recRes.receiptId}`;
     assert.equal(recRow!.response.choices[0].message.reasoning_content, "keep");
-    const [recentRow] = await sql<{ response: Record<string, any> }[]>`SELECT response FROM receipts WHERE id = ${recentRes.receiptId}`;
+    const [recentRow] = await sql<{ response: Record<string, any> }[]>`SELECT response FROM receipts WHERE id = ${recentLegacyRes.receiptId}`;
     assert.equal(recentRow!.response.choices[0].message.reasoning_content, "keep");
   } finally {
-    await sql`DELETE FROM receipts WHERE service = ${service} OR subject IN (${chatSubject}, ${reqJina.subject}, ${reqTweet.subject})`;
+    await sql`DELETE FROM receipts WHERE service = ${service} OR subject IN (${immediateSubject}, ${chatSubject}, ${reqJinaMid.subject}, ${reqJinaFresh.subject}, ${reqTweet.subject})`;
   }
 });
 

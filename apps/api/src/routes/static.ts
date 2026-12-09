@@ -5,12 +5,13 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { EDITION_TIMES, SITE } from "@aihot/site";
+import { ENGLISH } from "@aihot/contracts/english";
 import { CONTACT_ALIASES, PUBLIC_INTERFACE_VERSION, robotsForReaders, STANDARD_ROOT_ICONS } from "@aihot/contracts/http-policy";
 import { PUBLIC_API_CATEGORY_KEYS } from "@aihot/contracts/taxonomy";
 import { REPO_ROOT, config } from "@aihot/backend/config";
 import { applyPublicHeaders, etagMatches, sendTextWithEtag } from "../http/respond.ts";
 import { loadSitemap } from "@aihot/backend/publication/sitemap";
-import { llmsTxt, loadLlmsAvailability } from "@aihot/backend/publication/llms";
+import { llmsTxt, llmsTxtEn, loadLlmsAvailability } from "@aihot/backend/publication/llms";
 import { loadContact } from "@aihot/backend/site/contact";
 
 const PUBLIC = path.join(REPO_ROOT, "site/public");
@@ -130,6 +131,14 @@ export function registerStatic(app: FastifyInstance) {
     // Cached like /openapi-v1.json: a release that adds an ability is described everywhere within minutes.
     return sendTextWithEtag(req, reply, text, { etagPrefix: "llms", cacheControl: "public, max-age=300, must-revalidate", contentType: "text/plain; charset=utf-8" });
   });
+
+  if (ENGLISH) {
+    app.get("/en/llms.txt", async (req, reply) => {
+      const text = llmsTxtEn(await loadLlmsAvailability());
+      applyPublicHeaders(reply, { cors: false });
+      return sendTextWithEtag(req, reply, text, { etagPrefix: "en-llms", cacheControl: "public, max-age=300, must-revalidate", contentType: "text/plain; charset=utf-8" });
+    });
+  }
 
   // The site's public files (site/public/), placeholders filled in; one the site does not have is a 404.
   app.get("/robots.txt", (req, reply) => sendFile(req, reply, path.join(PUBLIC, "robots.txt"), { cacheControl: "public, max-age=3600", fill: true }));

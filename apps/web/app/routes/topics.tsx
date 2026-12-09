@@ -40,6 +40,7 @@ export function meta({ loaderData, location }: Route.MetaArgs) {
   const { groups, topics } = loaderData;
   const by = t(groups.map((g) => g.name).join("、"), namesEn(groups.map((g) => groupIn(g, locale).name)));
   const indexed = topics.filter((topic) => topic.indexable);
+  const shown = indexed.length > 0 ? indexed : topics;
   const named = indexed.slice(0, 6).map((topic) => topicName(topic.slug, topic.name, locale).split(" / ")[0]).join(t("、", ", "));
   const base = siteUrl();
   // The page builds its structured data itself: addresses in its language.
@@ -48,8 +49,8 @@ export function meta({ loaderData, location }: Route.MetaArgs) {
     locale,
     title,
     description: t(
-      `按${by}整理 ${topics.length} 个${withSubject("主题")}${named ? `（含 ${named} 等）` : ""}，集中看各方向最新精选与进展。`,
-      `${topics.length} ${SITE.subject} topics across ${by}${named ? `, including ${named}` : ""}: the latest top picks and developments in each, in one place.`,
+      `按${by}整理 ${shown.length} 个${withSubject("主题")}${named ? `（含 ${named} 等）` : ""}，集中看各方向最新精选与进展。`,
+      `${shown.length} ${SITE.subject} topics across ${by}${named ? `, including ${named}` : ""}: the latest top picks and developments in each, in one place.`,
     ),
     path: "/topics",
     image: "/og/pages/topics.png",
@@ -129,6 +130,12 @@ export default function TopicsPage() {
   const t = useT();
   const locale = useLocale();
   const { groups, topics } = useLoaderData<typeof loader>();
+  const indexed = topics.filter((topic) => topic.indexable);
+  // Show only topics meeting the quality gate; fall back to all topics on an empty/fresh install.
+  const visible = indexed.length > 0 ? indexed : topics;
+  const visibleGroups = groups
+    .map((g) => ({ ...groupIn(g, locale), items: visible.filter((topic) => topic.group === g.key) }))
+    .filter((g) => g.items.length > 0);
   return (
     <div className="pb-10">
       <PhoneBar back={BACK} title={t("主题", "Topics")} />
@@ -137,16 +144,16 @@ export default function TopicsPage() {
         <p className="mt-1.5 text-ui-label leading-relaxed text-ink-3">
           {t(
             <>
-              {`按${groups.map((g) => g.name).join("、")}分了 `}
-              <span className="num">{topics.length}</span> 个主题，挑关心的方向看最新动态。
+              {`按${visibleGroups.map((g) => g.name).join("、")}分了 `}
+              <span className="num">{visible.length}</span> 个主题，挑关心的方向看最新动态。
             </>,
             <>
-              <span className="num">{topics.length}</span> topics across {namesEn(groups.map((g) => groupIn(g, locale).name))}. Pick the ones you care about to see the latest.
+              <span className="num">{visible.length}</span> topics across {namesEn(visibleGroups.map((g) => g.name))}. Pick the ones you care about to see the latest.
             </>,
           )}
         </p>
       </header>
-      {groups.map((g) => groupIn(g, locale)).map((g) => (
+      {visibleGroups.map((g) => (
         <section key={g.key} aria-labelledby={`topics-${g.key}`} className="pt-8">
           <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
             <h2 id={`topics-${g.key}`} className="text-ui-body font-bold text-ink">
@@ -155,13 +162,11 @@ export default function TopicsPage() {
             <p className="text-ui-caption text-ink-4">{g.blurb}</p>
           </div>
           <ul className="mt-3 divide-y divide-line-soft overflow-hidden rounded-card border border-line bg-surface lg:mt-3.5 lg:grid lg:grid-cols-3 lg:gap-3 lg:divide-y-0 lg:overflow-visible lg:rounded-none lg:border-0 lg:bg-transparent xl:grid-cols-4">
-            {topics
-              .filter((topic) => topic.group === g.key)
-              .map((topic) => (
-                <li key={topic.slug}>
-                  <TopicCard topic={topic} />
-                </li>
-              ))}
+            {g.items.map((topic) => (
+              <li key={topic.slug}>
+                <TopicCard topic={topic} />
+              </li>
+            ))}
           </ul>
         </section>
       ))}

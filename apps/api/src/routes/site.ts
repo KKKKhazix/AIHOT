@@ -21,10 +21,10 @@ import { loadChangelog, siteMeta } from "@aihot/backend/site/meta";
 import { loadContact, loadMakerAvatar } from "@aihot/backend/site/contact";
 import { loadSiteStats } from "@aihot/backend/site/stats";
 import { itemAvailability } from "@aihot/backend/publication/availability";
-import { listTopicSummaries, loadTopicPage, topicBrowseLinks, topicLastPage } from "@aihot/backend/publication/topics";
+import { listTopicSummaries, loadTopicPage, tagTopics, topicBrowseLinks, topicLastPage } from "@aihot/backend/publication/topics";
 import * as english from "@aihot/backend/publication/english";
 import { registerFeedback } from "./feedback.ts";
-import { loadHot, loadStoryDetail, resolveStory } from "@aihot/backend/publication/stories";
+import { loadHot, loadStoriesArchive, loadStoryDetail, resolveStory, storiesArchiveLastPage } from "@aihot/backend/publication/stories";
 import { listReports, loadReport, reportNavigation, loadReportNavigation, loadReportMonth } from "@aihot/backend/publication/reports";
 import { clampedInt, looseQuery, QueryError, sendJsonWithEtag, sendProblem } from "../http/respond.ts";
 
@@ -112,7 +112,8 @@ function registerReading(app: FastifyInstance, lang: Locale, base: string) {
     ]);
     // Any cache in front and the home page built from this answer share one absolute deadline.
     reply.header("X-Accel-Expires", `@${Math.floor(Date.now() / 1000) + 60}`);
-    return send(req, reply, { ...data, hot }, english.timeline, { etagPrefix: "tl", cacheControl: "public, max-age=60, s-maxage=60" });
+    const topics = tagTopics([...new Set(data.cards.flatMap((c) => c.item.tags))]);
+    return send(req, reply, { ...data, hot, tagTopics: topics }, english.timeline, { etagPrefix: "tl", cacheControl: "public, max-age=60, s-maxage=60" });
   }));
 
   app.get(`${base}/pool`, siteHandler(async (req, reply) => {
@@ -227,6 +228,26 @@ function registerReading(app: FastifyInstance, lang: Locale, base: string) {
     // English cards are clipped once translated (english.hot): the Chinese is read whole.
     const data = await loadHot(en ? (text) => text : undefined);
     return send(req, reply, data, english.hot, { etagPrefix: "hot", cacheControl: "public, max-age=30, s-maxage=30" });
+  }));
+
+  app.get(`${base}/stories`, siteHandler(async (req, reply) => {
+    const raw = looseQuery(req).page ?? "1";
+    const page = /^\d+$/.test(raw) ? Number(raw) : NaN;
+    if (!Number.isInteger(page) || page < 1) {
+      return sendProblem(req, reply, { status: 404, code: "not_found", detail: "stories page not found", cacheControl: "public, max-age=60" });
+    }
+    const data = en ? await english.loadStoriesArchiveEn(page) : await loadStoriesArchive(page);
+    if (!data) {
+      const last = en ? await english.storiesArchiveLastPageEn() : await storiesArchiveLastPage();
+      if (page > last) {
+        return reply.code(307).header("Location", `${base}/stories?page=${last}`).header("Cache-Control", "public, max-age=60").send({ mergedInto: String(last) });
+      }
+      return sendProblem(req, reply, { status: 404, code: "not_found", detail: "stories page not found", cacheControl: "public, max-age=60" });
+    }
+    return sendJsonWithEtag(req, reply, data, {
+      etagPrefix: en ? "en-stories" : "stories",
+      cacheControl: page > 1 ? "public, max-age=60, s-maxage=60" : "public, max-age=60, s-maxage=300",
+    });
   }));
 
   app.get(`${base}/stories/:publicId`, siteHandler(async (req, reply) => {

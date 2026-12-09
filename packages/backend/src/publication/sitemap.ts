@@ -77,7 +77,7 @@ registerLocalCacheInvalidator((scope) => {
  * `newsAt`: the page's own date, which puts it in the news section while recent (and dates it there only).
  * `englishTitle`: an article's, event's or report's English headline for en-news.xml and English identity.
  */
-type Entry = SitemapEntry & { section?: string; newsAt?: Date | null; newsTitle?: string | null; englishTitle?: string | null };
+type Entry = SitemapEntry & { section?: string; newsAt?: Date | null; newsTitle?: string | null; englishTitle?: string | null; enLastmod?: Date | null };
 
 interface ItemDiscoveryRow {
   id: string;
@@ -105,7 +105,7 @@ function inEnglish(entries: Entry[], revisions: boolean): Entry[] {
   return entries.filter((e) => e.english !== false && hasEnglish(e.loc)).map((e) => ({
     loc: inLanguage(e.loc, "en"),
     revision: !revisions || e.revision === undefined ? undefined : sha256(stableJson([e.revision, e.englishTitle ?? null])),
-    lastmod: e.lastmod,
+    lastmod: e.enLastmod !== undefined ? e.enLastmod : e.lastmod,
     newsAt: e.newsAt,
     newsTitle: e.englishTitle ?? undefined,
     ...(e.section ? { section: `en-${e.section}` } : {}),
@@ -335,6 +335,8 @@ async function loadCoreEntries(at: Date, forSitemap: boolean): Promise<Entry[]> 
     }
     if (needed.size) storyEnMap = await englishOf(needed);
   }
+  const zhStoryLastmods: Array<Date | null> = [];
+  const enStoryLastmods: Array<Date | null> = [];
   for (const s of stories) {
     const id = Number(s.id);
     const text = texts?.get(id);
@@ -345,6 +347,10 @@ async function loadCoreEntries(at: Date, forSitemap: boolean): Promise<Entry[]> 
       storyEnMap,
     );
     const enTitle = enReady ? (storyEnMap.get(s.title) ?? (!needsEnglish(s.title) ? s.title : null)) : null;
+    if (forSitemap) {
+      zhStoryLastmods.push(lastmod);
+      if (enReady) enStoryLastmods.push(lastmod);
+    }
     entries.push({
       loc: `/story/${s.public_id}`,
       lastmod,
@@ -355,6 +361,12 @@ async function loadCoreEntries(at: Date, forSitemap: boolean): Promise<Entry[]> 
       englishTitle: enTitle,
     });
   }
+  entries.push({
+    loc: "/stories",
+    lastmod: forSitemap ? maxDate(zhStoryLastmods) : undefined,
+    enLastmod: forSitemap ? maxDate(enStoryLastmods) : undefined,
+    revision: forSitemap ? undefined : sha256(stableJson(stories.map((s) => [s.public_id, s.revision]))),
+  });
 
   for (const m of serverModules()) {
     if (m.sitemap?.entries) entries.push(...(await m.sitemap.entries(!forSitemap)).map((e) => ({ ...e, section: m.name })));

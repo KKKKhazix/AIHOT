@@ -183,3 +183,43 @@ export function withoutSharedNames(targets: readonly MentionTarget[]): MentionTa
     ...(shared.length > 0 ? [{ href: null, names: shared }] : []),
   ];
 }
+
+/**
+ * Unambiguous names for high-value field topics (Agent, MCP, Coding, RAG) used in deterministic
+ * prose auto-linking while preserving `perText` link density limits.
+ */
+export const TOPIC_MENTION_ALIASES: Readonly<Record<string, readonly string[]>> = {
+  agent: ["AI Agent", "Agent", "AI 智能体", "智能体"],
+  mcp: ["Model Context Protocol", "MCP"],
+  coding: ["Vibe Coding", "AI Coding", "AI 编程", "AI 编码"],
+  rag: ["RAG", "检索增强生成"],
+};
+
+/** Optional feature-hub auto-link targets; activated only when both module and route are registered. */
+export const REGISTERED_HUB_MENTIONS: ReadonlyArray<{ module: string; href: string; names: readonly string[] }> = [
+  { module: "codex-reset", href: "/codex-reset", names: ["Codex 额度重置", "Codex 重置卡", "Codex quota reset"] },
+  { module: "codex-reset", href: "/claude-reset", names: ["Claude 额度重置", "Claude quota reset"] },
+  { module: "codex-reset", href: "/antigravity-reset", names: ["Antigravity 额度重置", "Antigravity quota reset"] },
+  { module: "codex-reset", href: "/grok-bot-reset", names: ["Grok Bot 额度重置", "Grok Bot quota reset"] },
+  { module: "free-tokens", href: "/free-tokens", names: ["Token 羊毛", "免费 Token", "免费 API 额度"] },
+];
+
+/** Deterministic mention targets for registered engine topics and optional feature hubs. */
+export function builtinMentionTargets(opts: {
+  topicSlugs: ReadonlySet<string>;
+  installedModules?: ReadonlySet<string>;
+  hasPage?: (path: string) => boolean;
+}): MentionTarget[] {
+  const out: MentionTarget[] = [];
+  for (const [slug, names] of Object.entries(TOPIC_MENTION_ALIASES)) {
+    if (opts.topicSlugs.has(slug)) out.push({ href: `/topics/${slug}`, names: [...names] });
+  }
+  if (opts.installedModules || opts.hasPage) {
+    for (const hub of REGISTERED_HUB_MENTIONS) {
+      if (opts.installedModules && !opts.installedModules.has(hub.module)) continue;
+      if (opts.hasPage && !opts.hasPage(hub.href)) continue;
+      out.push({ href: hub.href, names: [...hub.names] });
+    }
+  }
+  return out;
+}

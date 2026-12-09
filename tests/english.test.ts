@@ -598,7 +598,7 @@ test("the English pages' share images: articles, posters, issues, events, topics
     assert.notEqual(en.headers.etag, zh.headers.etag, `${path}: a card of its own`);
     assert.equal(en.headers["cache-control"], zh.headers["cache-control"], `${path}: its words are in English, so it keeps as long as the Chinese one`);
   }
-  assert.equal((await get("/og/en/pages/free-tokens.png")).statusCode, 404, "a page with no English edition has no English card");
+  assert.equal((await get("/og/en/pages/terms.png")).statusCode, 404, "a page with no English edition has no English card");
   // An article whose words are not in English yet is kept a minute, so its card turns English soon after they are.
   const waiting = await report(await source(`等待翻译的媒体${T}`), { title: `还没翻译的报道${T}`, summary: "还没有英文的摘要。", reason: "还没有英文的理由。" });
   for (const path of [`/og/en/items/${waiting}.png`, `/og/en/posters/${waiting}.png`]) {

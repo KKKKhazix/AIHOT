@@ -226,7 +226,7 @@ function canonicalPublicPath(pathname: string): string | null {
       const actual = parts[i]!;
       if (expected.startsWith(":")) {
         const prev = i > 0 ? pattern[i - 1] : "";
-        const lowercaseParam = expected === ":slug" || (expected === ":key" && prev !== "weekly" && prev !== "daily" && prev !== "monthly");
+        const lowercaseParam = expected === ":slug" || expected === ":pair" || (expected === ":key" && prev !== "weekly" && prev !== "daily" && prev !== "monthly");
         out.push(lowercaseParam ? actual.toLowerCase() : actual);
       } else if (actual.toLowerCase() === expected) {
         out.push(expected);
@@ -332,6 +332,7 @@ const ENGINE_API_PATHS: RegExp[] = [
   /^\/(rss|rss\.xml|atom\.xml)$/,
   /^\/openapi-v1\.json$/,
   /^\/(llms\.txt|robots\.txt|sitemap\.xml|manifest\.webmanifest)$/,
+  ...(ENGLISH ? [/^\/en\/llms\.txt$/] : []),
   /^\/sitemaps\//,
   /^\/\.well-known\//,
   new RegExp(`^\\/(${STANDARD_ROOT_ICONS.map(literal).join("|")})$`),

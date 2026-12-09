@@ -93,6 +93,8 @@ export interface FeedItemSummary extends Pick<ItemSummary, "id" | "title" | "sum
    * so the card can say "同一件事，精选收录的是《…》" instead of claiming a seat of its own.
    */
   sameEvent?: { id: string; title: string } | null;
+  /** Indexable multi-source event this card belongs to, for linking from feed cards. */
+  story?: StoryRef | null;
 }
 
 export interface GroupInfo {
@@ -147,6 +149,8 @@ export interface TimelineFilters {
 export interface TimelineResponse {
   filters: TimelineFilters;
   cards: TimelineCard[];
+  /** Of the cards' tags, each that is a topic's own, with that topic's slug. */
+  tagTopics?: Record<string, string>;
   nextCursor: string | null;
   hot: HotStripEntry[] | null;
   dayCounts: Record<string, number>;
@@ -299,6 +303,27 @@ export interface StoryFactView {
  * pages leave Google to the event page (2026-11-20; previously 2 reports regardless of source).
  */
 export const STORY_INDEX_MIN_SOURCES = 2;
+
+export interface StoryArchiveEntry {
+  publicId: string;
+  title: string;
+  summary: string | null;
+  status: "active" | "watching" | "settled";
+  sourceCount: number;
+  reportCount: number;
+  firstReportAt: string | null;
+  latestAt: string | null;
+  topics: TopicLink[];
+}
+
+export interface StoriesArchiveResponse {
+  entries: StoryArchiveEntry[];
+  page: number;
+  pageCount: number;
+  pageSize: number;
+  total: number;
+  latestAt: string | null;
+}
 
 export interface StoryDetail {
   publicId: string;

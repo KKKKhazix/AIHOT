@@ -78,6 +78,10 @@ export interface LlmsLines {
   guideClients?: string[];
   /** Ways in of its own beside MCP, RSS and the API, a line each after the guide's. */
   ways?: string[];
+  /** Registered canonical paths currently returning 404 on Chinese (e.g. below minimum live item thresholds), omitted from /llms.txt. */
+  inactiveZhPaths?: string[];
+  /** Registered canonical paths currently returning 404 on English (e.g. below minimum live item thresholds), omitted from /en/llms.txt. */
+  inactiveEnPaths?: string[];
 }
 
 /**

@@ -36,14 +36,21 @@ test("scope matching covers both languages, feeds, pages, JSON and Agent Markdow
   assert.equal(shouldEvictPath("/daily/2026-10-01", "lists"), false);
   assert.equal(shouldEvictPath("/api/v1/agent/daily/2026-10-01", "lists"), false);
   assert.equal(shouldEvictPath("/api/v1/agent/leaderboard", "lists"), false);
+  for (const path of ["/topics", "/topics.data", "/topics/openai", "/topics/openai.data", "/en/topics", "/en/topics.data", "/en/topics/openai", "/en/topics/openai.data", "/api/site/topics", "/api/site/topics/openai", "/api/site/en/topics", "/api/site/en/topics/openai", "/leaderboard", "/en/leaderboard", "/leaderboard.md", "/api/site/leaderboard/boards", "/sitemap.xml"]) {
+    assert.ok(shouldEvictPath(path, "leaderboard"), path);
+  }
+  assert.equal(shouldEvictPath("/daily/2026-10-01", "leaderboard"), false);
   assert.equal(shouldEvictPath("/leaderboard", "reset:codex"), false);
 });
 
 test("cache keys preserve data selectors and distinguish strict query errors", () => {
   for (const path of ["/feed.xml", "/en/feed/full.xml", "/aihot-skill/install.sh", "/.well-known/security.txt", "/sitemaps/a.xml", "/contact/qr",
+    "/leaderboard.md", "/leaderboard/prices.md", "/leaderboard/category/coding.md", "/leaderboard/category/coding/prices.md", "/leaderboard/claude-opus-5-5.md", "/en/leaderboard.md",
+    "/api/site/leaderboard/boards", "/api/site/en/leaderboard/boards", "/api/site/leaderboard/models/foo", "/api/site/en/leaderboard/models/foo", "/api/site/leaderboard/sources", "/api/site/leaderboard/rules",
     "/api/site/search/suggestions", "/api/site/en/reports/daily/latest-page", "/api/site/en/items/abc/original"]) {
-    assert.equal(originCacheKey(path, "?ref=a&x=9"), path);
+    assert.equal(originCacheKey(path, "?ref=a&x=9&cb=rand"), path);
   }
+  assert.equal(originCacheKey("/api/site/leaderboard/boards", "?x=%00"), null);
   for (const [path, query, expected] of [
     ["/api/site/en/timeline", "?tag=x&foo=1&cursor=y", "?cursor=y&tag=x"],
     ["/api/site/pool", "?tag=x&q=y&page=2&extra=a", "?page=2&q=y&tag=x"],
@@ -56,8 +63,9 @@ test("cache keys preserve data selectors and distinguish strict query errors", (
   assert.equal(originCacheKey("/api/site/hot", "?x=%00"), null);
   assert.equal(originCacheKey("/api/site/items/abc", "?%00=1"), null);
   assert.equal(originCacheKey("/api/v1/selected/snapshot", "?page=cursor"), null);
-  for (const path of ["/hot", "/en/changelog.data", "/en/story/abc", "/daily/archive", "/topics/a/page/2.data"]) {
-    assert.equal(pageCacheKey(path, "?foo=y&ref=a"), path);
+  for (const path of ["/hot", "/en/changelog.data", "/en/story/abc", "/daily/archive", "/topics/a/page/2.data",
+    "/leaderboard", "/leaderboard.data", "/en/leaderboard", "/en/leaderboard/prices.data", "/leaderboard/category/coding", "/leaderboard/claude-opus-5-5", "/en/leaderboard/rules.data"]) {
+    assert.equal(pageCacheKey(path, "?foo=y&ref=a&cb=rand&from=coding"), path);
   }
   assert.equal(pageCacheKey("/en.data", "?utm_ref=y&q=hello&channel=x"), "/en.data?channel=x&q=hello");
   assert.equal(pageCacheKey("/all", "?foo=y&page=2&tag=x"), "/all?page=2&tag=x");
@@ -69,17 +77,34 @@ test("query permutations share a handler while duplicate, unknown and cursor par
   const cache = attachOriginCache(app, { listenDb: false });
   t.after(() => app.close());
   let reads = 0;
+  let lbReads = 0;
   app.get("/api/v1/items", async (req, reply) => {
     reads++;
     try { strictQuery(req, ["mode", "window"]); } catch { return reply.code(400).send(); }
     return reply.header("cache-control", "public, max-age=60").send("ok");
   });
   app.get("/api/v1/selected/snapshot", async (_req, reply) => reply.header("cache-control", "public, max-age=60").send("ok"));
+  app.get("/leaderboard.md", async (_req, reply) => {
+    lbReads++;
+    return reply.header("cache-control", "public, max-age=120, s-maxage=3600").type("text/markdown; charset=utf-8").send("# board");
+  });
+  app.get("/api/site/leaderboard/boards", async (_req, reply) => {
+    lbReads++;
+    return reply.header("cache-control", "public, max-age=120, s-maxage=3600").send({ ok: true });
+  });
   for (const query of ["mode=all&window=24h", "window=24h&mode=all"]) assert.equal((await app.inject("/api/v1/items?" + query)).statusCode, 200);
   assert.equal(reads, 1);
+  // Random cache-buster queries on leaderboard Markdown and site JSON must hit the cached object once.
+  for (const u of ["/leaderboard.md", "/leaderboard.md?cb=1", "/leaderboard.md?cb=2&v=rand"]) {
+    assert.equal((await app.inject(u)).statusCode, 200);
+  }
+  for (const u of ["/api/site/leaderboard/boards", "/api/site/leaderboard/boards?cb=1", "/api/site/leaderboard/boards?foo=bar"]) {
+    assert.equal((await app.inject(u)).statusCode, 200);
+  }
+  assert.equal(lbReads, 2);
   for (const query of ["mode=all&window=24h&b=1", "mode=all&window=24h&mode=all"]) assert.equal((await app.inject("/api/v1/items?" + query)).statusCode, 400);
   await app.inject("/api/v1/selected/snapshot?page=cursor");
-  assert.equal(cache.stats().entries, 1);
+  assert.equal(cache.stats().entries, 3);
 });
 
 test("narrow invalidation affects only matching active misses, whose followers share one retry", async (t) => {

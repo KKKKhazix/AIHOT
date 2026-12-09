@@ -2,6 +2,7 @@
 // Notifications emitted inside a transaction are delivered by PostgreSQL atomically on COMMIT,
 // so origin HTTP caches in api and web evict changed or withdrawn content before or as CDN purge runs.
 import postgres from "postgres";
+import { LEADERBOARD_NEWS_SCOPE } from "@aihot/contracts/http-cache";
 import { config } from "../config.ts";
 import { sql, type Db } from "../db.ts";
 
@@ -34,6 +35,7 @@ export function matchesCacheScope(scope: string, interested: ReadonlySet<string>
   if (scope.startsWith("article:")) return matchArticle || scope === "article:";
   if (scope.startsWith("content-wide:")) return matchArticle || scope === "content-wide:";
   if (scope.startsWith("reset:")) return scope === "reset:";
+  if (LEADERBOARD_NEWS_SCOPE.test(scope)) return matchesCacheScope("leaderboard", interested, matchArticle);
   // Empty, "all", and future scopes evict every read model.
   return !namedScopes.has(scope);
 }

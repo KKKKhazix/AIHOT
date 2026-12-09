@@ -715,7 +715,7 @@ async function waitForCondition(check: () => Promise<boolean>, timeoutMs = 3_000
   assert.ok(await check(), "condition was not met before timeout");
 }
 
-test("value-tiered pre-translation skips cold unselected items and isolated single-source stories, while keeping multi-source indexable stories and historical selected items covered", { skip: ENGLISH === null }, async () => {
+test("value-tiered pre-translation covers recent 全部动态 but skips older unselected items and isolated single-source stories, while keeping multi-source indexable stories and historical selected items covered", { skip: ENGLISH === null }, async () => {
   const coldSrc = await source(`冷门来源${T}`);
   const multiSrcA = await source(`多源甲媒体${T}`);
   const multiSrcB = await source(`多源乙媒体${T}`);
@@ -726,7 +726,12 @@ test("value-tiered pre-translation skips cold unselected items and isolated sing
   const [isolatedFact] = await sql<{ id: number }[]>`
     INSERT INTO facts (public_id, story_id, title) VALUES (${`f-${T}-iso`}, ${isolatedStory!.id}, ${`孤立冷门进展${T}`}) RETURNING id`;
   const coldPoolId = await unselectedReport(coldSrc, { title: `冷门未精选报道${T}`, summary: `冷门未精选摘要${T}。`, reason: `冷门隐藏理由${T}。`, score: 65 }, isolatedFact!.id);
+  await sql`UPDATE publications SET timeline_at = now() - interval '10 days', updated_at = now() - interval '10 days' WHERE article_id = ${coldPoolId}`;
   const lowScoreId = await unselectedReport(coldSrc, { title: `低分池报道${T}`, summary: `低分池摘要${T}。`, score: 20 });
+  // A new unselected item 全部动态 lists (/en/all, the English all-feed, v1, MCP): translated in the background.
+  const browsedId = await unselectedReport(coldSrc, { title: `新近全部动态报道${T}`, summary: `新近全部动态摘要${T}。`, reason: `新近隐藏理由${T}。`, score: 55 });
+  // Reached by the recent pass alone (its last update is older than any updated_at watermark).
+  await sql`UPDATE publications SET timeline_at = now() - interval '2 days', updated_at = now() - interval '10 days' WHERE article_id = ${browsedId}`;
 
   // 2. Multi-source (>= 2) story whose reports are unselected and which has no digest/summary:
   // background must still translate its title, fact, and fallback origin excerpt so enIndexable & /en/stories stay green.
@@ -747,9 +752,13 @@ test("value-tiered pre-translation skips cold unselected items and isolated sing
   await translateEnglish(RUN);
   const sent = requests.slice(before).flat();
 
-  // Cold unselected items and isolated single-source stories are NOT pre-translated in background.
-  assert.ok(!sent.includes(`冷门未精选报道${T}`), "unselected pool item must skip background pre-translation");
-  assert.ok(!sent.includes(`冷门未精选摘要${T}。`), "unselected pool summary must skip background pre-translation");
+  // Recent 全部动态 is pre-translated (title and summary; an unselected report's reason is never shown, so never sent).
+  assert.ok(sent.includes(`新近全部动态报道${T}`) && sent.includes(`新近全部动态摘要${T}。`), "recent 全部动态 item is pre-translated");
+  assert.ok(!sent.includes(`新近隐藏理由${T}。`), "an unselected report's hidden reason is never sent");
+  assert.ok(browsedId);
+  // Older unselected items, below-floor items and isolated single-source stories are NOT pre-translated in background.
+  assert.ok(!sent.includes(`冷门未精选报道${T}`), "older unselected pool item must skip background pre-translation");
+  assert.ok(!sent.includes(`冷门未精选摘要${T}。`), "older unselected pool summary must skip background pre-translation");
   assert.ok(!sent.includes(`低分池报道${T}`), "low-score pool item must skip background pre-translation");
   assert.ok(!sent.includes(`孤立冷门事件${T}`), "isolated single-source unselected story must skip background pre-translation");
   assert.ok(!sent.includes(`孤立冷门进展${T}`), "isolated single-source story fact must skip background pre-translation");
@@ -771,6 +780,12 @@ test("value-tiered pre-translation skips cold unselected items and isolated sing
   const beforeEdit = requests.length;
   await translateEnglish(RUN);
   assert.ok(requests.slice(beforeEdit).flat().includes(`历史精选改稿${T}`), "edited historical selected item (>24h ago) is caught via persisted english.items_updated watermark");
+
+  // An edit to an unselected item 全部动态 still lists (10 days old: past the recent pass, within 30 days) goes through the watermark.
+  await sql`UPDATE publications SET title = ${`冷门未精选改稿${T}`}, updated_at = now() WHERE article_id = ${coldPoolId}`;
+  const beforeColdEdit = requests.length;
+  await translateEnglish(RUN);
+  assert.ok(requests.slice(beforeColdEdit).flat().includes(`冷门未精选改稿${T}`), "an edit to a 10-day-old 全部动态 item is translated again");
 
   // 4. Multi-source story reaching STORY_INDEX_MIN_SOURCES via a public mention report matches sitemap.ts / stories.ts.
   const mentionSrcA = await source(`提及归档甲${T}`);

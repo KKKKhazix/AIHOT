@@ -2,6 +2,7 @@
 // and the site's modules'. An English page leads only to pages that have an English edition.
 import type { ReactNode } from "react";
 import { NAV, SITE, subjectAfter, withSubject } from "@aihot/site";
+import { hasRegisteredPage } from "@aihot/contracts/reader-pages";
 import { webModules } from "../../site-modules";
 import { L, hasEnglish, type Locale, type Phrase, type Text } from "../../lib/i18n";
 import {
@@ -166,4 +167,25 @@ export function rail(locale: Locale): Tab[] {
 export function railIsActive(tab: Tab, pathname: string, screenTab: TabKey | undefined): boolean {
   if (tab.key === "me") return pathname === tab.to || screenTab === "me";
   return sidebarIsActive({ to: tab.to, end: tab.to === "/", covers: tab.covers }, pathname);
+}
+
+const EVERGREEN_HUB_CANDIDATES: ReadonlyArray<{ to: string; label: Phrase; navKey?: string }> = [
+  { to: "/stories", label: L("事件档案", "Stories") },
+  { to: "/daily/archive", label: L("日报归档", "Daily Archive"), navKey: "/daily" },
+  { to: "/topics", label: L("主题索引", "Topics") },
+  { to: "/leaderboard", label: L("模型榜", "Leaderboard") },
+  { to: "/leaderboard/prices", label: L("模型价格", "API Prices"), navKey: "/leaderboard" },
+  { to: "/leaderboard/open-weights", label: L("开源模型榜", "Open-Weight Models"), navKey: "/leaderboard" },
+  { to: "/free-tokens", label: L("Token 羊毛", "Free Tokens") },
+  { to: "/free-tokens/api", label: L("免费 API 额度", "Free API Credits"), navKey: "/free-tokens" },
+  { to: "/codex-reset", label: L("额度重置监控", "Reset Tracker") },
+];
+
+/** Evergreen hub links registered in this edition and available in `locale` (OSS builds keep engine routes only). */
+export function evergreenHubLinks(locale: Locale): Array<{ to: string; label: Phrase }> {
+  return EVERGREEN_HUB_CANDIDATES.filter((item) =>
+    hasRegisteredPage(item.to)
+    && inNav(item.navKey ?? item.to)
+    && inLanguage(item.to, locale),
+  ).map(({ to, label }) => ({ to, label }));
 }

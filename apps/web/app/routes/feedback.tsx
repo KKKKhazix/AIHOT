@@ -146,12 +146,13 @@ export default function FeedbackPage() {
   const locale = useLocale();
   const [params] = useSearchParams();
   // The guide comes with the button's navigation, which the server never sees: a page the server drew starts with
-  // the site's own words, and turns to the guide once hydrated. Guides are written in Chinese only (their modules'
-  // pages have no English edition), so English pages keep the site's own words.
+  // the site's own words, and turns to the guide once hydrated. Bilingual guides render in both languages; any
+  // Chinese-only string guide stays on Chinese pages so English pages never show untranslated Chinese.
   const { state: navigation, pathname, search, key: visit } = useLocation();
   const navigate = useNavigate();
   const hydrated = useHydrated();
-  const guide = hydrated && locale === "zh" ? guideFor(navigation) : null;
+  const rawGuide = hydrated ? guideFor(navigation) : null;
+  const guide = rawGuide && (locale === "zh" || typeof rawGuide.title !== "string") ? rawGuide : null;
   const [draft, setDraft] = useState<Draft>({ content: "", email: "", pageUrl: "" });
   const [shot, setShot] = useState<{ file: File; url: string } | null>(null);
   const [state, setState] = useState<{ kind: "idle" | "sending" | "done" | "error"; message?: string; id?: number }>({ kind: "idle" });
@@ -293,10 +294,10 @@ export default function FeedbackPage() {
   return (
     <>
     <PhoneBar back={BACK} title={t("反馈", "Feedback")} />
-    <ReadingLayout aside={<FeedbackAside tips={guide?.tips ?? TIPS.map((tip) => t(tip))} />}>
+    <ReadingLayout aside={<FeedbackAside tips={(guide?.tips ?? TIPS).map((tip) => t(tip))} />}>
       <header>
-        <h1 data-page-title="" className="text-ui-heading-lg font-semibold leading-[1.3] text-ink">{guide?.title ?? t("说说你的想法", "Tell us what you think")}</h1>
-        <p className="mt-2 text-ui-body-sm-plus leading-relaxed text-ink-3">{guide?.lead ?? t(SITE.feedbackLead, ENGLISH?.feedback.lead ?? SITE.feedbackLead)}</p>
+        <h1 data-page-title="" className="text-ui-heading-lg font-semibold leading-[1.3] text-ink">{guide ? t(guide.title) : t("说说你的想法", "Tell us what you think")}</h1>
+        <p className="mt-2 text-ui-body-sm-plus leading-relaxed text-ink-3">{guide ? t(guide.lead) : t(SITE.feedbackLead, ENGLISH?.feedback.lead ?? SITE.feedbackLead)}</p>
       </header>
 
       <form
@@ -328,7 +329,7 @@ export default function FeedbackPage() {
                 maxLength={MAX_TEXT}
                 value={draft.content}
                 onChange={(e) => setDraft({ ...draft, content: e.target.value })}
-                placeholder={guide?.example ?? t(SITE.feedbackExample, ENGLISH?.feedback.example ?? SITE.feedbackExample)}
+                placeholder={guide ? t(guide.example) : t(SITE.feedbackExample, ENGLISH?.feedback.example ?? SITE.feedbackExample)}
                 className={`${field} block resize-y px-4 pb-8 pt-3.5 text-ui-body-lg leading-relaxed sm:text-ui-body-sm-plus`}
               />
               <span className="mono pointer-events-none absolute bottom-3 right-4 text-ui-caption-sm text-ink-4">

@@ -2,7 +2,8 @@
 // by the topic's name and the company's organisation names, and the installed modules' pages. A page's
 // payload carries the ones its texts name; the page links them where a reader meets them first.
 import { isCacheNotifyConnected, matchesCacheScope, registerLocalCacheInvalidator } from "../lib/cache-notify.ts";
-import { prepareMentionLookup, withoutSharedNames, type MentionTarget } from "@aihot/contracts/mentions";
+import { builtinMentionTargets, prepareMentionLookup, withoutSharedNames, type MentionTarget } from "@aihot/contracts/mentions";
+import { hasRegisteredPage } from "@aihot/contracts/reader-pages";
 import { ENTITIES } from "../editorial/vocabulary.ts";
 import { cached, type Cached } from "../lib/cache.ts";
 import { serverModules, type ServerModule } from "../modules.ts";
@@ -30,7 +31,12 @@ function dictionary(): Promise<Lookup> {
   if (!d) {
     d = cached(async () => {
       const pages = await Promise.all(modules.map((m) => m.mentions?.() ?? []));
-      return prepareMentionLookup(withoutSharedNames([...pages.flat(), ...companyTargets()]));
+      const builtins = builtinMentionTargets({
+        topicSlugs: new Set(TOPICS.map((t) => t.slug)),
+        installedModules: new Set(modules.map((m) => m.name)),
+        hasPage: hasRegisteredPage,
+      });
+      return prepareMentionLookup(withoutSharedNames([...pages.flat(), ...companyTargets(), ...builtins]));
     }, { freshMs: 5 * 60_000, maxStaleMs: 60 * 60_000, listenHealthy: isCacheNotifyConnected });
     dictionaries.set(modules, d);
   }

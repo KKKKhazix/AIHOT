@@ -130,11 +130,12 @@ export function rewriteCacheControl(lifetime: ParsedCacheLifetime, nowMs: number
   return out;
 }
 
-const LIST_AND_STORY_PATH = /^\/(?:en(?:\.data)?$|_\.data$|(?:en\/)?(?:$|all(?:\/|\.data|$)|hot(?:\/|\.data|$)|story\/|topics(?:\/|\.data|$)|feed|sitemap))/;
+const LIST_AND_STORY_PATH = /^\/(?:en(?:\.data)?$|_\.data$|(?:en\/)?(?:$|all(?:\/|\.data|$)|hot(?:\/|\.data|$)|stories(?:\/|\.data|$)|story\/|topics(?:\/|\.data|$)|feed|sitemap))/;
 const LIST_AND_STORY_API = /^\/api\/(?:v1|site)\/(?:en\/)?(?:items|timeline|pool|hot(?:-topics)?|stories|groups|topics|selected|search[-/]suggestions|stats|agent\/(?:latest|search|hot|stories))(?:\/|$)/;
 const REPORT_PATH = /^\/(?:en\/)?(?:daily|weekly|monthly|feed\/(?:daily|weekly|monthly)|sitemap)(?:\/|\.data|\.xml|$)/;
 const REPORT_API = /^\/api\/(?:v1|site)\/(?:en\/)?(?:dailies|weeklies|monthlies|reports|agent\/(?:daily|weekly|monthly))(?:\/|$)/;
-const STORY_OR_FULL_FEED = /^\/(?:en\/)?(?:story\/|feed\/full|sitemap)|^\/api\/(?:v1|site)\/(?:en\/)?(?:agent\/)?stories(?:\/|$)/;
+const STORY_OR_FULL_FEED = /^\/(?:en\/)?(?:stories(?:\/|\.data|$)|story\/|feed\/full|sitemap)|^\/api\/(?:v1|site)\/(?:en\/)?(?:agent\/)?stories(?:\/|$)/;
+const STORIES_ONLY = /^\/(?:en\/)?(?:stories(?:\/|\.data|$)|story\/|sitemap)|^\/api\/(?:v1|site)\/(?:en\/)?(?:agent\/)?stories(?:\/|$)/;
 const TOPIC_PATH = /^\/(?:en\/)?topics(?:\/|\.data|$)|^\/api\/site\/(?:en\/)?topics(?:\/|$)/;
 
 /**
@@ -147,6 +148,9 @@ export function shouldEvictPath(pathname: string, scope: string): boolean {
   const path = canonicalCachePath(pathname);
   if (scope === "lists") {
     return LIST_AND_STORY_PATH.test(path) || LIST_AND_STORY_API.test(path);
+  }
+  if (scope === "stories") {
+    return STORIES_ONLY.test(path);
   }
   if (scope.startsWith("article:")) {
     const id = scope.slice("article:".length);
@@ -182,7 +186,7 @@ export function shouldEvictPath(pathname: string, scope: string): boolean {
   return true;
 }
 
-const QUERYLESS_FILES = /^\/(?:robots\.txt|manifest\.webmanifest|openapi-v1\.json|openapi\.yaml|llms\.txt|sitemap\.xml|favicon\.ico|icon\.png|apple-icon\.png|aihot-logo\.svg|free-tokens\.md|\.well-known\/(?:security\.txt|ai-plugin\.json|skills\/index\.json)|(?:en\/)?feed\.xml|(?:en\/)?feed\/.*|(?:en\/)?leaderboard(?:\/.*)?\.md|(?:aihot-skill|sitemaps|contact)\/.*)$/;
+const QUERYLESS_FILES = /^\/(?:robots\.txt|manifest\.webmanifest|openapi-v1\.json|openapi\.yaml|(?:en\/)?llms\.txt|sitemap\.xml|favicon\.ico|icon\.png|apple-icon\.png|aihot-logo\.svg|(?:en\/)?free-tokens\.md|\.well-known\/(?:security\.txt|ai-plugin\.json|skills\/index\.json)|(?:en\/)?feed\.xml|(?:en\/)?feed\/.*|(?:en\/)?leaderboard(?:\/.*)?\.md|(?:aihot-skill|sitemaps|contact)\/.*)$/;
 const SITE_QUERYLESS = /^\/(?:meta|contact|stats|changelog|topics|hot|free-tokens(?:\/ended)?|search\/suggestions|leaderboard(?:\/.+)?|items\/(?!availability$)[^/]+(?:\/original)?|stories\/[^/]+(?:\/followups)?|reports\/.+)$/;
 const HOME_PARAMS = new Set(["channel", "category", "tag", "q"]);
 const POOL_PARAMS = new Set([...HOME_PARAMS, "tab", "page"]);
@@ -212,7 +216,7 @@ export function originCacheKey(path: string, search: string): string | null {
     if (SITE_QUERYLESS.test(route)) return path;
     if (route === "/timeline") return sortedKey(path, params, TIMELINE_PARAMS);
     if (route === "/pool") return sortedKey(path, params, POOL_PARAMS);
-    if (/^\/topics\/[^/]+$/.test(route)) return sortedKey(path, params, PAGE_PARAM);
+    if (route === "/stories" || /^\/topics\/[^/]+$/.test(route)) return sortedKey(path, params, PAGE_PARAM);
   }
   if (new Set(params.keys()).size !== params.size) return path + search;
   return sortedKey(path, params);
@@ -221,7 +225,7 @@ export function originCacheKey(path: string, search: string): string | null {
 export function pageCacheKey(path: string, search: string): string {
   if (!search) return path;
   const route = path.replace(/\.data$/, "").replace(/^\/en(?=\/|$)/, "") || "/";
-  if (/^\/(?:hot|about|changelog|privacy|terms|more|starred|feedback|free-tokens|(?:items|story)\/.+|(?:daily|weekly|monthly|topics|leaderboard)(?:\/.*)?)$/.test(route)) return path;
+  if (/^\/(?:hot|about|changelog|privacy|terms|more|starred|feedback|(?:items|story)\/.+|(?:daily|weekly|monthly|topics|stories|leaderboard|free-tokens)(?:\/.*)?)$/.test(route)) return path;
   const allow = route === "/" || route === "/_" ? HOME_PARAMS : route === "/all" ? POOL_PARAMS : undefined;
   return sortedKey(path, new URLSearchParams(search), allow, true);
 }

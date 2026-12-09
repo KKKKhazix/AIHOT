@@ -1,6 +1,6 @@
 // Stories (events) and the hot ranking through the public read layer. The website sees heat values;
 // v1 and MCP only see ranks and counts.
-import type { HeatPoint, HotResponse, StoryDetail, StoryReportView } from "@aihot/contracts/site";
+import { STORY_INDEX_MIN_SOURCES, type HeatPoint, type HotResponse, type StoriesArchiveResponse, type StoryArchiveEntry, type StoryDetail, type StoryReportView, type TopicLink } from "@aihot/contracts/site";
 import { SITE } from "@aihot/site";
 import { sql } from "../db.ts";
 import { survivingStory } from "../events/identity.ts";
@@ -13,7 +13,7 @@ import { pickRepresentative, REPRESENTATIVE_COLUMNS, type RepresentativeIdentity
 import { compositeCondition, evidenceCondition, listedCondition, storyReportCondition } from "./scope.ts";
 import { publicSourceName } from "./rules.ts";
 import { latestHotRanking, rankingParticipants } from "./hot.ts";
-import { storyTexts } from "./story-text.ts";
+import { storyOriginSummaries, storyTexts, type StoryText } from "./story-text.ts";
 import { topicsOfStoryFromReports } from "./topics.ts";
 import { mentionsIn } from "./mentions.ts";
 import { itemUrl, storyUrl, v1StoryApiUrl } from "./links.ts";
@@ -263,12 +263,148 @@ export function cardText(text: string | null, max = 480): string | null {
 const hotTexts = cachedByKey((ranking: HotRanking) => String(ranking.id), (ranking) => storyTexts(ranking.entries.map((e) => e.storyId)), hotOptions);
 
 registerLocalCacheInvalidator(scope => {
-  if (matchesCacheScope(scope, ["lists", "hot"])) {
+  if (matchesCacheScope(scope, ["lists", "hot", "stories"])) {
     hotCovers.clear();
     hotTexts.clear();
+    storiesArchiveIndex.clear();
   }
   if (matchesCacheScope(scope, [], false)) clocks.clear();
 });
+
+export const STORIES_ARCHIVE_PAGE_SIZE = 30;
+
+export interface StoryArchiveIndexRow {
+  id: number;
+  publicId: string;
+  title: string;
+  sourceCount: number;
+  reportCount: number;
+  firstReportAt: Date | null;
+  latestAt: Date | null;
+}
+
+async function readStoriesArchiveIndex(now: Date): Promise<StoryArchiveIndexRow[]> {
+  const rows = await sql<{
+    id: number;
+    public_id: string;
+    title: string;
+    source_count: number;
+    report_count: number;
+    first_report_at: Date | null;
+    latest_at: Date | null;
+  }[]>`
+    SELECT st.id, st.public_id::text AS public_id, st.title,
+      members.sources::int AS source_count,
+      members.reports::int AS report_count,
+      members.first_report_at,
+      coalesce(members.latest_at, st.latest_at) AS latest_at
+    FROM stories st JOIN LATERAL (
+      SELECT count(DISTINCT p.source_id) AS sources,
+        count(DISTINCT p.article_id) AS reports,
+        min(coalesce(p.published_at, p.discovered_at)) FILTER (WHERE fa.role <> 'mention' AND NOT ${compositeCondition()}) AS first_report_at,
+        max(coalesce(p.published_at, p.discovered_at)) AS latest_at
+      FROM facts f JOIN fact_articles fa ON fa.fact_id = f.id JOIN publications p ON p.article_id = fa.article_id
+      JOIN sources s ON s.id = p.source_id
+      WHERE f.story_id = st.id AND ${storyReportCondition(now)}
+    ) members ON true
+    WHERE st.merged_into IS NULL AND EXISTS (
+      SELECT 1 FROM facts f JOIN fact_articles fa ON fa.fact_id = f.id JOIN publications p ON p.article_id = fa.article_id
+      WHERE f.story_id = st.id AND ${evidenceCondition()} AND ${listedCondition(now)})
+      AND members.sources >= ${STORY_INDEX_MIN_SOURCES}
+    ORDER BY coalesce(members.latest_at, st.latest_at) DESC NULLS LAST, st.id DESC`;
+  return rows.map((r) => ({
+    id: Number(r.id),
+    publicId: r.public_id,
+    title: r.title,
+    sourceCount: Number(r.source_count),
+    reportCount: Number(r.report_count),
+    firstReportAt: r.first_report_at,
+    latestAt: r.latest_at,
+  }));
+}
+
+const storiesArchiveIndex = cached(() => readStoriesArchiveIndex(new Date()), {
+  freshMs: 60_000, maxStaleMs: 180_000, listenHealthy: isCacheNotifyConnected,
+});
+
+/** Indexable multi-source stories ordered newest first; reads afresh when a clock is supplied. */
+export function getStoriesArchiveIndex(now?: Date): Promise<StoryArchiveIndexRow[]> {
+  return now ? readStoriesArchiveIndex(now) : storiesArchiveIndex.get();
+}
+
+const ARCHIVE_STORY_TOPICS = 3;
+
+/** Batch-loads top topics for a page of stories from their public evidence reports. */
+export async function storyTopicsByStoryId(storyIds: number[], now: Date): Promise<Map<number, TopicLink[]>> {
+  if (storyIds.length === 0) return new Map();
+  const rows = await sql<{ story_id: number; title: string; originalTitle: string | null; tags: string[] }[]>`
+    SELECT DISTINCT ON (f.story_id, p.article_id) f.story_id, p.title, p.original_title AS "originalTitle", p.tags
+    FROM facts f JOIN fact_articles fa ON fa.fact_id = f.id JOIN publications p ON p.article_id = fa.article_id
+    JOIN sources s ON s.id = p.source_id
+    WHERE f.story_id = ANY(${storyIds}::bigint[]) AND ${evidenceCondition()} AND ${storyReportCondition(now)}
+    ORDER BY f.story_id, p.article_id`;
+  const byStory = Map.groupBy(rows, (r) => Number(r.story_id));
+  return new Map(storyIds.map((id) => [id, topicsOfStoryFromReports(byStory.get(id) ?? []).slice(0, ARCHIVE_STORY_TOPICS)]));
+}
+
+/** Latest coverage timestamp matching the archive index sort key (never bumped by digest rewrites). */
+export function effectiveStoryLatestAt(row: StoryArchiveIndexRow, text?: StoryText): Date | null {
+  return row.latestAt ?? text?.latest?.at ?? null;
+}
+
+/** Status badge for a story archive entry at `now`. */
+export function archiveStoryStatus(latestAt: Date | null, now: number): "active" | "watching" | "settled" {
+  return storyStatusFor(latestAt, now);
+}
+
+/** Browseable paginated archive of indexable multi-source stories (Chinese edition). */
+export async function loadStoriesArchive(page: number, now?: Date): Promise<StoriesArchiveResponse | null> {
+  if (!Number.isInteger(page) || page < 1) return null;
+  const rows = await getStoriesArchiveIndex(now);
+  const pageCount = Math.max(1, Math.ceil(rows.length / STORIES_ARCHIVE_PAGE_SIZE));
+  if (page > pageCount) return null;
+  const at = now ?? new Date();
+  const slice = rows.slice((page - 1) * STORIES_ARCHIVE_PAGE_SIZE, page * STORIES_ARCHIVE_PAGE_SIZE);
+  const ids = slice.map((r) => r.id);
+  const [texts, topicsMap] = await Promise.all([
+    storyTexts(ids, now),
+    storyTopicsByStoryId(ids, at),
+  ]);
+  const needOrigin = ids.filter((id) => {
+    const t = texts.get(id);
+    return !t?.digest && !t?.summary;
+  });
+  const origins = needOrigin.length ? await storyOriginSummaries(needOrigin, at) : new Map<number, string>();
+  const entries: StoryArchiveEntry[] = slice.map((r) => {
+    const t = texts.get(r.id);
+    const latestAt = effectiveStoryLatestAt(r, t);
+    return {
+      publicId: r.publicId,
+      title: r.title,
+      summary: cardText(t?.digest ?? t?.summary ?? origins.get(r.id) ?? null, 240),
+      status: storyStatusFor(latestAt, at.getTime()),
+      sourceCount: r.sourceCount,
+      reportCount: r.reportCount,
+      firstReportAt: r.firstReportAt?.toISOString() ?? null,
+      latestAt: latestAt?.toISOString() ?? null,
+      topics: topicsMap.get(r.id) ?? [],
+    };
+  });
+  return {
+    entries,
+    page,
+    pageCount,
+    pageSize: STORIES_ARCHIVE_PAGE_SIZE,
+    total: rows.length,
+    latestAt: entries[0]?.latestAt ?? rows[0]?.latestAt?.toISOString() ?? null,
+  };
+}
+
+/** Last page of the Chinese multi-source stories archive (always >= 1). */
+export async function storiesArchiveLastPage(now?: Date): Promise<number> {
+  const rows = await getStoriesArchiveIndex(now);
+  return Math.max(1, Math.ceil(rows.length / STORIES_ARCHIVE_PAGE_SIZE));
+}
 
 /** `clip`: English pages clip after translating (publication/english.ts hot). */
 export async function loadHot(clip: (text: string | null) => string | null = cardText, knownRanking?: HotRanking): Promise<HotResponse> {

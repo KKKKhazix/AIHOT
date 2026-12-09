@@ -168,6 +168,8 @@ export function pageMeta(input: PageMetaInput): MetaDescriptor[] {
 export function organizationLd() {
   const base = siteUrl();
   const founder = SITE.organization.founder;
+  const orgSameAs = (SITE.organization as { sameAs?: readonly string[] }).sameAs ?? [];
+  const sameAs = [...new Set([...orgSameAs, ...(SITE.github ? [SITE.github] : [])])];
   return {
     "@context": "https://schema.org",
     "@type": "Organization",
@@ -175,6 +177,7 @@ export function organizationLd() {
     name: SITE.organization.name,
     url: base,
     logo: `${base}/icon.png`,
+    ...(sameAs.length ? { sameAs } : {}),
     ...(founder ? {
       founder: {
         "@type": "Person",
@@ -482,6 +485,42 @@ export function storyArticleLd(story: StoryDetail, locale: Locale) {
     image: `/og/stories/${story.publicId}.png`,
     section: story.topics.map((t) => topicName(t.slug, t.name, locale)),
   });
+}
+
+/** A browseable multi-source stories archive page (`/stories` / `/en/stories`): CollectionPage with ItemList. */
+export function storiesArchiveLd(input: {
+  locale: Locale;
+  path: string;
+  name: string;
+  description: string;
+  dateModified: string | null;
+  entries: Array<{ publicId: string; title: string }>;
+}) {
+  const url = address(input.path, input.locale);
+  return {
+    "@context": "https://schema.org",
+    "@type": "CollectionPage",
+    "@id": `${url}#collection`,
+    url,
+    name: input.name,
+    description: input.description,
+    inLanguage: inLanguage(input.locale),
+    isPartOf: websiteRef(input.locale),
+    ...(input.dateModified ? { dateModified: input.dateModified } : {}),
+    ...(input.entries.length > 0 ? {
+      mainEntity: {
+        "@type": "ItemList",
+        itemListOrder: "https://schema.org/ItemListOrderDescending",
+        numberOfItems: input.entries.length,
+        itemListElement: input.entries.map((entry, i) => ({
+          "@type": "ListItem",
+          position: i + 1,
+          name: entry.title,
+          url: address(`/story/${entry.publicId}`, input.locale),
+        })),
+      },
+    } : {}),
+  };
 }
 
 /** A topic page: the collection, when a report last reached it, and the lists its parts show. */

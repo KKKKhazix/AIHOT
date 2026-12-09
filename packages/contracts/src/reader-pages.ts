@@ -19,6 +19,8 @@ export const READER_PAGES: readonly ReaderPage[] = [
   { path: "items/:id", file: "routes/item.tsx" },
   { path: "items/:id/original", file: "routes/item.tsx", id: "item-original" },
   { path: "hot", file: "routes/hot.tsx" },
+  { path: "stories", file: "routes/stories.tsx", id: "stories" },
+  { path: "stories/page/:page", file: "routes/stories.tsx", id: "stories-page" },
   { path: "story/:publicId", file: "routes/story.tsx" },
   { path: "daily", file: "routes/report-latest.tsx", id: "daily-latest" },
   { path: "daily/archive", file: "routes/daily-archive.tsx" },
@@ -39,6 +41,24 @@ export const READER_PAGES: readonly ReaderPage[] = [
   { path: "starred", file: "routes/starred.tsx" },
   { path: "agent", file: "routes/agent.tsx" },
 ];
+
+let registered: readonly string[] | null = null;
+
+/** Every public page registered on this site (the engine's and the installed modules' non-gray, non-admin pages). */
+export function registeredPages(): readonly string[] {
+  registered ??= [
+    ...READER_PAGES.map((p) => `/${p.path}`),
+    ...MODULES.flatMap((m) => (m.pages ?? []).flatMap((p) => ("layout" in p ? p.pages : [p]))
+      .filter((p) => !p.gray && !p.admin)
+      .map((p) => `/${p.path}`)),
+  ];
+  return registered;
+}
+
+/** Whether a public page path (without /en, query or hash) is registered on this site. */
+export function hasRegisteredPage(pathname: string): boolean {
+  return registeredPages().some((pattern) => matchPath({ path: pattern, end: true }, pathname));
+}
 
 let english: readonly string[] | null = null;
 

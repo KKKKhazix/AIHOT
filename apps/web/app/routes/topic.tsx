@@ -13,13 +13,22 @@ import { BrandMark } from "../components/BrandMark";
 import { EmptyState } from "../components/ui/Page";
 import { beijingDate } from "@aihot/contracts/time";
 import { monthDay, monthDayTime } from "../lib/format";
+import { hasEnglish, hasRegisteredPage } from "@aihot/contracts/reader-pages";
 import { BackLink } from "../components/shell/BackLink";
+import { IntentLink } from "../components/ui/IntentLink";
 import { PhoneBar } from "../components/shell/PhoneBar";
 import { navUp } from "../components/shell/nav";
 import type { Screen } from "../components/shell/screens";
 import type { TopicPagePart } from "../modules";
 import { loadParts } from "../site-modules";
-import { apiIn, localeOf, localizePath, pagePath, translator, useLocale, useT, type Locale } from "../lib/i18n";
+import { apiIn, L, localeOf, localizePath, pagePath, translator, useLocale, useT, type Locale, type Phrase } from "../lib/i18n";
+
+const TOPIC_RESET_TRACKERS: Readonly<Record<string, { to: string; label: Phrase }>> = {
+  openai: { to: "/codex-reset", label: L("Codex 额度重置监控", "Codex reset tracker") },
+  anthropic: { to: "/claude-reset", label: L("Claude 额度重置监控", "Claude reset tracker") },
+  google: { to: "/antigravity-reset", label: L("Antigravity 额度重置监控", "Antigravity reset tracker") },
+  xai: { to: "/grok-bot-reset", label: L("Grok Bot 额度重置监控", "Grok Bot reset tracker") },
+};
 
 // Topics are reached from the topics page, as long as the site shows it.
 const UP = navUp("/topics");
@@ -177,6 +186,21 @@ export default function TopicRoute() {
               )}
             </span>
           </p>
+          {(() => {
+            const tracker = TOPIC_RESET_TRACKERS[topic.slug];
+            if (!tracker || !hasRegisteredPage(tracker.to) || (locale === "en" && !hasEnglish(tracker.to))) return null;
+            return (
+              <p className="mt-2.5">
+                <IntentLink
+                  viewTransition
+                  to={tracker.to}
+                  className="inline-flex min-h-9 items-center gap-1 rounded-full border border-line bg-surface px-3 py-1 text-ui-caption-lg font-medium text-accent transition-colors hover:border-accent/50 touch:min-h-11"
+                >
+                  {t(tracker.label)} →
+                </IntentLink>
+              </p>
+            );
+          })()}
         </div>
         <div className="flex items-center gap-4 text-ui-caption text-ink-4">
           {topic.latest && (

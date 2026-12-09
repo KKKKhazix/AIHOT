@@ -127,6 +127,357 @@
       "definition": "OpenRouter 上的热门新模型、接口价格变化与开发者真实调用排行。"
     },
     {
+      "slug": "bytedance",
+      "name": "字节跳动 / 豆包",
+      "group": "company",
+      "entityId": "bytedance",
+      "aliases": [
+        "ByteDance",
+        "Doubao",
+        "字节 Seed",
+        "火山引擎",
+        "TRAE"
+      ],
+      "definition": "字节跳动 Seed 团队的大模型与多模态研究、豆包产品线、TRAE 编程工具与火山引擎 AI 动态。"
+    },
+    {
+      "slug": "tencent",
+      "name": "腾讯混元",
+      "group": "company",
+      "entityId": "tencent",
+      "aliases": [
+        "腾讯",
+        "Tencent",
+        "Hunyuan",
+        "腾讯元宝"
+      ],
+      "definition": "腾讯混元大模型、3D 与多模态生成开源进展，以及元宝等应用产品的最新动态。"
+    },
+    {
+      "slug": "baidu",
+      "name": "百度文心",
+      "group": "company",
+      "entityId": "baidu",
+      "aliases": [
+        "百度",
+        "Baidu",
+        "ERNIE",
+        "文心一言"
+      ],
+      "definition": "百度文心大模型迭代、开源发布、百度智能云与萝卜快跑等 AI 业务进展。"
+    },
+    {
+      "slug": "ant-group",
+      "name": "蚂蚁集团 / 百灵",
+      "group": "company",
+      "entityId": "ant-group",
+      "aliases": [
+        "蚂蚁集团",
+        "蚂蚁百灵",
+        "Ant Ling",
+        "inclusionAI"
+      ],
+      "definition": "蚂蚁集团百灵大模型、inclusionAI 开源研究，以及金融与具身智能方向的最新动作。"
+    },
+    {
+      "slug": "stepfun",
+      "name": "阶跃星辰",
+      "group": "company",
+      "entityId": "stepfun",
+      "aliases": [
+        "StepFun"
+      ],
+      "definition": "阶跃星辰 Step 系列多模态、语音与推理模型的发布、开源进展与生态合作。"
+    },
+    {
+      "slug": "openbmb",
+      "name": "面壁智能",
+      "group": "company",
+      "entityId": "openbmb",
+      "aliases": [
+        "OpenBMB",
+        "MiniCPM"
+      ],
+      "definition": "面壁智能与 OpenBMB 开源社区的 MiniCPM 端侧模型、小钢炮系列迭代与硬件合作。"
+    },
+    {
+      "slug": "xiaomi",
+      "name": "小米 MiMo",
+      "group": "company",
+      "entityId": "xiaomi",
+      "aliases": [
+        "小米",
+        "Xiaomi",
+        "MiMo"
+      ],
+      "definition": "小米 MiMo 大模型开源与推理突破，以及人车家全生态的端侧 AI 进展。"
+    },
+    {
+      "slug": "kling",
+      "name": "可灵 Kling",
+      "group": "company",
+      "entityId": "kling",
+      "aliases": [
+        "可灵",
+        "Kling AI",
+        "快手"
+      ],
+      "definition": "快手可灵 Kling 视频与图像生成模型的版本更新、可控创作能力及商业化动向。"
+    },
+    {
+      "slug": "meituan",
+      "name": "美团 LongCat",
+      "group": "company",
+      "entityId": "meituan",
+      "aliases": [
+        "美团",
+        "Meituan",
+        "LongCat"
+      ],
+      "definition": "美团 LongCat 大模型研发、开源进展，以及本地生活与无人配送场景的 AI 应用。"
+    },
+    {
+      "slug": "sensetime",
+      "name": "商汤 SenseTime",
+      "group": "company",
+      "entityId": "sensetime",
+      "aliases": [
+        "商汤",
+        "商汤科技",
+        "SenseTime"
+      ],
+      "definition": "商汤日日新大模型、多模态视觉与算力基础设施的最新发布及业务动向。"
+    },
+    {
+      "slug": "shengshu",
+      "name": "生数科技 / Vidu",
+      "group": "company",
+      "entityId": "shengshu",
+      "aliases": [
+        "生数科技",
+        "Vidu",
+        "Shengshu"
+      ],
+      "definition": "生数科技 Vidu 视频生成模型与多主体一致性创作工具的产品迭代与融资动态。"
+    },
+    {
+      "slug": "kunlun",
+      "name": "昆仑万维",
+      "group": "company",
+      "entityId": "kunlun",
+      "aliases": [
+        "Kunlun",
+        "Skywork",
+        "天工"
+      ],
+      "definition": "昆仑万维天工与 Skywork 系列大模型、AI 音乐/视频应用及开源动态。"
+    },
+    {
+      "slug": "xiaohongshu",
+      "name": "小红书技术",
+      "group": "company",
+      "entityId": "xiaohongshu",
+      "aliases": [
+        "小红书",
+        "REDtech",
+        "Xiaohongshu"
+      ],
+      "definition": "小红书技术团队在开源模型、多模态生成、推荐与 AI 搜索方面的最新成果。"
+    },
+    {
+      "slug": "jingdong",
+      "name": "京东 JoyAI",
+      "group": "company",
+      "entityId": "jingdong",
+      "aliases": [
+        "京东",
+        "JoyAI"
+      ],
+      "definition": "京东 JoyAI 大模型与智能体框架、零售物流与数字人等产业 AI 进展。"
+    },
+    {
+      "slug": "unitree",
+      "name": "宇树 Unitree",
+      "group": "company",
+      "entityId": "unitree",
+      "aliases": [
+        "宇树",
+        "宇树科技",
+        "Unitree"
+      ],
+      "definition": "宇树科技人形机器人与四足机器人的新品发布、运动控制演示、开源生态与商业化进展。"
+    },
+    {
+      "slug": "manus",
+      "name": "Manus",
+      "group": "company",
+      "entityId": "manus",
+      "aliases": [
+        "Manus AI"
+      ],
+      "definition": "通用 AI Agent 产品 Manus 的能力迭代、使用案例、商业化与公司动向。"
+    },
+    {
+      "slug": "mistral",
+      "name": "Mistral AI",
+      "group": "company",
+      "entityId": "mistral",
+      "aliases": [
+        "Mistral"
+      ],
+      "definition": "欧洲大模型公司 Mistral AI 的开源与商用模型、Le Chat 产品及企业合作动向。"
+    },
+    {
+      "slug": "cohere",
+      "name": "Cohere",
+      "group": "company",
+      "entityId": "cohere",
+      "aliases": [
+        "Cohere Labs"
+      ],
+      "definition": "企业级大模型公司 Cohere 的 Command、Embed 与 Rerank 系列模型及研究进展。"
+    },
+    {
+      "slug": "perplexity",
+      "name": "Perplexity",
+      "group": "company",
+      "entityId": "perplexity",
+      "aliases": [
+        "Perplexity AI"
+      ],
+      "definition": "AI 搜索引擎 Perplexity 的产品更新、Comet 浏览器、深度研究能力与融资合作动向。"
+    },
+    {
+      "slug": "midjourney",
+      "name": "Midjourney",
+      "group": "company",
+      "entityId": "midjourney",
+      "definition": "AI 图像与视频生成平台 Midjourney 的模型大版本更新、网页编辑工具与社区动向。"
+    },
+    {
+      "slug": "elevenlabs",
+      "name": "ElevenLabs",
+      "group": "company",
+      "entityId": "elevenlabs",
+      "definition": "ElevenLabs 的语音合成、实时语音 Agent、音效音乐模型与商业化进展。"
+    },
+    {
+      "slug": "suno",
+      "name": "Suno",
+      "group": "company",
+      "entityId": "suno",
+      "aliases": [
+        "Suno AI"
+      ],
+      "definition": "AI 音乐生成平台 Suno 的模型版本迭代、创作工作流与版权合作动态。"
+    },
+    {
+      "slug": "cognition",
+      "name": "Cognition / Devin",
+      "group": "company",
+      "entityId": "cognition",
+      "aliases": [
+        "Cognition AI",
+        "Devin"
+      ],
+      "definition": "Cognition 旗下 AI 软件工程师 Devin、Windsurf 与自主编程 Agent 的最新进展。"
+    },
+    {
+      "slug": "luma-ai",
+      "name": "Luma AI",
+      "group": "company",
+      "entityId": "luma-ai",
+      "aliases": [
+        "Luma Labs"
+      ],
+      "definition": "Luma AI 的 Dream Machine 与 Ray 系列视频模型、3D 视觉生成与创意产品动态。"
+    },
+    {
+      "slug": "pixverse",
+      "name": "PixVerse",
+      "group": "company",
+      "entityId": "pixverse",
+      "definition": "爱诗科技旗下视频生成平台 PixVerse 的模型更新、实时生成与创作者生态动态。"
+    },
+    {
+      "slug": "figure-ai",
+      "name": "Figure AI",
+      "group": "company",
+      "entityId": "figure-ai",
+      "definition": "人形机器人公司 Figure AI 的 Helix 具身模型、工厂落地演示与融资进展。"
+    },
+    {
+      "slug": "physical-intelligence",
+      "name": "Physical Intelligence",
+      "group": "company",
+      "entityId": "physical-intelligence",
+      "definition": "具身智能研究机构 Physical Intelligence（π）的通用机器人基础模型与论文发布。"
+    },
+    {
+      "slug": "world-labs",
+      "name": "World Labs",
+      "group": "company",
+      "entityId": "world-labs",
+      "definition": "李飞飞联合创立的空间智能公司 World Labs 的世界模型、3D 场景生成与产品动态。"
+    },
+    {
+      "slug": "thinking-machines",
+      "name": "Thinking Machines Lab",
+      "group": "company",
+      "entityId": "thinking-machines",
+      "aliases": [
+        "Thinking Machines"
+      ],
+      "definition": "Mira Murati 创立的 Thinking Machines Lab 的研究方向、团队动向与产品发布。"
+    },
+    {
+      "slug": "safe-superintelligence",
+      "name": "Safe Superintelligence",
+      "group": "company",
+      "entityId": "safe-superintelligence",
+      "definition": "Ilya Sutskever 联合创立的 Safe Superintelligence（SSI）的融资、算力与研究动向。"
+    },
+    {
+      "slug": "waymo",
+      "name": "Waymo",
+      "group": "company",
+      "entityId": "waymo",
+      "definition": "自动驾驶公司 Waymo 的 Robotaxi 运营扩张、世界模型研究与新一代硬件动态。"
+    },
+    {
+      "slug": "apple",
+      "name": "Apple",
+      "group": "company",
+      "entityId": "apple",
+      "aliases": [
+        "苹果",
+        "Apple Intelligence"
+      ],
+      "definition": "苹果 Apple Intelligence、Siri 升级、自研芯片端侧推理与开源研究动态。"
+    },
+    {
+      "slug": "amazon",
+      "name": "Amazon / AWS",
+      "group": "company",
+      "entityId": "amazon",
+      "aliases": [
+        "Amazon",
+        "AWS",
+        "亚马逊"
+      ],
+      "definition": "亚马逊 Nova 大模型、AWS Bedrock 与 Trainium 算力芯片，以及 Alexa+ 等 AI 进展。"
+    },
+    {
+      "slug": "amd",
+      "name": "AMD",
+      "group": "company",
+      "entityId": "amd",
+      "aliases": [
+        "Advanced Micro Devices"
+      ],
+      "definition": "AMD Instinct AI 加速卡、ROCm 开源软件栈，以及与各大 AI 实验室的算力合作动态。"
+    },
+    {
       "slug": "agent",
       "name": "Agent 智能体",
       "group": "field",
@@ -252,6 +603,24 @@
         "MCP/工具调用"
       ],
       "definition": "让模型连上外部软件和数据的 MCP 协议、工具调用（Function Calling）及各类生态集成。"
+    },
+    {
+      "slug": "rag",
+      "name": "RAG 检索增强",
+      "group": "field",
+      "tags": [
+        "RAG"
+      ],
+      "definition": "让模型先查资料再作答的检索增强生成技术：向量库、文档解析、知识库架构与评测实践。"
+    },
+    {
+      "slug": "search",
+      "name": "AI 搜索",
+      "group": "field",
+      "tags": [
+        "搜索"
+      ],
+      "definition": "用大模型改写信息获取方式的 AI 搜索产品、深度研究（Deep Research）与联网检索能力进展。"
     },
     {
       "slug": "model-releases",

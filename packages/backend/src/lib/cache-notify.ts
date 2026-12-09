@@ -27,7 +27,7 @@ export function setCacheNotifyConnectedForTest(state: boolean | null): void {
   }
 }
 
-const namedScopes = new Set(["lists", "hot", "reports", "leaderboard", "free-tokens", "media-revocations"]);
+const namedScopes = new Set(["lists", "hot", "stories", "reports", "leaderboard", "free-tokens", "media-revocations"]);
 
 export function matchesCacheScope(scope: string, interested: ReadonlySet<string> | readonly string[], matchArticle = true): boolean {
   if ("has" in interested ? interested.has(scope) : interested.includes(scope)) return true;

@@ -108,6 +108,7 @@ export async function loadOr404<T>(path: string, opts: { busyRedirect?: string; 
     if (opts.signal?.aborted) throw error;
     if (error instanceof ApiError) {
       if (error.status === 404) throw data({ message: "not_found" }, { status: 404 });
+      if (error.status === 410) throw data({ message: "gone" }, { status: 410 });
       if (error.mergedInto && opts.merged) throw redirect(opts.merged(error.mergedInto), error.status === 307 ? 307 : 308);
       if (error.status === 503 && opts.busyRedirect) throw redirect(opts.busyRedirect);
       if (error.status === 400) throw data({ message: "bad_request" }, { status: 400 });

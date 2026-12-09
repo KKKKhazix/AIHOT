@@ -22,7 +22,7 @@ type Release = ChangelogRelease;
 
 export async function loader({ request }: { request: Request }) {
   const upstream = new Headers();
-  return cachedPage(1800, await loadOr404<ChangelogResponse>(apiIn("/changelog", localeOf(pagePathname(request))), { responseHeaders: upstream, signal: request.signal }), upstream);
+  return cachedPage(86_400, await loadOr404<ChangelogResponse>(apiIn("/changelog", localeOf(pagePathname(request))), { responseHeaders: upstream, signal: request.signal }), upstream);
 }
 
 export const meta: MetaFunction = ({ location }) => {

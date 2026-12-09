@@ -253,6 +253,7 @@ export const itemDetail: Overlay<SiteItemDetail> = async (d, c) => {
     relatedStories: d.relatedStories.map((s) => ({ ...s, title: c.one("headline", s.title) })),
     ...(d.sameEvent ? { sameEvent: { ...d.sameEvent, title: c.one("headline", d.sameEvent.title, d.sameEvent.id) } } : {}),
     ...(d.developments ? { developments: d.developments.map((x) => groupReport(x, c)) } : {}),
+    ...(d.followups !== undefined ? { followups: d.followups ? await followups(d.followups, c) : null } : {}),
     topics: d.topics.map(topicLink),
     x: d.x && { ...d.x, quoted: d.x.quoted && { ...d.x.quoted, translationHtml: null } },
     body: chinese ? null : d.body && { ...d.body, zh: null, zhKind: null },
@@ -260,6 +261,7 @@ export const itemDetail: Overlay<SiteItemDetail> = async (d, c) => {
     hasTranslation: false,
     bodyLanguage: "original",
     markdownAvailable: false,
+    thinEnglish: chinese,
     mentions: await c.mentions([summary]),
   };
 };
@@ -577,4 +579,56 @@ const symbolsOf = (v: object) => Object.fromEntries(Object.getOwnPropertySymbols
 /** A v1 answer in English: its texts, then its links. */
 export async function v1InEnglish<T>(value: T, overlay: Overlay<T>): Promise<T> {
   return englishLinks(await inEnglish(value, overlay));
+}
+
+/** Whether every text needing English in `texts` has a usable translation in `en`. */
+export function areTextsReady(texts: Iterable<string | null | undefined>, en: ReadonlyMap<string, string>): boolean {
+  for (const text of texts) {
+    if (needsEnglish(text) && !en.has(text)) return false;
+  }
+  return true;
+}
+
+/** Checks atomic English readiness against `english_copy` for a set of texts rendered via `c.all(...)`. */
+export async function allEnglishReady(texts: Iterable<string | null | undefined>): Promise<boolean> {
+  if (!ENGLISH) return false;
+  const needed: string[] = [];
+  for (const text of texts) if (needsEnglish(text)) needed.push(text);
+  if (needed.length === 0) return true;
+  return areTextsReady(needed, await englishOf(needed));
+}
+
+/** Atomic English copy fields for an item page (matching `itemDetail`). */
+export function itemAtomicTexts(item: { title: string; summary: string | null; reason: string | null }): Array<string | null> {
+  return [item.title, item.summary, item.reason];
+}
+
+/** Atomic English copy fields for a story page (matching `storyHeading`). */
+export function storyAtomicTexts(s: { title: string; digest: string | null; summary: string | null; excerpt?: { text: string } | null }): Array<string | null | undefined> {
+  return [s.title, s.digest, s.summary, s.excerpt?.text];
+}
+
+/** Atomic English copy fields for a report page (matching `front`, `issueTitle` and `reportTitle`). */
+export function reportAtomicTexts(r: ReportDetail): Array<string | null | undefined> {
+  const texts: Array<string | null | undefined> = [];
+  if (r.kind !== "daily") {
+    const defaultTitle = `${SITE.name} ${r.kind === "weekly" ? "周报" : "月报"} · ${r.key}`;
+    if (r.title !== defaultTitle) texts.push(r.title);
+  }
+  if (r.kind === "daily") {
+    texts.push(r.lead?.title, r.lead?.leadParagraph);
+    if (!r.lead?.title?.trim()) {
+      const entries = new Set(r.sections.flatMap((s) => s.items.map((i) => i.itemId)));
+      const fallback = r.highlights.find((item) => item.available && entries.has(item.itemId));
+      if (fallback) texts.push(fallback.title, fallback.summary);
+    }
+  } else {
+    const composed = (r as ReportDetail & { [COMPOSED_OVERVIEW]?: ComposedOverview })[COMPOSED_OVERVIEW];
+    if (composed) {
+      texts.push(r.lead?.title, ...composed.named.map((n) => n.title));
+    } else {
+      texts.push(r.lead?.title, r.overview);
+    }
+  }
+  return texts;
 }

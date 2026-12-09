@@ -14,18 +14,18 @@ import { AVIF_MODE_SUFFIX } from "@aihot/contracts/site";
 import { AVIF_MODES, IMAGE_WIDTHS, RESPONSIVE_MODES, type ProxyMode, type ResponsiveImageKind } from "./renditions.ts";
 export type { ProxyMode } from "./renditions.ts";
 
-// A URL keeps its expiry for a whole day, so the edge and browsers can reuse one copy of an image all
-// day; it stays valid for two to three days. Avatars (source icons and authors' pictures) are a small
-// set that appears on every visit: they keep one address for 30 days, so a returning reader's browser
-// still has them instead of downloading them again each day.
-const WINDOW_SECONDS = 24 * 3600;
+// A URL keeps its expiry for 30 days, so browsers and the edge reuse one cached copy across visits.
+// Withdrawals purge every live signed rendition (both the current window and the previous still-valid
+// window) via purgeableMediaUrls() in ops.purge, so the 30-day window remains withdrawal-safe.
+const WINDOW_SECONDS = 30 * 24 * 3600;
 const AVATAR_WINDOW_SECONDS = 30 * 24 * 3600;
-const LIFETIME_SECONDS = 48 * 3600;
+const LIFETIME_SECONDS = 30 * 24 * 3600;
 const SIG_HEX = 16;
 export const GIF_VIDEO_MODE = "gif-video";
 export const X_VIDEO_MODE = "x-video";
-/** How long browsers and the edge may keep a proxied image: as long as an avatar keeps its address. */
-export const LONGEST_CACHE_SECONDS = AVATAR_WINDOW_SECONDS;
+/** How long browsers and the edge may keep a proxied image: one signature window (30 days). */
+export const LONGEST_CACHE_SECONDS = WINDOW_SECONDS;
+const ARTICLE_IMAGE_MODES: readonly ProxyMode[] = ["card", "thumb", "image-1200", "reading", "full"];
 
 function secret(): string {
   const s = credential("auth", "IMG_PROXY_SIGN_SECRET");
@@ -37,7 +37,7 @@ export function signature(url: string, mode: string, exp: number | string): stri
   return createHmac("sha256", secret()).update(`${url}|${mode}|${exp}`).digest("hex").slice(0, SIG_HEX);
 }
 
-/** Expiry rounded up to a window boundary at least `lifetime` (48 h) ahead, so URLs stay cacheable. */
+/** Expiry rounded up to a window boundary at least `lifetime` ahead, so URLs stay cacheable. */
 function proxyExpiry(nowMs: number, lifetimeSeconds: number, windowSeconds: number): number {
   return Math.ceil((nowMs / 1000 + lifetimeSeconds) / windowSeconds) * windowSeconds;
 }
@@ -101,6 +101,7 @@ export function proxyBodyImages(html: string, absolute = false, lifetimeSeconds 
     if (isXVideoUrl(url)) source.attr("src", signedMediaUrl(url, X_VIDEO_MODE, exp, absolute));
   });
   normalizeVideos($);
+  let bodyImageIndex = 0;
   $("img[src]").each((_, el) => {
     const img = $(el);
     const url = img.attr("src")!;
@@ -113,10 +114,8 @@ export function proxyBodyImages(html: string, absolute = false, lifetimeSeconds 
       img.removeAttr("src");
       return;
     }
-    img.removeAttr("srcset sizes").attr({ src: preview, loading: "lazy", decoding: "async" });
-    if (absolute || url.startsWith("data:")) return;
-    if (img.parents("a").length) return;
-    if (isGifUrl(url)) {
+    const gifPlayer = !absolute && !url.startsWith("data:") && !img.parents("a").length && isGifUrl(url);
+    if (gifPlayer) {
       const player = $("<video></video>").attr({
         poster: preview, src: signedMediaUrl(url, GIF_VIDEO_MODE, exp, false),
         controls: "", playsinline: "", preload: "none", "data-full-sig": signature(url, "full", exp),
@@ -126,12 +125,76 @@ export function proxyBodyImages(html: string, absolute = false, lifetimeSeconds 
         if (value) player.attr(name, value);
       }
       (img.parent().is("picture") ? img.parent() : img).replaceWith(player);
-    } else {
-      // The viewer builds the full URL only on activation; bulk image fetchers see one src.
-      img.attr("data-full-sig", signature(url, "full", exp));
+      return;
     }
+    const first = bodyImageIndex++ === 0;
+    img.removeAttr("srcset sizes").attr({
+      src: preview,
+      loading: first ? "eager" : "lazy",
+      decoding: "async",
+      ...(first ? { fetchpriority: "high" } : {}),
+    });
+    if (absolute || url.startsWith("data:")) return;
+    if (img.parents("a").length) return;
+    // The viewer builds the full URL only on activation; bulk image fetchers see one src.
+    img.attr("data-full-sig", signature(url, "full", exp));
   });
   return $.html();
+}
+
+/** Extracts raw upstream media URLs from safe HTML using the same DOM rules as proxyBodyImages(). */
+export function extractRawMediaUrls(html: string | null | undefined): string[] {
+  if (!html || !/<(?:img|video|source)\b/i.test(html)) return [];
+  const $ = cheerio.load(html, null, false);
+  const found = new Set<string>();
+  const add = (url: string | undefined, w?: string, h?: string) => {
+    if (!url || !/^https?:\/\//i.test(url) || isNonArticleImage(url, w, h)) return;
+    found.add(url);
+  };
+  $("img[src]").each((_, el) => {
+    const img = $(el);
+    add(img.attr("src"), img.attr("width"), img.attr("height"));
+  });
+  $("video[poster]").each((_, el) => add($(el).attr("poster")));
+  $("video[src], video > source[src]").each((_, el) => {
+    const url = $(el).attr("src");
+    if (url && isXVideoUrl(url)) found.add(url);
+  });
+  return [...found];
+}
+
+const LEGACY_DAY_WINDOW_SECONDS = 24 * 3600;
+const LEGACY_MAX_DAYS = 8;
+
+/**
+ * Every currently valid signed `/api/img-proxy` URL that this site may have emitted for an article's
+ * media URL: both the active and previous still-valid 30-day windows plus legacy daily boundaries
+ * (pre-30d 48h detail and 7d full-RSS windows) so withdrawals purge every cached CDN rendition.
+ */
+export function purgeableMediaUrls(url: string | null | undefined, nowMs = Date.now()): string[] {
+  if (!url || !/^https?:\/\//i.test(url) || isNonArticleImage(url)) return [];
+  const expNow = proxyExpiry(nowMs, LIFETIME_SECONDS, WINDOW_SECONDS);
+  const expPrev = expNow - WINDOW_SECONDS;
+  const legacyStart = Math.ceil((nowMs / 1000) / LEGACY_DAY_WINDOW_SECONDS) * LEGACY_DAY_WINDOW_SECONDS;
+  const legacyExpiries = Array.from({ length: LEGACY_MAX_DAYS + 1 }, (_, i) => legacyStart + i * LEGACY_DAY_WINDOW_SECONDS);
+  const expiries = [...new Set([expPrev, expNow, ...legacyExpiries])].filter((exp) => exp * 1000 >= nowMs);
+  const urls: string[] = [];
+  if (isXVideoUrl(url)) {
+    for (const exp of expiries) urls.push(signedMediaUrl(url, X_VIDEO_MODE, exp, true));
+    return urls;
+  }
+  for (const exp of expiries) {
+    for (const mode of ARTICLE_IMAGE_MODES) {
+      const sig = signature(url, mode, exp);
+      const encoded = encodeURIComponent(url);
+      urls.push(`${config.siteUrl}/api/img-proxy?u=${encoded}&mode=${mode}&exp=${exp}&sig=${sig}`);
+      if ((AVIF_MODES as readonly string[]).includes(mode)) {
+        urls.push(`${config.siteUrl}/api/img-proxy?u=${encoded}&mode=${mode}${AVIF_MODE_SUFFIX}&exp=${exp}&sig=${sig}`);
+      }
+    }
+    if (isGifUrl(url)) urls.push(signedMediaUrl(url, GIF_VIDEO_MODE, exp, true));
+  }
+  return urls;
 }
 
 export function isGifUrl(url: string): boolean {

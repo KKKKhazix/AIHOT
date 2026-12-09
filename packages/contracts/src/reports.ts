@@ -87,6 +87,8 @@ export interface ReportDetail {
   readingMinutes: number;
   prev: string | null;
   next: string | null;
+  /** On sites with an English edition, true only when the EN report passes atomic front readiness. */
+  enIndexable?: boolean;
   /** The pages its paragraphs and summaries name (mentions.ts). */
   mentions: MentionTarget[];
 }

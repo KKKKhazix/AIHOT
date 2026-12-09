@@ -276,15 +276,20 @@ test("R10: summary-only and withdrawn visibility retain stricter detail and expo
   }
   await get(`/items/${f.id}/markdown`, 404, /text\/plain/);
   await sql`UPDATE publications SET visibility = 'withdrawn' WHERE article_id = ${f.id}`;
-  for (const path of [`/api/site/items/${f.id}`, `/api/site/items/${f.id}/original`, `/items/${f.id}/markdown`]) {
-    await get(path, 404, path.endsWith("/markdown") ? /text\/plain/ : /application\/problem\+json/);
+  for (const path of [`/api/site/items/${f.id}`, `/api/site/items/${f.id}/original`]) {
+    const res = await get(path, 410, /application\/problem\+json/);
+    assert.equal(res.json().error, "gone");
+    assert.equal(res.json().code, "withdrawn");
   }
+  await get(`/items/${f.id}/markdown`, 404, /text\/plain/);
 });
 for (const mode of ["hot_signal", "isolated"] as const) {
   test(`R10: ${mode} sources keep detail and Markdown unavailable`, async () => {
     const f = await fixture({ full: true, mode });
-    for (const path of [`/api/site/items/${f.id}`, `/api/site/items/${f.id}/original`, `/items/${f.id}/markdown`]) {
-      await get(path, 404, path.endsWith("/markdown") ? /text\/plain/ : /application\/problem\+json/);
+    const detailStatus = mode === "isolated" ? 410 : 404;
+    for (const path of [`/api/site/items/${f.id}`, `/api/site/items/${f.id}/original`]) {
+      await get(path, detailStatus, /application\/problem\+json/);
     }
+    await get(`/items/${f.id}/markdown`, 404, /text\/plain/);
   });
 }

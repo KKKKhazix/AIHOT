@@ -5,6 +5,7 @@ import { newArticleId, sha256, stableJson } from "../lib/ids.ts";
 import { identityKeyForUrl, isWechatArticleAddress, normalizeUrl, wechatPostUrl } from "../lib/url.ts";
 import { collapseWhitespace, decodeEntities } from "../lib/text.ts";
 import { publishArticleTx } from "../publication/publish.ts";
+import { extractArticleRawMediaUrls } from "../media/revocations.ts";
 import { groupingReset, reconcileMaterialSource } from "./provenance.ts";
 import { editorialPolicy, emit } from "../modules.ts";
 import { presentationAddsMaterial, rebaseTranslation } from "./presentation.ts";
@@ -478,6 +479,22 @@ export async function updatePresentation(
  * grouping, the "adds value" check). The caller holds the row lock and has found the content changed.
  */
 export async function reviseMaterial(db: Db, articleId: string, revision: { set: ReturnType<typeof sql>; hash: string; title: string; bodyText: string | null }): Promise<void> {
+  const hasPub = (await db`SELECT 1 FROM publications WHERE article_id = ${articleId}`).length > 0;
+  let previousMediaUrls: string[] = [];
+  if (hasPub) {
+    const [oldMedia] = await db<{
+      body_html: string | null;
+      cover: { url?: string } | null;
+      media: Array<{ url?: string; poster?: string }> | null;
+      x_post: { media?: Array<{ url?: string; poster?: string }> } | null;
+      x_article_html: string | null;
+    }[]>`SELECT body_html, cover, media, x_post, x_article->>'html' AS x_article_html FROM articles WHERE id = ${articleId}`;
+    if (oldMedia) {
+      const oldTrs = await db<{ body_html: string | null }[]>`
+        SELECT body_html FROM translations WHERE article_id = ${articleId} AND body_html IS NOT NULL`;
+      previousMediaUrls = extractArticleRawMediaUrls(oldMedia, oldTrs.map((t) => t.body_html));
+    }
+  }
   const [row] = await db<{ revision: number }[]>`
     UPDATE articles SET ${revision.set}, revision = revision + 1, content_hash = ${revision.hash}, ${groupingReset()},
       processing_state = 'new', processing_attempts = 0, processing_retry_at = NULL, processing_error = NULL, processing_queued_at = NULL,
@@ -487,8 +504,11 @@ export async function reviseMaterial(db: Db, articleId: string, revision: { set:
   await db`INSERT INTO article_revisions (article_id, revision, content_hash, title, body_text)
            VALUES (${articleId}, ${row!.revision}, ${revision.hash}, ${revision.title}, ${revision.bodyText})`;
   // Only withdraw an existing projection; the first publication still belongs to completed analysis.
-  if ((await db`SELECT 1 FROM publications WHERE article_id = ${articleId}`).length) {
-    const published = await publishArticleTx(db as Tx, articleId);
-    await emit("articleChanged", { id: articleId, kind: "content", reduced: published?.reduced, reason: "material revision" }, db);
+  if (hasPub) {
+    const published = await publishArticleTx(db as Tx, articleId, { previousMediaUrls });
+    await emit("articleChanged", {
+      id: articleId, kind: "content", reduced: published?.reduced, reason: "material revision",
+      ...(previousMediaUrls.length ? { extraMediaUrls: previousMediaUrls } : {}),
+    }, db);
   }
 }

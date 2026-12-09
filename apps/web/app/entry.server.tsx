@@ -2,6 +2,7 @@
 import { PassThrough } from "node:stream";
 import { createReadableStreamFromReadable } from "@react-router/node";
 import { ServerRouter, type EntryContext, type ServerInstrumentation } from "react-router";
+import { isPrivatePage } from "@aihot/contracts/http-policy";
 import { translator } from "@aihot/contracts/i18n";
 import { renderToStaticMarkup, renderToPipeableStream, type RenderToPipeableStreamOptions } from "react-dom/server";
 import { isbot } from "isbot";
@@ -48,11 +49,16 @@ export { handleError };
 export const streamTimeout = 5_000;
 
 export default function handleRequest(request: Request, responseStatusCode: number, responseHeaders: Headers, routerContext: EntryContext): Response | Promise<Response> {
-  const article = /^\/(en\/)?items\/[^/]+(?:\/original)?\/?$/.exec(new URL(request.url).pathname);
-  if (responseStatusCode === 404 && article) {
+  const pathname = new URL(request.url).pathname;
+  const article = /^\/(en\/)?items\/[^/]+(?:\/original)?\/?$/.exec(pathname);
+  if ((responseStatusCode === 404 || responseStatusCode === 410) && article) {
     const en = Boolean(article[1]);
+    const gone = responseStatusCode === 410;
     const t = translator(en ? "en" : "zh");
-    const title = t("文章不存在", "Article not found");
+    const title = gone ? t("文章已下架", "Article removed") : t("文章不存在", "Article not found");
+    const copy = gone
+      ? t("这条内容已下架或撤回，可以去看看最新动态。", "This article has been removed. Browse the latest articles instead.")
+      : t("可以检查链接，或去看看最新动态。", "Check the link or browse the latest articles.");
     responseHeaders.set("Content-Type", "text/html; charset=utf-8");
     const page = <html lang={en ? "en" : "zh-CN"}>
       <head>
@@ -61,17 +67,19 @@ export default function handleRequest(request: Request, responseStatusCode: numb
         <style>{":root{color-scheme:light dark}body{font:1rem/1.7 system-ui;margin:12vh auto;padding:0 1.5rem;max-width:38rem}a{color:inherit;margin-inline-end:1.5rem}"}</style>
       </head>
       <body><main>
-        <h1>{title}</h1><p>{t("可以检查链接，或去看看最新动态。", "Check the link or browse the latest articles.")}</p>
+        <h1>{title}</h1><p>{copy}</p>
         <a href={en ? "/en" : "/"}>{t("首页", "Home")}</a><a href={en ? "/en/all" : "/all"}>{t("全部动态", "All news")}</a>
       </main></body>
     </html>;
-    return new Response(request.method === "HEAD" ? null : "<!doctype html>" + renderToStaticMarkup(page), { status: 404, headers: responseHeaders });
+    return new Response(request.method === "HEAD" ? null : "<!doctype html>" + renderToStaticMarkup(page), { status: responseStatusCode, headers: responseHeaders });
   }
   if (request.method.toUpperCase() === "HEAD") return new Response(null, { status: responseStatusCode, headers: responseHeaders });
   return new Promise((resolve, reject) => {
     let shellRendered = false;
     const userAgent = request.headers.get("user-agent");
-    const ready: keyof RenderToPipeableStreamOptions = (userAgent && isbot(userAgent)) || routerContext.isSpaMode ? "onAllReady" : "onShellReady";
+    // Public GET responses are buffered for SSR caching in server.ts; finish all Suspense boundaries before flushing.
+    const publicRead = (request.method === "GET" || request.method === "HEAD") && !isPrivatePage(pathname);
+    const ready: keyof RenderToPipeableStreamOptions = publicRead || (userAgent && isbot(userAgent)) || routerContext.isSpaMode ? "onAllReady" : "onShellReady";
     const timer = setTimeout(() => abort(), streamTimeout + 1000);
     const { pipe, abort } = renderToPipeableStream(<ServerRouter context={routerContext} url={request.url} />, {
       [ready]() {

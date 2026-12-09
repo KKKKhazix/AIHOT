@@ -4,6 +4,7 @@ import { tag } from "./setup.ts";
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { sql, closeDb } from "@aihot/backend/db";
+import { beijingDate } from "@aihot/contracts/time";
 import { buildApp } from "../apps/api/src/app.ts";
 
 const app = await buildApp();
@@ -21,8 +22,10 @@ test("sitemap responses and rebuild failures preserve the original freshness dea
   await sql`INSERT INTO publications (article_id,source_id,title,summary,url,timeline_at,discovered_at,sort_at,indexable,eligible,channel,body_mode)
     VALUES (${id},${id},'Discovery','Summary',${`https://example.org/${id}`},${new Date(now)},${new Date(now)},${new Date(now)},true,true,'news','full')`;
   const first = await app.inject("/sitemap.xml");
+  const month = beijingDate(now).slice(0, 7);
   assert.equal(first.statusCode, 200);
-  assert.ok(first.body.includes("/sitemaps/items.xml</loc>"));
+  assert.ok(first.body.includes(`/sitemaps/items-${month}.xml</loc>`));
+  assert.ok((await app.inject(`/sitemaps/items-${month}.xml`)).body.includes(`/items/${id}</loc>`));
   assert.ok((await app.inject("/sitemaps/items.xml")).body.includes(`/items/${id}</loc>`));
   await sql`UPDATE publications SET visibility = 'withdrawn' WHERE article_id = ${id}`;
   t.mock.timers.tick(240_000);

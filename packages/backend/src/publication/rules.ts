@@ -83,6 +83,24 @@ export function hasItemPage(p: { visibility: string; sourceMode: string }): bool
   return p.visibility !== "withdrawn" && p.sourceMode === "editorial";
 }
 
+/**
+ * Whether an article without a public page (`!hasItemPage`) is a confirmed withdrawal or isolated source
+ * (HTTP 410 Gone) rather than hot_signal material or an unanalysed editorial item awaiting first review
+ * (HTTP 404 Not Found).
+ */
+export function isConfirmedWithdrawnItem(p: {
+  visibility: string;
+  sourceMode: string;
+  analysisId: number | null;
+  hasWithdrawnOverride: boolean;
+  title: string;
+}): boolean {
+  if (p.sourceMode === "isolated") return true;
+  if (p.sourceMode !== "editorial") return false;
+  if (p.visibility !== "withdrawn") return false;
+  return p.analysisId !== null || p.hasWithdrawnOverride || p.title.trim().length > 0;
+}
+
 /** Selected: pool eligible, judged selected, and the source tier may enter the selection. */
 export function isSelectable(eligible: boolean, judgedSelected: boolean | null, tier: string): boolean {
   return eligible && judgedSelected === true && tier !== "EXCLUDE_MP";

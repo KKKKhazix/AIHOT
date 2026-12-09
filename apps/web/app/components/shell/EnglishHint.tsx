@@ -9,6 +9,7 @@ import { IconArrowRight, IconClose } from "../icons";
 import { Presence } from "../ui/Presence";
 import { KEYS } from "../../lib/local-state";
 import { readRaw, writeRaw } from "../../lib/browser-storage";
+import { isCrawlerUserAgent } from "../../lib/hydration";
 import { counterpart, useLocale } from "../../lib/i18n";
 
 /** Whether any of the browser's languages is Chinese, in any script or region. */
@@ -27,7 +28,7 @@ export function EnglishHint() {
   const { pathname, search, hash } = useLocation();
   const english = ENGLISH && locale === "zh" ? counterpart(pathname, "en") : null;
   const [open, setOpen] = useState(false);
-  useEffect(() => setOpen(!!english && !readsChinese() && readRaw(KEYS.englishHint) !== "1"), [english]);
+  useEffect(() => setOpen(!!english && !isCrawlerUserAgent() && !readsChinese() && readRaw(KEYS.englishHint) !== "1"), [english]);
   useEffect(() => {
     const close = () => setOpen(false);
     window.addEventListener(DISMISSED, close);

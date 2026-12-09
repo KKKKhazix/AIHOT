@@ -11,9 +11,10 @@ import { xArticleBody } from "../content/posts.ts";
 import { exportTranslation, isChineseBody, ITEM_COLUMNS, ITEM_FROM, seatHolders, showsPost, storyIndexableCondition, thinPageCondition, toItemSummary, xView, type ItemRow } from "./items.ts";
 import { evidenceCondition, listedCondition } from "./scope.ts";
 import { itemUrl, siteUrl } from "./links.ts";
-import { hasItemPage, publicSourceName } from "./rules.ts";
+import { hasItemPage, isConfirmedWithdrawnItem, publicSourceName } from "./rules.ts";
 import { matchTopicSlugs, tagTopics, topicLinks } from "./topics.ts";
 import { firstDaily } from "./reports.ts";
+import { loadStoryFollowups } from "./followups.ts";
 import { mentionsIn } from "./mentions.ts";
 import { leadRowOf } from "./timeline.ts";
 
@@ -33,10 +34,13 @@ interface DetailRow extends ItemRow {
   story_indexable: boolean;
   /** Manually marked for indexing by an editor. */
   seo_manual: boolean;
+  analysis_id: number | null;
+  has_withdrawn_override: boolean;
 }
 
 export type DetailResult =
   | { kind: "found"; item: SiteItemDetail; row: DetailRow }
+  | { kind: "gone" }
   | { kind: "not_found" };
 
 /** Adds stable ids to h2–h4 and returns the outline. */
@@ -76,7 +80,9 @@ async function loadRow(id: string, now: Date, includeContext: boolean) {
         ) members WHERE f.id = p.fact_id AND members.reports > 0
       ) END AS item_group` : sql`NULL AS related, NULL AS item_group`},
       ${thinPageCondition()} AS thin,
-      ${storyIndexableCondition(now)} AS story_indexable, (p.seo_indexed_at IS NOT NULL) AS seo_manual
+      ${storyIndexableCondition(now)} AS story_indexable, (p.seo_indexed_at IS NOT NULL) AS seo_manual,
+      p.analysis_id,
+      EXISTS (SELECT 1 FROM editorial_overrides o WHERE o.article_id = p.article_id AND o.visibility = 'withdrawn') AS has_withdrawn_override
     ${ITEM_FROM}
     WHERE p.article_id = ${id}`;
   if (!row) return null;
@@ -123,7 +129,17 @@ export async function loadItemDetail(id: string, language: "zh" | "original" = "
   const detail = await loadRow(id, at, true);
   if (!detail) return { kind: "not_found" };
   const { row, group, related } = detail;
-  if (!hasItemPage({ visibility: row.visibility, sourceMode: row.source_mode })) return { kind: "not_found" };
+  if (!hasItemPage({ visibility: row.visibility, sourceMode: row.source_mode })) {
+    return isConfirmedWithdrawnItem({
+      visibility: row.visibility,
+      sourceMode: row.source_mode,
+      analysisId: row.analysis_id,
+      hasWithdrawnOverride: row.has_withdrawn_override,
+      title: row.title,
+    })
+      ? { kind: "gone" }
+      : { kind: "not_found" };
+  }
 
   const summary = { ...toItemSummary(row), publishedDay: row.published_day };
   if (row.visibility === "summary-only") {
@@ -148,6 +164,7 @@ export async function loadItemDetail(id: string, language: "zh" | "original" = "
       googleNoindex: false,
       markdownAvailable: false,
       group: null,
+      followups: null,
       hasTranslation: false,
       bodyLanguage: "original",
       mentions: await mentionsIn([summary.summary]),
@@ -198,6 +215,11 @@ export async function loadItemDetail(id: string, language: "zh" | "original" = "
     seatHolders([row], at), firstDaily(id), mentionsIn([summary.summary]),
     row.selected && row.fact_id !== null ? leadRowOf(row.id, Number(row.fact_id), now) : null,
   ]);
+  const effectiveGroup = lead?.group ?? group;
+  const exclude = lead?.developments?.length && effectiveGroup
+    ? [effectiveGroup.factId, ...(effectiveGroup.alsoFactIds ?? [])]
+    : [];
+  const followups = summary.story ? await loadStoryFollowups(summary.story.publicId, now, exclude) : null;
   const sameEvent = holders.get(row.id) ?? null;
   const item: SiteItemDetail = {
     ...summary,
@@ -215,8 +237,9 @@ export async function loadItemDetail(id: string, language: "zh" | "original" = "
     indexable: row.indexable,
     googleNoindex: row.indexable && (row.thin || (!row.seo_manual && row.story_indexable)),
     markdownAvailable: markdownAvailable(row),
-    group: lead?.group ?? group,
+    group: effectiveGroup,
     ...(lead?.developments ? { developments: lead.developments } : {}),
+    followups,
     hasTranslation: reading.hasTranslation,
     bodyLanguage: reading.bodyLanguage,
     mentions,

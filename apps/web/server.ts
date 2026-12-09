@@ -117,18 +117,37 @@ export function createWebServer() {
   return { server, cache };
 }
 
-// Clock values in HTML and navigation data move on each render without changing its content.
+// Clock values in navigation data move on each render without changing content.
+// Signed /api/img-proxy exp/sig parameters stay constant for each 30-day window and MUST change the
+// ETag when the window rotates so browsers/crawlers do not receive 304 for pages holding expired links.
 const CLOCK_VALUES = /((?:expiresAt|serverNow)\\?"),\d+/g;
+const GONE_EDGE_SECONDS = 3600;
 const MANAGED_HEADERS = new Set(["date", "cache-control", "content-type", "content-length", "content-encoding",
   "etag", "vary", "x-accel-expires", "transfer-encoding", "connection", "keep-alive", "set-cookie"]);
+
+function normalizeForEtag(text: string): string {
+  return text.replace(CLOCK_VALUES, "$1,0");
+}
 
 async function renderPage(request: Request, pathname: string, key: string, publicRead: boolean): Promise<Response | SsrCacheEntry> {
   const response = await render(request);
   const headers = response.headers;
-  if (pathname.endsWith(".data") && headers.get("Content-Type") === "text/x-script") {
-    headers.set("Content-Type", "text/plain; charset=utf-8");
+  if (pathname.endsWith(".data")) {
+    headers.set("X-Robots-Tag", "noindex");
+    if (headers.get("Content-Type") === "text/x-script") {
+      headers.set("Content-Type", "text/plain; charset=utf-8");
+    }
   }
   const cc = headers.get("Cache-Control");
+  // Confirmed withdrawn items (410 Gone) carry a bounded edge TTL (instantly purgeable on republish),
+  // while 404/5xx and private answers remain uncacheable.
+  if (publicRead && response.status === 410 && !headers.has("Set-Cookie")) {
+    const nowSec = Math.floor(Date.now() / 1000);
+    headers.delete("Expires");
+    headers.set("Cache-Control", `public, max-age=60, s-maxage=${GONE_EDGE_SECONDS}`);
+    headers.set("X-Accel-Expires", `@${nowSec + GONE_EDGE_SECONDS}`);
+    return response;
+  }
   if (!publicRead || response.status !== 200 || headers.has("Set-Cookie") || !cc || /(?:private|no-store)/i.test(cc)) {
     headers.delete("Expires");
     headers.set("Cache-Control", "private, no-store");
@@ -154,7 +173,7 @@ async function renderPage(request: Request, pathname: string, key: string, publi
     return response;
   }
   const raw = Buffer.from(await response.arrayBuffer());
-  const tag = createHash("sha256").update(raw.toString("utf8").replace(CLOCK_VALUES, "$1,0")).digest("hex").slice(0, 16);
+  const tag = createHash("sha256").update(normalizeForEtag(raw.toString("utf8"))).digest("hex").slice(0, 16);
   return {
     refreshUrl: key, pathname, hits: 0, origSharedSec: shared, deadlineSec,
     browserDeadlineSec: Math.min(deadlineSec, nowSec + BROWSER_MAX_SECONDS), contentType: headers.get("content-type") ?? "text/html; charset=utf-8",
@@ -188,6 +207,7 @@ async function handle(req: IncomingMessage, res: ServerResponse, cache: SsrCache
   const decision = resolveRedirect(pathname, search);
   if (decision) {
     for (const [k, v] of Object.entries(decision.headers)) res.setHeader(k, v);
+    if (pathname.endsWith(".data")) res.setHeader("X-Robots-Tag", "noindex");
     if (decision.location) res.setHeader("Location", decision.location);
     res.statusCode = decision.status;
     return res.end(decision.location ? undefined : decision.status === 410 ? "Gone" : "Not found");

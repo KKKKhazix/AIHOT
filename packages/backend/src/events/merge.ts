@@ -4,13 +4,14 @@
 import { sql, type Tx } from "../db.ts";
 import { audit } from "../audit.ts";
 import { enqueue, QUEUES } from "../jobs/queue.ts";
+import { emit } from "../modules.ts";
 import { republishTx } from "../publication/publish.ts";
 import { activeEditorialIndex } from "./index.ts";
 
-/** The moves of a story merge, in the caller's transaction. Null when missing/already merged, or when grouping would change an editor-confirmed identity. */
-async function mergeStoryTx(tx: Tx, fromId: number, intoId: number, actor: string): Promise<true | null> {
+/** The moves of a story merge, in the caller's transaction. Returns affected public IDs, or null when missing/already merged, or when grouping would change an editor-confirmed identity. */
+async function mergeStoryTx(tx: Tx, fromId: number, intoId: number, actor: string): Promise<string[] | null> {
   const rows = await tx<{ id: number; public_id: string; merged_into: number | null; origin: string }[]>`
-    SELECT id, public_id, merged_into, origin FROM stories WHERE id IN (${fromId}, ${intoId}) ORDER BY id FOR UPDATE`;
+    SELECT id, public_id::text, merged_into, origin FROM stories WHERE id IN (${fromId}, ${intoId}) ORDER BY id FOR UPDATE`;
   const from = rows.find(r => r.id === fromId);
   const into = rows.find(r => r.id === intoId);
   if (!from || !into || from.merged_into || into.merged_into) return null;
@@ -23,15 +24,17 @@ async function mergeStoryTx(tx: Tx, fromId: number, intoId: number, actor: strin
   await tx`DELETE FROM story_signals WHERE story_id = ${fromId}`;
   await tx`UPDATE stories SET merged_into = ${intoId}, version = version + 1, updated_at = now() WHERE id = ${fromId}`;
   // Flatten any earlier stories that pointed to fromId so redirect chains stay single-hop.
-  await tx`UPDATE stories SET merged_into = ${intoId}, updated_at = now() WHERE merged_into = ${fromId}`;
+  const flattened = await tx<{ public_id: string }[]>`
+    UPDATE stories SET merged_into = ${intoId}, updated_at = now() WHERE merged_into = ${fromId} RETURNING public_id::text`;
   await tx`UPDATE stories SET version = version + 1, updated_at = now(),
              latest_at = greatest(latest_at, (SELECT latest_at FROM stories WHERE id = ${fromId})),
              first_report_at = least(first_report_at, (SELECT first_report_at FROM stories WHERE id = ${fromId}))
            WHERE id = ${intoId}`;
-  await tx`UPDATE story_aliases SET story_id = ${intoId} WHERE story_id = ${fromId}`;
+  const aliases = await tx<{ public_id: string }[]>`
+    UPDATE story_aliases SET story_id = ${intoId} WHERE story_id = ${fromId} RETURNING public_id::text`;
   await tx`INSERT INTO story_aliases (public_id, story_id) VALUES (${from.public_id}, ${intoId})
            ON CONFLICT (public_id) DO UPDATE SET story_id = EXCLUDED.story_id`;
-  return true;
+  return [...new Set([from.public_id, into.public_id, ...flattened.map((r) => r.public_id), ...aliases.map((r) => r.public_id)])];
 }
 
 /** Null when missing/already merged, or when grouping would change an editor-confirmed identity. */
@@ -45,11 +48,13 @@ export async function mergeStoryInto(fromId: number, intoId: number, reason: str
     await tx`SELECT 1 FROM facts WHERE story_id IN (${fromId}, ${intoId}) ORDER BY id FOR NO KEY UPDATE`;
     const ids = (await tx<{ article_id: string }[]>`SELECT DISTINCT fa.article_id FROM fact_articles fa JOIN facts f ON f.id = fa.fact_id WHERE f.story_id IN (${fromId}, ${intoId})`).map((r) => r.article_id);
     await tx`SELECT 1 FROM articles WHERE id = ANY(${ids}) ORDER BY id FOR UPDATE`;
-    if (!(await mergeStoryTx(tx, fromId, intoId, actor))) return null;
+    const publicIds = await mergeStoryTx(tx, fromId, intoId, actor);
+    if (!publicIds) return null;
     const articles = await tx<{ article_id: string }[]>`SELECT DISTINCT fa.article_id FROM fact_articles fa JOIN facts f ON f.id = fa.fact_id WHERE f.story_id = ${intoId}`;
     for (const a of articles) await republishTx(tx, a.article_id);
     await enqueue(QUEUES.digest, { storyId: intoId }, { singletonKey: `story:${intoId}` }, tx);
     await audit(actor, "story.merge", `story:${fromId}`, reason, null, { into: intoId }, { db: tx });
+    await emit("storyChanged", { publicIds, reason: `story merged: ${fromId}->${intoId}` }, tx);
     return { moved: articles.length };
   });
   if (result) activeEditorialIndex.mergeStory(fromId, intoId);
@@ -122,9 +127,13 @@ export async function mergeFactInto(fromId: number, intoId: number, reason: stri
         // The emptied fact now stands for intoStory so candidate lookups on older decisions follow it there.
         await tx`UPDATE facts SET story_id = ${intoStory}, updated_at = now() WHERE id = ${fromId}`;
         await enqueue(QUEUES.digest, { storyId: fromStory }, { singletonKey: `story:${fromStory}` }, tx);
-      } else if (await mergeStoryTx(tx, fromStory, intoStory, actor)) {
-        storyMerged = true;
-        await audit(actor, "story.merge", `story:${fromStory}`, `报道已全部并入另一个事实，旧地址跳到报道所在事件（事实 ${fromId}）`, null, { into: intoStory }, { db: tx });
+      } else {
+        const mergedPublicIds = await mergeStoryTx(tx, fromStory, intoStory, actor);
+        if (mergedPublicIds) {
+          storyMerged = true;
+          await audit(actor, "story.merge", `story:${fromStory}`, `报道已全部并入另一个事实，旧地址跳到报道所在事件（事实 ${fromId}）`, null, { into: intoStory }, { db: tx });
+          await emit("storyChanged", { publicIds: mergedPublicIds, reason: `story merged: ${fromStory}->${intoStory}` }, tx);
+        }
       }
     }
     for (const { article_id } of moved) await republishTx(tx, article_id);

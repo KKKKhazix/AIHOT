@@ -15,7 +15,7 @@ import { EmptyState } from "../../components/ui/Page";
 import { beijingDate, beijingTime, monthDay, monthDayEn } from "@aihot/contracts/time";
 import { byBeijingDay, formatCount, weekdayLong, weekdayShort } from "../../lib/format";
 import { apiIn, useLocale, useT } from "../../lib/i18n";
-import { isHydrated } from "../../lib/hydration";
+import { isCrawlerUserAgent, isHydrated } from "../../lib/hydration";
 import { MOTION } from "../../lib/motion";
 import { getReadIds, markRead, setUnreadOnly, useReadSet, useUnreadOnly } from "../../lib/local-state";
 import { filterParams, listPath } from "../../lib/seo";
@@ -55,49 +55,42 @@ export function DayHeader({ day, today, count, collapsed, onToggle, aside, aside
   const short = weekdayShort(day, locale);
   const items = (n: number) => t(<><span className="num">{n}</span> 条</>, <><span className="num">{formatCount(n, "en")}</span> {n === 1 ? "item" : "items"}</>);
   const fold = collapsed ? t(`展开${date}`, `Expand ${date}`) : t(`收起${date}`, `Collapse ${date}`);
-  const phoneRow = (
+  const headingLabel = (
     <>
-      <span className="text-ui-body-sm font-bold text-ink">{day === today ? t("今天", "Today") : date}</span>
-      {day === today && <span className="text-ui-caption-lg text-ink-4">{date}</span>}
-      <span className="text-ui-caption-lg text-ink-4">{short}</span>
-      <span className="ml-auto flex items-center gap-1 text-ui-caption-lg text-ink-4">
-        {asideOnPhone && aside}
-        {count !== null && <span>{items(count)}</span>}
-        {onToggle && <IconChevronDown size={15} className={`turn ${collapsed ? "-rotate-90" : ""}`} />}
-      </span>
+      {day === today && <span className="lg:hidden">{t("今天", "Today")} </span>}
+      <time dateTime={day} className={day === today ? "text-ui-caption-lg font-normal text-ink-4 lg:text-ui-heading-sm lg:font-semibold lg:text-ink" : undefined}>
+        {date}
+      </time>
     </>
   );
   return (
     <div className="bleed sticky top-[var(--bar-h)] z-20 bg-daybar lg:mx-0 lg:bg-bg lg:px-0">
-      {/* Phones: a full-width day bar; on the timeline the whole bar folds the day. */}
-      {onToggle ? (
-        <button type="button" onClick={onToggle} aria-expanded={!collapsed} aria-label={fold} className="flex h-11 w-full items-center gap-2 text-left lg:hidden">
-          {phoneRow}
-        </button>
-      ) : (
-        <div className="flex h-9 items-center gap-2 lg:hidden">{phoneRow}</div>
-      )}
-      {/* Desktop: date text shares the page's left edge, regardless of how many digits it has. */}
-      <div className="hidden h-11 items-center gap-3 lg:flex">
-        {onToggle ? (
-          <button type="button" onClick={onToggle} aria-expanded={!collapsed} className="whitespace-nowrap text-left text-ui-heading-sm font-semibold leading-6 text-ink">
-            {date}
-          </button>
-        ) : (
-          <time dateTime={day} className="whitespace-nowrap text-ui-heading-sm font-semibold leading-6 text-ink">{date}</time>
+      <div className={`relative flex items-center gap-2 lg:h-11 lg:gap-3 ${onToggle ? "h-11" : "h-9"}`}>
+        {onToggle && (
+          <button type="button" onClick={onToggle} aria-expanded={!collapsed} aria-label={fold} className="absolute inset-0 lg:hidden" />
         )}
-        {onToggle ? (
+        <h2 className="flex items-center gap-2 whitespace-nowrap text-ui-body-sm font-bold text-ink lg:text-ui-heading-sm lg:font-semibold lg:leading-6">
+          {onToggle ? (
+            <button type="button" onClick={onToggle} aria-expanded={!collapsed} className="inline-flex items-center gap-2 text-left">
+              {headingLabel}
+            </button>
+          ) : (
+            headingLabel
+          )}
+        </h2>
+        <span className="text-ui-caption-lg text-ink-4 lg:hidden">{short}</span>
+        {onToggle && (
           <button
             type="button"
             onClick={onToggle}
             aria-expanded={!collapsed}
             aria-label={fold}
-            className="grid size-6 place-items-center justify-self-center rounded-full text-ink-4 transition-colors hover:bg-bg-sunk hover:text-ink touch:size-11"
+            className="hidden size-6 place-items-center justify-self-center rounded-full text-ink-4 transition-colors hover:bg-bg-sunk hover:text-ink lg:grid touch:size-11"
           >
             <IconChevronDown size={14} className={`turn ${collapsed ? "-rotate-90" : ""}`} />
           </button>
-        ) : null}
-        <span className="text-ui-label text-ink-4">
+        )}
+        <span className="hidden text-ui-label text-ink-4 lg:inline">
           {weekday}
           {count !== null && (
             <>
@@ -106,7 +99,12 @@ export function DayHeader({ day, today, count, collapsed, onToggle, aside, aside
             </>
           )}
         </span>
-        {aside && <span className="ml-auto text-ui-caption text-ink-4">{aside}</span>}
+        <span className="ml-auto flex items-center gap-1 text-ui-caption-lg text-ink-4 lg:hidden">
+          {asideOnPhone && aside}
+          {count !== null && <span>{items(count)}</span>}
+          {onToggle && <IconChevronDown size={15} className={`turn ${collapsed ? "-rotate-90" : ""}`} />}
+        </span>
+        {aside && <span className="ml-auto hidden text-ui-caption text-ink-4 lg:inline">{aside}</span>}
       </div>
     </div>
   );
@@ -281,7 +279,7 @@ export function Timeline({ initial, filters }: { initial: TimelineResponse; filt
   const sentinel = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const el = sentinel.current;
-    if (!el || !state.nextCursor || state.batches >= AUTO_BATCHES) return;
+    if (!el || !state.nextCursor || state.batches >= AUTO_BATCHES || isCrawlerUserAgent()) return;
     const io = new IntersectionObserver((entries) => {
       if (entries.some((e) => e.isIntersecting)) void loadMore();
     }, { rootMargin: "900px 0px" });

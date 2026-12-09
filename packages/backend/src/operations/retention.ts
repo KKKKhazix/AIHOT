@@ -14,6 +14,7 @@ import { expireFeedbackBans, feedbackScreenshotsDir, pruneFeedbackSubmissionStat
 import { serverModules } from "../modules.ts";
 import { pruneAcceptedAgentEvents } from "../notify/agent.ts";
 import { pruneExpiredEmbeddings } from "../providers/embeddings.ts";
+import { pruneExpiredMediaRevocations } from "../media/revocations.ts";
 import { pruneCompletedReceiptResponses } from "../providers/receipts.ts";
 
 const DAY_MS = 86_400_000;
@@ -78,6 +79,7 @@ export async function pruneOperationalData(now: Date) {
   const deletedScreenshots = screenshotsForwarded() ? await removeOlderThan(feedbackScreenshotsDir(), 8 * DAY_MS, now.getTime()) : 0;
   // Derived caches (proxied images, share cards and posters) are rebuilt on demand.
   const prunedCache = (await removeOlderThan(path.join(config.dataDir, "imgcache"), derivedCacheMs, now.getTime())) + (await removeOlderThan(path.join(config.dataDir, "ogcache"), derivedCacheMs, now.getTime()));
+  const prunedMediaRevocations = await pruneExpiredMediaRevocations(now);
   const prunedReceiptPayloads = await pruneCompletedReceiptResponses(new Date(now.getTime() - RECEIPT_PAYLOAD_DAYS * DAY_MS));
   // Keep 65 days of editorial article vectors (60d active/reading window + 5d buffer) and prune any legacy kind='fact' rows.
   const prunedEmbeddings = await pruneExpiredEmbeddings({
@@ -98,6 +100,7 @@ export async function pruneOperationalData(now: Date) {
     deletedAgentEvents,
     deletedScreenshots,
     prunedCache,
+    prunedMediaRevocations,
     prunedReceiptPayloads,
     prunedEmbeddings,
   };

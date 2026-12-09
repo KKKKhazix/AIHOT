@@ -32,16 +32,21 @@ export function MediaGallery({ media, postUrl }: { media: MediaView[]; postUrl: 
     <>
       <div ref={grid} className={`mt-5 grid gap-2 ${single ? "grid-cols-1" : shown.length === 2 || shown.length === 4 ? "grid-cols-2" : "grid-cols-2 sm:grid-cols-3"}`}>
         {shown.map((m, i) => {
+          const hero = i === 0;
+          const baseSizes = single
+            ? "(min-width: 460px) 420px, calc(100vw - 32px)"
+            : "(min-width: 800px) 248px, (min-width: 640px) calc(33.333vw - 19px), calc(50vw - 24px)";
           const img = (
             <Picture
               src={m.poster ?? m.url}
               srcSet={m.srcSet}
-              sizes={single ? "auto, (min-width: 460px) 420px, calc(100vw - 32px)" : "auto, (min-width: 800px) 248px, (min-width: 640px) calc(33.333vw - 19px), calc(50vw - 24px)"}
+              sizes={hero ? baseSizes : `auto, ${baseSizes}`}
               width={m.width ?? undefined}
               height={m.height ?? undefined}
               decoding="async"
               alt={m.alt ?? ""}
-              loading="lazy"
+              loading={hero ? "eager" : "lazy"}
+              fetchPriority={hero ? "high" : undefined}
               className={`block w-full object-cover transition-transform duration-(--dur-move) group-hover:scale-[1.02] ${single ? "max-h-[360px]" : "h-full"}`}
               style={single && m.width && m.height ? { aspectRatio: `${m.width} / ${m.height}` } : undefined}
             />

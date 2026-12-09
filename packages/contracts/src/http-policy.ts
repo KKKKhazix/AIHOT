@@ -3,7 +3,7 @@
 // read this module.
 import { ABOUT, POLICY, SITE } from "@aihot/site";
 import { MODULES } from "@aihot/site/modules";
-import { hasEnglish, localizePath } from "./reader-pages.ts";
+import { englishPages, hasEnglish, localizePath, READER_PAGES } from "./reader-pages.ts";
 import { inLanguage, localeOf, pagePath } from "./i18n.ts";
 import { ENGLISH } from "./english.ts";
 
@@ -13,7 +13,9 @@ export function robotsForReaders(text: string): string {
   return text.replace(/^(Allow|Disallow):[ \t]*(\/[^\s#]*)/gim, (line, directive: string, rule: string) => {
     if (rule === "/") return line;
     const english = localizePath(rule, "en");
-    return english === rule ? line : `${line}\n${directive}: ${english}`;
+    if (english === rule) return line;
+    if (rule.startsWith("/?")) return `${line}\n${directive}: ${english}\n${directive}: /en${rule}`;
+    return `${line}\n${directive}: ${english}`;
   });
 }
 
@@ -94,6 +96,24 @@ export interface RedirectRule {
 
 /** Redirects. Locations are always relative, so they stay right behind any proxy. */
 const ENGINE_REDIRECTS: RedirectRule[] = [
+  ...(ENGLISH ? [
+    {
+      match: "regex" as const,
+      path: "^/[Ee][Nn]/[Ii][Tt][Ee][Mm][Ss]/([^/]+)/[Oo][Rr][Ii][Gg][Ii][Nn][Aa][Ll]/*$",
+      status: 301 as const,
+      location: "/en/items/$1",
+      keepQuery: true,
+      why: "English edition has no separate original view",
+    },
+    {
+      match: "regex" as const,
+      path: "^/[Ee][Nn]/[Ii][Tt][Ee][Mm][Ss]/([^/]+)/[Oo][Rr][Ii][Gg][Ii][Nn][Aa][Ll]\\.data$",
+      status: 301 as const,
+      location: "/en/items/$1.data",
+      keepQuery: true,
+      why: "English edition has no separate original view (data route)",
+    },
+  ] : []),
   {
     match: "regex",
     readerPage: true,
@@ -162,12 +182,64 @@ export function resolveRedirect(pathname: string, search: string): RedirectDecis
     }
     if (location && rule.keepQuery && search) location += search;
     if (location && rule.fragment) location += `#${rule.fragment}`;
-    return { status: rule.status, location, headers: rule.headers ?? {} };
+    // A redirect that preserves arbitrary query strings in Location must never enter shared caches,
+    // because edge cache keys that drop query parameters would replay a queryless 301 and lose them.
+    const headers = location && rule.keepQuery
+      ? { ...rule.headers, "Cache-Control": "private, no-store" }
+      : (rule.headers ?? {});
+    return { status: rule.status, location, headers };
   }
   if (isApiOwned(pathname)) return null;
   const page = pastedPage(pathname);
   // The Location repeats the reader's query, so it never enters shared caches.
   if (page) return { status: 301, location: page + search, headers: { "Cache-Control": "private, no-store" } };
+  if (!isPrivatePage(pathname)) {
+    const canonical = canonicalPublicPath(pathname);
+    if (canonical) {
+      return {
+        status: 301,
+        location: canonical + search,
+        headers: { "Cache-Control": "private, no-store" },
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * Canonicalize trailing slashes and uppercase ASCII segments across every registered public page route.
+ * Case-sensitive identifiers (`:id`, `:publicId`, ISO week keys like `2026-W40`, dates) keep their spelling;
+ * static segments and lowercase slugs/keys (`:slug`, non-week `:key`) fold to lowercase.
+ */
+function canonicalPublicPath(pathname: string): string | null {
+  if (pathname === "/" || pathname.startsWith("//") || pathname.endsWith(".data")) return null;
+  if (!/^\/[A-Za-z0-9/_~:-]+$/.test(pathname)) return null;
+  const trimmed = pathname.replace(/\/+$/, "");
+  if (!trimmed || trimmed.includes("//")) return null;
+  const parts = trimmed.slice(1).split("/");
+  for (const pattern of tables().publicRoutes) {
+    if (pattern.length !== parts.length) continue;
+    let matched = true;
+    const out: string[] = [];
+    for (let i = 0; i < pattern.length; i++) {
+      const expected = pattern[i]!;
+      const actual = parts[i]!;
+      if (expected.startsWith(":")) {
+        const prev = i > 0 ? pattern[i - 1] : "";
+        const lowercaseParam = expected === ":slug" || (expected === ":key" && prev !== "weekly" && prev !== "daily" && prev !== "monthly");
+        out.push(lowercaseParam ? actual.toLowerCase() : actual);
+      } else if (actual.toLowerCase() === expected) {
+        out.push(expected);
+      } else {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) {
+      const canonical = "/" + out.join("/");
+      return canonical === pathname ? null : canonical;
+    }
+  }
   return null;
 }
 
@@ -272,14 +344,38 @@ const ENGINE_API_PATHS: RegExp[] = [
 
 type CompiledRedirect = RedirectRule & { pattern?: RegExp };
 
+function compilePublicRoutes(): string[][] {
+  const seen = new Set<string>();
+  const raw = [
+    ...READER_PAGES.map((p) => p.path),
+    ...MODULES.flatMap((m) => (m.pages ?? []).flatMap((p) => ("layout" in p ? p.pages : [p]))
+      .filter((p) => !p.gray && !p.admin)
+      .map((p) => p.path)),
+    ...(ENGLISH ? englishPages().map((p) => (p === "/" ? "en" : `en${p}`)) : []),
+  ];
+  const patterns: string[][] = [];
+  for (const route of raw) {
+    const clean = route.replace(/^\/+|\/+$/g, "");
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    patterns.push(clean.split("/").map((seg) => (seg.startsWith(":") ? seg : seg.toLowerCase())));
+  }
+  // Match exact static segments before dynamic params (e.g. daily/archive before daily/:key).
+  return patterns.sort((a, b) => {
+    const staticCount = (segs: string[]) => segs.filter((s) => !s.startsWith(":")).length;
+    return staticCount(b) - staticCount(a) || b.length - a.length;
+  });
+}
+
 /** Read on first use, so a browser bundle that only needs this module's constants leaves the modules' tables out. */
-let built: { redirects: CompiledRedirect[]; apiPaths: RegExp[] } | null = null;
+let built: { redirects: CompiledRedirect[]; apiPaths: RegExp[]; publicRoutes: string[][] } | null = null;
 function tables() {
   built ??= {
     redirects: [...ENGINE_REDIRECTS, ...MODULES.flatMap((m) => (m.redirects ?? []).map((r) => ({ readerPage: m.en, ...r })))].map((r) =>
       r.match === "regex" ? { ...r, pattern: new RegExp(r.path) } : r,
     ),
     apiPaths: [...ENGINE_API_PATHS, ...MODULES.flatMap((m) => m.apiPaths ?? [])],
+    publicRoutes: compilePublicRoutes(),
   };
   return built;
 }

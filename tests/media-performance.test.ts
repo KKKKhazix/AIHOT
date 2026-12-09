@@ -285,20 +285,31 @@ test("successive responsive candidates reuse the completed original download", a
 });
 
 test("responsive URLs and web body candidates retain exact signatures and stable expiry", async () => {
-  const { proxiedImageSet, proxyBodyImages, verifyProxyRequest } = await import("@aihot/backend/media/imgproxy");
+  const { proxiedImage, proxiedImageSet, proxyBodyImages, purgeableMediaUrls, verifyProxyRequest } = await import("@aihot/backend/media/imgproxy");
+  const { load } = await import("cheerio");
   const now = Date.parse("2026-09-28T08:00:00Z");
   const candidates = proxiedImageSet("https://example.org/image.png", "card", false, now)!;
   assert.equal(candidates, proxiedImageSet("https://example.org/image.png", "card", false, now + 1000));
+  // 30-day window stays stable across consecutive days in the same window and lasts >= 30 days.
+  assert.equal(proxiedImage("https://example.org/image.png", "reading", false, now), proxiedImage("https://example.org/image.png", "reading", false, now + 2 * 86_400_000));
   for (const candidate of candidates.split(", ")) {
     const [value, width] = candidate.split(" ");
     const u = new URL(value!, "http://localhost");
     assert.deepEqual([...u.searchParams.keys()].sort(), ["exp", "mode", "sig", "u"]);
     const query = Object.fromEntries(u.searchParams);
     assert.equal(verifyProxyRequest(query, now).ok, true);
+    assert.ok(Number(query.exp) - Math.floor(now / 1000) >= 30 * 86_400, "non-avatar signature lasts at least 30 days");
     assert.equal(width, query.mode === "card" ? "336w" : "720w");
     assert.equal(verifyProxyRequest({ ...query, mode: "full" }, now).ok, false);
   }
-  const html = '<p><img src="https://example.org/image.png?a=1&amp;b=2" width="800" height="400"></p>';
+  const purgeUrls = purgeableMediaUrls("https://example.org/image.png", now);
+  const liveReading = proxiedImage("https://example.org/image.png", "reading", true, now)!;
+  const prevWindowReading = proxiedImage("https://example.org/image.png", "reading", true, now - 30 * 86_400_000)!;
+  assert.ok(purgeUrls.includes(liveReading), "purge set covers active 30-day window");
+  assert.ok(purgeUrls.includes(prevWindowReading), "purge set covers previous still-valid 30-day window");
+  assert.ok(purgeUrls.some((u) => u.includes("mode=card-avif")), "purge set covers AVIF variants");
+
+  const html = '<p><img src="https://example.org/image.png?a=1&amp;b=2" width="800" height="400"><img src="https://example.org/second.png" width="800" height="400"></p>';
   assert.ok(!proxyBodyImages('<img src="https://example.org/small.png" width="160" height="80">').includes('srcset='));
   assert.ok(!proxyBodyImages('<img src="https://example.org/unknown.png">').includes('srcset='));
   const web = proxyBodyImages(html);
@@ -306,7 +317,13 @@ test("responsive URLs and web body candidates retain exact signatures and stable
   assert.match(web, / src="[^"]+mode=reading/);
   assert.match(web, / data-full-sig="[0-9a-f]{16}"/);
   assert.doesNotMatch(web, /mode=full/);
-  assert.match(web, /loading="lazy"/);
+  const $ = load(web);
+  const imgs = $("img");
+  assert.equal(imgs.length, 2);
+  assert.equal(imgs.eq(0).attr("loading"), "eager", "1st body image loads eagerly for LCP");
+  assert.equal(imgs.eq(0).attr("fetchpriority"), "high", "1st body image sets fetchpriority=high");
+  assert.equal(imgs.eq(1).attr("loading"), "lazy", "subsequent body images remain lazy");
+  assert.equal(imgs.eq(1).attr("fetchpriority"), undefined, "subsequent body images omit fetchpriority");
   assert.match(web, /width="800" height="400"/);
   assert.doesNotMatch(web, /sizes="auto\b/, "body images must use their loaded ratio even if publisher dimensions are wrong");
   assert.doesNotMatch(proxyBodyImages(html, true), /srcset=/);

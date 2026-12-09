@@ -284,6 +284,41 @@ export function isChineseBody(a: { language?: string | null; body_text?: string 
   return isChineseText(a.body_text ?? "", a.language);
 }
 
+/**
+ * Whether an article's shown body is written in Chinese and therefore stripped on the English
+ * item page (matching detail.ts + english.ts `bodyLanguage === "zh"`).
+ */
+export function isChineseOriginItem(row: {
+  channel: string;
+  body_mode: string;
+  suppress_original?: boolean;
+  language?: string | null;
+  body_text?: string | null;
+  body_html?: string | null;
+  has_body_html?: boolean;
+  x_post?: Record<string, any> | null;
+  x_article?: { text?: string; html?: string | null } | null;
+  x_article_html?: string | null;
+  has_x_article_html?: boolean;
+  zh_text?: string | null;
+}): boolean {
+  if (showsPost(row)) {
+    const hasXArticleHtml = row.has_x_article_html ?? (!!row.x_article_html || !!row.x_article?.html);
+    if (hasXArticleHtml) {
+      return isChineseText(row.x_article?.text ?? "", row.language);
+    }
+    const text = String(row.x_post?.text ?? row.body_text ?? "");
+    const written = row.x_article?.text ?? text;
+    const hasTranslation = !row.x_article?.text && !isEmptyOrLinkOnly(text) && !!row.zh_text && row.zh_text.trim() !== text.trim();
+    return !hasTranslation && !!written.trim() && isChineseText(written, row.language);
+  }
+  const hasBodyHtml = row.has_body_html ?? !!row.body_html;
+  if (row.body_mode === "full" && hasBodyHtml) {
+    return isChineseBody(row);
+  }
+  return false;
+}
+
 /** The complete Chinese translation an export (Markdown, full RSS) carries; a page also shows a partial one. */
 export function exportTranslation(a: { language?: string | null; body_text?: string | null; tr_html?: string | null; tr_complete?: boolean | null }): string | null {
   return !isChineseBody(a) && a.tr_html && a.tr_complete ? a.tr_html : null;

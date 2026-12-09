@@ -119,11 +119,15 @@ export interface EngineHooks {
    * An article's public content changed; a former event is included when its membership moved.
    * `reduced`: something public is now shown less, as publication judged it (`PublishResult`).
    */
-  articleChanged: (change: { id: string; kind: "detail" | "body" | "content"; reduced?: boolean; reason: string; previousStoryIds?: number[] }, tx: Db) => Promise<void>;
+  articleChanged: (change: { id: string; kind: "detail" | "body" | "content"; reduced?: boolean; reason: string; previousStoryIds?: number[]; extraMediaUrls?: string[] }, tx: Db) => Promise<void>;
   /** A source's articles were published again after changing its public metadata or permissions. */
   sourceRepublished: (change: { sourceId: string }) => Promise<void>;
   /** A report was published, or what one shows changed. */
   reportsChanged: (change: { reason: string }, tx: Db) => Promise<void>;
+  /** One or more stories changed outside an article publication (digest updated/cleared, or stories merged). */
+  storyChanged: (change: { publicIds: string[]; reason: string }, tx: Db) => Promise<void>;
+  /** A module's public data changed and its cached surfaces need invalidation. */
+  moduleChanged: (change: { module: string; target?: string; urls?: string[]; prefixes?: string[]; reason: string }, tx: Db) => Promise<void>;
   /** The api answered a request. Never awaited and must not throw. */
   requestAnswered: (req: FastifyRequest, reply: FastifyReply, path: string) => void;
   /**
@@ -397,6 +401,9 @@ export async function emit<K extends Exclude<keyof EngineHooks, "requestAnswered
   } else if (hook === "reportsChanged") {
     const [, tx] = args as Parameters<EngineHooks["reportsChanged"]>;
     await notifyPublicCache("reports", tx);
+  } else if (hook === "storyChanged") {
+    const [, tx] = args as Parameters<EngineHooks["storyChanged"]>;
+    await notifyPublicCache("lists", tx);
   }
   for (const m of installed) {
     const handler = m.on?.[hook] as ((...a: Parameters<EngineHooks[K]>) => Promise<void>) | undefined;

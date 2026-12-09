@@ -118,7 +118,7 @@ function enhanceCode(root: HTMLElement, locale: Locale): () => void {
   };
 }
 
-export function ArticleBody({ html }: { html: string }) {
+export function ArticleBody({ html, bodyKey }: { html: string; bodyKey?: string }) {
   const locale = useLocale();
   const ref = useRef<HTMLDivElement>(null);
   const [images, setImages] = useState<LightboxImage[]>([]);
@@ -183,7 +183,7 @@ export function ArticleBody({ html }: { html: string }) {
   }, [html, locale]);
   return (
     <>
-      <div ref={ref} className="prose" dangerouslySetInnerHTML={{ __html: html }} />
+      <div ref={ref} data-article-body={bodyKey} className="prose" dangerouslySetInnerHTML={{ __html: html }} />
       <Lightbox images={images} index={open} onIndex={setOpen} onClose={() => setOpen(null)} origin={(i) => (ref.current ? zoomable(ref.current)[i] : null)} />
     </>
   );

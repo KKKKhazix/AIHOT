@@ -429,6 +429,8 @@ export interface TopicCount {
   slug: string;
   pages: number;
   indexable: boolean;
+  /** Newest selected report timestamp in this topic, for sitemap <lastmod>. */
+  latestAt: Date | null;
   /** Content identity includes removed reports and module contributions, not just the latest arrival. */
   revision?: string;
 }
@@ -454,6 +456,7 @@ export async function topicPageCounts(now?: Date, revisions = false): Promise<To
       slug: t.slug,
       pages: Math.max(1, Math.ceil(rows.length / TOPIC_PAGE_SIZE)),
       indexable: isIndexable(rows.length, recentCount(rows, index.at)),
+      latestAt: seats[0]?.at ?? null,
       ...(revision ? { revision } : {}),
     };
   });

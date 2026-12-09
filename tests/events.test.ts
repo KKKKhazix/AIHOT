@@ -2,6 +2,7 @@ import { pollFor } from "./poll.ts";
 // Event grouping invariants: an editor's decision made while the model is deciding stands; a
 // revision keeps its membership without asking the model; an explicit regroup drops the automatic
 // membership at once and decides again; a story's root is its earliest fact that still holds reports;
+// a development joins through the root or the fact most sources report;
 // two stories a report ties together merge only when both models see one story in their roots.
 import { embeddingsStub, gate, stub, tag } from "./setup.ts";
 import assert from "node:assert/strict";
@@ -71,9 +72,9 @@ function randomText() {
   return String.fromCharCode(...chars);
 }
 
-async function report(suffix: string, title = FACT_TITLE, summary = "摘要", publishedAt = new Date()) {
+async function report(suffix: string, title = FACT_TITLE, summary = "摘要", publishedAt = new Date(), sourceId = SOURCE) {
   const { articleId } = await upsertMaterial({
-    sourceId: SOURCE, url: `https://example.com/events-${T}-${suffix}`, title: `Model launch ${T} ${suffix}`, bodyText: "A new model.", bodyStatus: "ok", via: "fetch", publishedAt,
+    sourceId, url: `https://example.com/events-${T}-${suffix}`, title: `Model launch ${T} ${suffix}`, bodyText: "A new model.", bodyStatus: "ok", via: "fetch", publishedAt,
   });
   await sql`INSERT INTO analyses (article_id, input_revision, origin, relevance, category, title_zh, summary_zh, score, selected, output)
             VALUES (${articleId}, 1, 'rule', 'pass', 'ai-models', ${title}, ${summary}, 80, false, ${sql.json({ fact: { title, subject: "测试", action: "发布", object: "模型" } })})`;
@@ -558,6 +559,37 @@ test("a story's root is the fact reported first, not the one with the lowest num
   try {
     const result = await groupArticle(await report("follow-up", early, early));
     assert.equal(result.verdict, "new-fact-in-story");
+    assert.equal(result.storyId, Number(story!.id));
+  } finally {
+    relation = "SAME_OCCURRENCE";
+  }
+});
+
+// Failure case: a leak (or a listing whose page gives only a date) started the story, so the launch is
+// not its root; every listing, evaluation and day-one post of the launch then founded an event of its own.
+test("a development of the fact most sources report joins its story, though an earlier leak started it", async () => {
+  hold = gate();
+  hold.open();
+  const other = `${SOURCE}-other`;
+  await sql`INSERT INTO sources (id, name, kind, tier, participation_mode, next_fetch_at) VALUES (${other}, 'Test events other', 'rss', 'T1', 'editorial', '2100-01-01')`;
+  const leak = randomText(), launch = randomText();
+  const [story] = await sql<{ id: number }[]>`INSERT INTO stories (public_id, title, first_report_at, latest_at) VALUES (${randomUUID()}, ${leak}, now(), now()) RETURNING id`;
+  const [first] = await sql<{ id: number }[]>`INSERT INTO facts (public_id, story_id, title) VALUES (${`ft-leak-${T}`}, ${story!.id}, ${leak}) RETURNING id`;
+  const [main] = await sql<{ id: number }[]>`INSERT INTO facts (public_id, story_id, title) VALUES (${`ft-launch-${T}`}, ${story!.id}, ${launch}) RETURNING id`;
+  // The leak has more reports, all from one source; the launch has fewer, from two: sources decide.
+  for (const n of [1, 2, 3]) {
+    await sql`INSERT INTO fact_articles (fact_id, article_id, role) VALUES (${first!.id}, ${await report(`leak-${n}`, leak, leak, new Date(Date.now() - (2 + n) * 3600_000))}, 'report')`;
+  }
+  for (const source of [SOURCE, other]) {
+    await sql`INSERT INTO fact_articles (fact_id, article_id, role) VALUES (${main!.id}, ${await report(`launch-${source}`, launch, launch, new Date(), source)}, 'report')`;
+  }
+  const [view] = await candidateViews([{ factId: Number(main!.id), storyId: Number(story!.id), factTitle: launch, score: 1 }]);
+  assert.deepEqual([view!.storyRoot, view!.storyMain], [false, true], "the leak started the story; the launch is what most sources report");
+
+  relation = "SAME_STORY";
+  try {
+    const result = await groupArticle(await report("listing", launch, launch));
+    assert.equal(result.verdict, "new-fact-in-story", "a listing of the launch joins the launch's story");
     assert.equal(result.storyId, Number(story!.id));
   } finally {
     relation = "SAME_OCCURRENCE";

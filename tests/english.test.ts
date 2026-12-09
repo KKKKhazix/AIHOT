@@ -14,12 +14,14 @@ import { createHash } from "node:crypto";
 import { after, before, test } from "node:test";
 import { ENGLISH } from "@aihot/contracts/english";
 import { MCP_TOOL_NAMES } from "@aihot/contracts/mcp";
+import { beijingDate } from "@aihot/contracts/time";
 import { dispatchLocalCacheInvalidation } from "@aihot/backend/lib/cache-notify";
 import { serverModules } from "@aihot/backend/modules";
 import { closeDb, sql } from "@aihot/backend/db";
 import { upsertMaterial } from "@aihot/backend/content/materials";
-import { translateEnglish } from "@aihot/backend/editorial/english";
-import { stopBoss } from "@aihot/backend/jobs/queue";
+import { ENGLISH_DEMAND_DAILY_CALL_LIMIT, translateEnglish, translateEnglishDemand } from "@aihot/backend/editorial/english";
+import { ensureQueue, getBoss, QUEUES, stopBoss } from "@aihot/backend/jobs/queue";
+import { registerContentJobs } from "@aihot/backend/jobs/content";
 import { autoReleaseUnknownReceipts } from "@aihot/backend/operations/recover";
 import { copyKey, englishOf, report as englishReport, wantedIn } from "@aihot/backend/publication/english";
 import { cardText } from "@aihot/backend/media/og";
@@ -683,4 +685,256 @@ test("a historical daily with a renamed section still resolves English labels vi
   assert.ok(issueXml.includes("Model releases &amp; updates"), issueXml);
   assert.ok(issueXml.includes("Product launches &amp; updates"), issueXml);
   assert.ok(!issueXml.includes("历史旧模型栏目"));
+});
+
+/** Publishes an unselected editorial report (not indexable), optionally attached to a fact. */
+async function unselectedReport(
+  sourceId: string,
+  texts: { title: string; summary: string; reason?: string; score?: number },
+  fact?: number,
+) {
+  const k = ++n;
+  const { articleId } = await upsertMaterial({
+    sourceId, url: `https://example.com/en-cold-${T}-${k}`, title: `冷门原文标题${k}`, language: "zh",
+    bodyText: `冷门正文 ${T} ${k}`, bodyStatus: "ok", via: "fetch",
+    publishedAt: new Date(Date.now() - 3_600_000),
+  });
+  await sql`INSERT INTO analyses (article_id,input_revision,origin,relevance,category,tags,title_zh,summary_zh,reason_zh,score,selected)
+    VALUES (${articleId},1,'rule','pass','ai-models',ARRAY['模型发布'],${texts.title},${texts.summary},${texts.reason ?? "落选的内部理由。"},${texts.score ?? 65},false)`;
+  if (fact) await sql`INSERT INTO fact_articles (fact_id, article_id, role) VALUES (${fact}, ${articleId}, 'primary')`;
+  await publishArticle(articleId, { releasedAt: new Date(Date.now() - 60_000) });
+  return articleId;
+}
+
+async function waitForCondition(check: () => Promise<boolean>, timeoutMs = 3_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await check()) return;
+    await new Promise((r) => setImmediate(r));
+  }
+  assert.ok(await check(), "condition was not met before timeout");
+}
+
+test("value-tiered pre-translation skips cold unselected items and isolated single-source stories, while keeping multi-source indexable stories and historical selected items covered", { skip: ENGLISH === null }, async () => {
+  const coldSrc = await source(`冷门来源${T}`);
+  const multiSrcA = await source(`多源甲媒体${T}`);
+  const multiSrcB = await source(`多源乙媒体${T}`);
+
+  // 1. Isolated single-source story with an unselected report + low-score unselected pool item: skipped in background.
+  const [isolatedStory] = await sql<{ id: number; public_id: string }[]>`
+    INSERT INTO stories (public_id, title) VALUES (gen_random_uuid(), ${`孤立冷门事件${T}`}) RETURNING id, public_id::text`;
+  const [isolatedFact] = await sql<{ id: number }[]>`
+    INSERT INTO facts (public_id, story_id, title) VALUES (${`f-${T}-iso`}, ${isolatedStory!.id}, ${`孤立冷门进展${T}`}) RETURNING id`;
+  const coldPoolId = await unselectedReport(coldSrc, { title: `冷门未精选报道${T}`, summary: `冷门未精选摘要${T}。`, reason: `冷门隐藏理由${T}。`, score: 65 }, isolatedFact!.id);
+  const lowScoreId = await unselectedReport(coldSrc, { title: `低分池报道${T}`, summary: `低分池摘要${T}。`, score: 20 });
+
+  // 2. Multi-source (>= 2) story whose reports are unselected and which has no digest/summary:
+  // background must still translate its title, fact, and fallback origin excerpt so enIndexable & /en/stories stay green.
+  const [multiStory] = await sql<{ id: number; public_id: string }[]>`
+    INSERT INTO stories (public_id, title) VALUES (gen_random_uuid(), ${`多源无精选事件${T}`}) RETURNING id, public_id::text`;
+  const [multiFact] = await sql<{ id: number }[]>`
+    INSERT INTO facts (public_id, story_id, title) VALUES (${`f-${T}-multi`}, ${multiStory!.id}, ${`多源无精选进展${T}`}) RETURNING id`;
+  await unselectedReport(multiSrcA, { title: `多源甲报道${T}`, summary: `多源起源摘要${T}。`, score: 60 }, multiFact!.id);
+  await unselectedReport(multiSrcB, { title: `多源乙报道${T}`, summary: `多源跟进摘要${T}。`, score: 58 }, multiFact!.id);
+
+  // 3. Historical (>7d) selected item: picked up by olderItems() cursor, and later edits via updated_at.
+  const histId = await report(multiSrcA, { title: `历史精选旧稿${T}`, summary: `历史精选摘要${T}。`, reason: `历史精选理由${T}。` });
+  await sql`UPDATE publications SET timeline_at = now() - interval '20 days', discovered_at = now() - interval '20 days', updated_at = now() - interval '20 days' WHERE article_id = ${histId}`;
+  // Reset english.items cursor so olderItems() visits the historical item even if an earlier test advanced it.
+  await sql`DELETE FROM settings WHERE key = 'english.items'`;
+
+  const before = requests.length;
+  await translateEnglish(RUN);
+  const sent = requests.slice(before).flat();
+
+  // Cold unselected items and isolated single-source stories are NOT pre-translated in background.
+  assert.ok(!sent.includes(`冷门未精选报道${T}`), "unselected pool item must skip background pre-translation");
+  assert.ok(!sent.includes(`冷门未精选摘要${T}。`), "unselected pool summary must skip background pre-translation");
+  assert.ok(!sent.includes(`低分池报道${T}`), "low-score pool item must skip background pre-translation");
+  assert.ok(!sent.includes(`孤立冷门事件${T}`), "isolated single-source unselected story must skip background pre-translation");
+  assert.ok(!sent.includes(`孤立冷门进展${T}`), "isolated single-source story fact must skip background pre-translation");
+  assert.ok(coldPoolId && lowScoreId);
+
+  // Multi-source story heading + fallback origin excerpt ARE pre-translated so /en/stories & enIndexable hold.
+  assert.ok(sent.includes(`多源无精选事件${T}`), "multi-source indexable story title is pre-translated");
+  assert.ok(sent.includes(`多源起源摘要${T}。`), "multi-source fallback origin excerpt is pre-translated for atomic EN readiness");
+  const multiDetail = await get(`/api/site/en/stories/${multiStory!.public_id}`);
+  assert.equal(multiDetail.enIndexable, true, "multi-source story stays enIndexable=true even without selected reports");
+  assert.equal(multiDetail.title, english(`多源无精选事件${T}`));
+
+  // Historical selected item covered by olderItems(), and a later edit occurring during a >24h outage is caught via persisted english.items_updated watermark.
+  assert.ok(sent.includes(`历史精选旧稿${T}`), "historical selected item is backfilled via olderItems cursor");
+  await sql`INSERT INTO settings (key, value, updated_by)
+    VALUES ('english.items_updated', ${sql.json({ at: new Date(Date.now() - 5 * 86_400_000).toISOString(), id: "" })}, 'english')
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`;
+  await sql`UPDATE publications SET title = ${`历史精选改稿${T}`}, updated_at = now() - interval '3 days' WHERE article_id = ${histId}`;
+  const beforeEdit = requests.length;
+  await translateEnglish(RUN);
+  assert.ok(requests.slice(beforeEdit).flat().includes(`历史精选改稿${T}`), "edited historical selected item (>24h ago) is caught via persisted english.items_updated watermark");
+
+  // 4. Multi-source story reaching STORY_INDEX_MIN_SOURCES via a public mention report matches sitemap.ts / stories.ts.
+  const mentionSrcA = await source(`提及归档甲${T}`);
+  const mentionSrcB = await source(`提及归档乙${T}`);
+  const [mentionStory] = await sql<{ id: number; public_id: string }[]>`
+    INSERT INTO stories (public_id, title) VALUES (gen_random_uuid(), ${`提及达标多源事件${T}`}) RETURNING id, public_id::text`;
+  const [mentionFact] = await sql<{ id: number }[]>`
+    INSERT INTO facts (public_id, story_id, title) VALUES (${`f-${T}-mention`}, ${mentionStory!.id}, ${`提及达标进展${T}`}) RETURNING id`;
+  await unselectedReport(mentionSrcA, { title: `提及主报道${T}`, summary: `提及起源摘要${T}。`, score: 62 }, mentionFact!.id);
+  const mentionArtId = await unselectedReport(mentionSrcB, { title: `综合综述报道${T}`, summary: `综合综述摘要${T}。`, score: 60 });
+  await sql`INSERT INTO fact_articles (fact_id, article_id, role) VALUES (${mentionFact!.id}, ${mentionArtId}, 'mention')`;
+  const beforeMention = requests.length;
+  await translateEnglish(RUN);
+  const mentionSent = requests.slice(beforeMention).flat();
+  assert.ok(mentionSent.includes(`提及达标多源事件${T}`), "2-source story with a public mention source is pre-translated");
+  assert.ok(mentionSent.includes(`提及起源摘要${T}。`), "2-source story with mention source pre-translates its origin excerpt");
+  assert.equal((await get(`/api/site/en/stories/${mentionStory!.public_id}`)).enIndexable, true);
+
+  // 5. Legacy english.stories cursor (without v:2) re-scans high-value stories once so historical missing excerpts are backfilled.
+  const histMultiA = await source(`旧多源甲${T}`);
+  const histMultiB = await source(`旧多源乙${T}`);
+  const [oldMultiStory] = await sql<{ id: number; public_id: string }[]>`
+    INSERT INTO stories (public_id, title, updated_at) VALUES (gen_random_uuid(), ${`旧多源无摘录事件${T}`}, now() - interval '15 days') RETURNING id, public_id::text`;
+  const [oldMultiFact] = await sql<{ id: number }[]>`
+    INSERT INTO facts (public_id, story_id, title, created_at, updated_at) VALUES (${`f-${T}-oldm`}, ${oldMultiStory!.id}, ${`旧多源进展${T}`}, now() - interval '15 days', now() - interval '15 days') RETURNING id`;
+  await unselectedReport(histMultiA, { title: `旧多源甲报${T}`, summary: `旧多源缺失摘录${T}。`, score: 60 }, oldMultiFact!.id);
+  await unselectedReport(histMultiB, { title: `旧多源乙报${T}`, summary: `旧多源乙摘${T}。`, score: 58 }, oldMultiFact!.id);
+  await sql`INSERT INTO settings (key, value, updated_by) VALUES ('english.stories', '{"id": 1}'::jsonb, 'english')
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`;
+  const beforeLegacyCursor = requests.length;
+  await translateEnglish(RUN);
+  assert.ok(requests.slice(beforeLegacyCursor).flat().includes(`旧多源缺失摘录${T}。`), "legacy cursor v1 resets once to backfill missing multi-source origin excerpts");
+  const [upgradedCursor] = await sql<{ value: { v?: number } }[]>`SELECT value FROM settings WHERE key = 'english.stories'`;
+  assert.equal(upgradedCursor?.value?.v, 2);
+});
+
+test("background and on-demand translation never double-bill overlapping texts concurrently (including unknown receipts)", { skip: ENGLISH === null }, async () => {
+  const src = await source(`并发防重来源${T}`);
+  const normalTitle = `并发防重正常稿${T}`;
+  const normalId = await report(src, { title: normalTitle, summary: `并发防重摘要${T}。`, reason: `并发防重理由${T}。` });
+  const beforeNormal = requests.length;
+  await Promise.all([
+    translateEnglish(RUN),
+    translateEnglishDemand({ kind: "item", id: normalId }),
+  ]);
+  const normalHits = requests.slice(beforeNormal).filter((batch) => batch.includes(normalTitle));
+  assert.equal(normalHits.length, 1, "overlapping text must only be sent to the model once across concurrent background + demand runs");
+
+  // Even when the in-flight request times out with an unknown receipt, the waiting caller sees held_by and skips re-billing.
+  const lostTitle = `并发回答总丢稿${T}`;
+  const lostId = await report(src, { title: lostTitle, summary: `并发回答总丢摘要${T}。`, reason: `并发回答总丢理由${T}。` });
+  const beforeLost = requests.length;
+  await Promise.all([
+    translateEnglish(RUN),
+    translateEnglishDemand({ kind: "item", id: lostId }),
+  ]);
+  const lostHits = requests.slice(beforeLost).filter((batch) => batch.includes(lostTitle));
+  assert.equal(lostHits.length, 1, "unknown-outcome in-flight text must not be billed a second time by concurrent caller");
+});
+
+test("/en/feed/all.xml draws from a wider candidate slice so newer untranslated unselected items do not empty the feed", { skip: ENGLISH === null }, async () => {
+  const src = await source(`订阅池来源${T}`);
+  const translatedId = await report(src, { title: `订阅池已译精选${T}`, summary: `订阅池已译摘要${T}。`, reason: `订阅池理由${T}。` });
+  await translateEnglish(RUN);
+  // Publish 55 newer unselected pool items (published_at ahead of translatedId) that stay untranslated in background.
+  for (let i = 0; i < 55; i++) {
+    const k = ++n;
+    const { articleId } = await upsertMaterial({
+      sourceId: src, url: `https://example.com/en-pool-flood-${T}-${k}`, title: `新未译池稿${T}-${i}`, language: "zh",
+      bodyText: `正文 ${T} ${k}`, bodyStatus: "ok", via: "fetch",
+      publishedAt: new Date(Date.now() - (60_000 + i * 1_000)),
+    });
+    await sql`INSERT INTO analyses (article_id,input_revision,origin,relevance,category,tags,title_zh,summary_zh,reason_zh,score,selected)
+      VALUES (${articleId},1,'rule','pass','ai-models',ARRAY['模型发布'],${`新未译池稿${T}-${i}`},${`新未译池摘要${T}-${i}。`},'内部理由',65,false)`;
+    await publishArticle(articleId, { releasedAt: new Date(Date.now() - 30_000) });
+  }
+  const xml = await text("/en/feed/all.xml");
+  assert.ok(xml.includes(`/en/items/${translatedId}`), "/en/feed/all.xml must still include translated items behind >50 newer untranslated pool items");
+});
+
+test("cold English pages enqueue on-demand translation only for human browsers, translate via worker, and enforce the daily hard cap", { skip: ENGLISH === null }, async () => {
+  await ensureQueue(QUEUES.englishDemand);
+  const src = await source(`按需翻译来源${T}`);
+  const [coldStory] = await sql<{ id: number; public_id: string }[]>`
+    INSERT INTO stories (public_id, title) VALUES (gen_random_uuid(), ${`按需冷门事件${T}`}) RETURNING id, public_id::text`;
+  const [coldFact] = await sql<{ id: number }[]>`
+    INSERT INTO facts (public_id, story_id, title) VALUES (${`f-${T}-demand`}, ${coldStory!.id}, ${`按需冷门进展${T}`}) RETURNING id`;
+  const coldId = await unselectedReport(src, { title: `按需冷门标题${T}`, summary: `按需冷门摘要${T}。`, reason: `按需隐藏理由${T}。`, score: 50 }, coldFact!.id);
+
+  // Bots and CLI scripts must NOT enqueue on-demand jobs.
+  for (const ua of ["Googlebot/2.1 (+http://www.google.com/bot.html)", "curl/8.5.0", "GPTBot/1.0"]) {
+    const res = await app.inject({ method: "GET", url: `/api/site/en/items/${coldId}`, headers: { "user-agent": ua, "x-real-ip": "203.0.113.20" } });
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.json().title, `按需冷门标题${T}`);
+  }
+  const botJobs = await sql`SELECT id FROM pgboss.job WHERE name = ${QUEUES.englishDemand} AND data->>'id' = ${coldId}`;
+  assert.equal(botJobs.length, 0, "bots and scripts must never enqueue on-demand translation");
+
+  // A human browser visit enqueues one demand job and returns short waiting cache headers.
+  const humanUa = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+  const humanRes = await app.inject({ method: "GET", url: `/api/site/en/items/${coldId}`, headers: { "user-agent": humanUa, "x-real-ip": "203.0.113.21" } });
+  assert.equal(humanRes.statusCode, 200);
+  assert.match(String(humanRes.headers["cache-control"]), /max-age=60,/);
+  assert.ok(humanRes.headers["x-accel-expires"]);
+  await waitForCondition(async () => {
+    const rows = await sql`SELECT id FROM pgboss.job WHERE name = ${QUEUES.englishDemand} AND data->>'id' = ${coldId}`;
+    return rows.length > 0;
+  });
+
+  // Registered worker consumes the enqueued on-demand job end-to-end (excluding hidden unselected reason).
+  await sql`DELETE FROM settings WHERE key = 'english.demand_budget'`;
+  const beforeItem = requests.length;
+  const boss = await getBoss();
+  await registerContentJobs(boss);
+  await waitForCondition(async () => {
+    const rows = await sql`SELECT en FROM english_copy WHERE zh = ${`按需冷门标题${T}`} AND en IS NOT NULL`;
+    return rows.length > 0;
+  }, 10_000);
+  assert.ok(!requests.slice(beforeItem).flat().includes(`按需隐藏理由${T}。`), "on-demand item translation never sends hidden reason");
+  const enItem = await get(`/api/site/en/items/${coldId}`);
+  assert.equal(enItem.title, english(`按需冷门标题${T}`));
+  assert.equal(enItem.summary, english(`按需冷门摘要${T}。`));
+
+  // Repeat demand call on an already-translated item spends zero LLM calls.
+  const repeatTotals = await translateEnglishDemand({ kind: "item", id: coldId });
+  assert.deepEqual(repeatTotals, { stored: 0, failed: 0, calls: 0 });
+
+  // Worker executes on-demand story translation on the isolated cold story.
+  const storyTotals = await translateEnglishDemand({ kind: "story", storyId: coldStory!.id });
+  assert.ok(storyTotals.stored > 0 && storyTotals.calls === 1);
+  const enStory = await get(`/api/site/en/stories/${coldStory!.public_id}`);
+  assert.equal(enStory.title, english(`按需冷门事件${T}`));
+
+  // Persistent Beijing-day hard cap stops on-demand calls once reached.
+  const cappedId = await unselectedReport(src, { title: `配额上限标题${T}`, summary: `配额上限摘要${T}。`, score: 45 });
+  await sql`INSERT INTO settings (key, value, updated_by)
+    VALUES ('english.demand_budget', ${sql.json({ day: beijingDate(new Date()), calls: ENGLISH_DEMAND_DAILY_CALL_LIMIT })}, 'english')
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`;
+  try {
+    const cappedTotals = await translateEnglishDemand({ kind: "item", id: cappedId });
+    assert.deepEqual(cappedTotals, { stored: 0, failed: 0, calls: 0 }, "exhausted daily cap must block additional demand calls");
+  } finally {
+    await sql`DELETE FROM settings WHERE key = 'english.demand_budget'`;
+  }
+});
+
+test("namesIn caches the source name glossary per run across multiple batches", { skip: ENGLISH === null }, async () => {
+  const src = await source(`批量缓存媒体${T}`);
+  // Two long summaries (>3000 chars combined) force at least two separate non-name batches in one run.
+  const longA = `第一篇超长摘要${T}：${"人工智能模型性能持续提升。".repeat(130)}`;
+  const longB = `第二篇超长摘要${T}：${"开源社区工具链快速迭代。".repeat(130)}`;
+  await report(src, { title: `批量缓存标题甲${T}`, summary: longA, reason: `批量理由甲${T}。` });
+  await report(src, { title: `批量缓存标题乙${T}`, summary: longB, reason: `批量理由乙${T}。` });
+
+  let glossaryReads = 0;
+  const debug = sql.options.debug;
+  sql.options.debug = (_connection, query) => {
+    if (/WHERE c\.kind = 'name' AND c\.en IS NOT NULL/i.test(query)) glossaryReads++;
+  };
+  try {
+    const totals = await translateEnglish(RUN);
+    assert.ok(totals.calls >= 3, `expected source name + >=2 text batches, got ${totals.calls}`);
+    assert.equal(glossaryReads, 1, "source name glossary must load at most once across all text batches in a run");
+  } finally {
+    sql.options.debug = debug;
+  }
 });

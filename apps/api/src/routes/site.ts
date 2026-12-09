@@ -2,7 +2,7 @@
 // Reads through the same public read layer as v1; no cookies are read or set. A site with an English edition
 // also answers what readers read in English, under /api/site/en/* (publication/english.ts).
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { ENGLISH, readingApi, READER_LANGUAGES, WAITING_ENGLISH_SECONDS } from "@aihot/contracts/english";
+import { ENGLISH, needsEnglish, readingApi, READER_LANGUAGES, WAITING_ENGLISH_SECONDS } from "@aihot/contracts/english";
 import type { Locale } from "@aihot/contracts/i18n";
 import { ARTICLE_ID_PATTERN, isCategoryKey, isChannelKey, type CategoryKey } from "@aihot/contracts/taxonomy";
 import { isReportKey, isReportKind, type ReportIndexResponse, type ReportLatestPage, type ReportNavigationResponse } from "@aihot/contracts/reports";
@@ -27,6 +27,7 @@ import { registerFeedback } from "./feedback.ts";
 import { loadHot, loadStoriesArchive, loadStoryDetail, resolveStory, storiesArchiveLastPage } from "@aihot/backend/publication/stories";
 import { listReports, loadReport, reportNavigation, loadReportNavigation, loadReportMonth } from "@aihot/backend/publication/reports";
 import { clampedInt, looseQuery, QueryError, sendJsonWithEtag, sendProblem } from "../http/respond.ts";
+import { requestEnglishDemand } from "../http/english-demand.ts";
 
 type Handler = (req: FastifyRequest, reply: FastifyReply) => Promise<unknown>;
 
@@ -136,7 +137,10 @@ function registerReading(app: FastifyInstance, lang: Locale, base: string) {
     if (ENGLISH) {
       result.item.enIndexable = result.item.indexable && !isChineseOriginItem(result.row) && await english.allEnglishReady(english.itemAtomicTexts(result.item));
     }
-    const awaitingEn = ENGLISH !== null && result.item.indexable && !isChineseOriginItem(result.row) && !result.item.enIndexable;
+    const body = await shown(result.item, english.itemDetail);
+    const enDemand = en && ENGLISH !== null && english.itemAtomicTexts(body).some(needsEnglish)
+      && requestEnglishDemand(req, { kind: "item", id });
+    const awaitingEn = enDemand || (ENGLISH !== null && result.item.indexable && !isChineseOriginItem(result.row) && !result.item.enIndexable);
     if (awaitingEn) reply.header("X-Accel-Expires", waitingEnglishDeadline());
     const ageMs = Date.now() - Date.parse(result.item.timelineAt ?? result.item.publishedAt ?? "");
     const cacheControl = awaitingEn
@@ -144,7 +148,7 @@ function registerReading(app: FastifyInstance, lang: Locale, base: string) {
       : Number.isFinite(ageMs) && ageMs >= 24 * 3600_000
         ? "public, max-age=300, s-maxage=3600, must-revalidate"
         : "public, max-age=60, s-maxage=300, must-revalidate";
-    return send(req, reply, result.item, english.itemDetail, { etagPrefix: "item", cacheControl });
+    return sendJsonWithEtag(req, reply, body, { etagPrefix: en ? "en-item" : "item", cacheControl });
   }));
 
   if (!en) {
@@ -260,9 +264,19 @@ function registerReading(app: FastifyInstance, lang: Locale, base: string) {
     if (!data) return sendProblem(req, reply, { status: 404, code: "not_found", detail: "story not public", cacheControl: "public, max-age=60" });
     if (ENGLISH) {
       data.enIndexable = data.sourceCount >= STORY_INDEX_MIN_SOURCES && await english.allEnglishReady(english.storyAtomicTexts(data));
-      if (data.sourceCount >= STORY_INDEX_MIN_SOURCES && !data.enIndexable) reply.header("X-Accel-Expires", waitingEnglishDeadline());
     }
-    return send(req, reply, data, english.story, { etagPrefix: "story", cacheControl: "public, max-age=60, s-maxage=60" });
+    const body = await shown(data, english.story);
+    const storyMissingEn = en && ENGLISH !== null && (
+      english.storyAtomicTexts(body).some(needsEnglish)
+      || body.developments.some((d) => needsEnglish(d.title) || needsEnglish(d.representative.title))
+      || body.officialReports.some((r) => needsEnglish(r.title))
+      || body.timeline.some((r) => needsEnglish(r.title) || needsEnglish(r.summary))
+    );
+    const enDemand = storyMissingEn && requestEnglishDemand(req, { kind: "story", storyId: found.storyId });
+    if (enDemand || (ENGLISH && data.sourceCount >= STORY_INDEX_MIN_SOURCES && !data.enIndexable)) {
+      reply.header("X-Accel-Expires", waitingEnglishDeadline());
+    }
+    return sendJsonWithEtag(req, reply, body, { etagPrefix: en ? "en-story" : "story", cacheControl: "public, max-age=60, s-maxage=60" });
   }));
 
   app.get(`${base}/reports/:kind`, siteHandler(async (req, reply) => {

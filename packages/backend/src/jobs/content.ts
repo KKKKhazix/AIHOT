@@ -5,9 +5,11 @@
 // an article wait and retry with backoff; only a permanent refusal or exhausted retries end in
 // "failed", which the admin re-queues in bulk.
 import type { PgBoss } from "pg-boss";
+import { ENGLISH } from "@aihot/contracts/english";
 import { sql, type Db } from "../db.ts";
 import { extractArticleBody, pageFetchable } from "../content/extract.ts";
 import { analyzeArticle } from "../editorial/analyze.ts";
+import { translateEnglishDemand } from "../editorial/english.ts";
 import { ANALYSIS_PURPOSES } from "../editorial/models.ts";
 import { isHistorical } from "../content/materials.ts";
 import { publishArticle } from "../publication/publish.ts";
@@ -213,6 +215,9 @@ async function afterFailure(articleId: string, revision: number, error: unknown)
 
 export async function registerContentJobs(boss: PgBoss) {
   await work(boss, QUEUES.analyze, { localConcurrency: 6, pollingIntervalSeconds: 2 }, ({ articleId, attemptTag }) => processArticle(articleId, { attemptTag }));
+  if (ENGLISH !== null) {
+    await work(boss, QUEUES.englishDemand, { localConcurrency: 1, pollingIntervalSeconds: 2 }, (target) => translateEnglishDemand(target));
+  }
 }
 
 /**

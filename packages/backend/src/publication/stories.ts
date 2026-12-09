@@ -284,6 +284,23 @@ export async function loadHot(clip: (text: string | null) => string | null = car
     rankingParticipants(ranking),
     hotTexts(ranking),
   ]);
+  const fallbackIds = ranking.entries
+    .filter((e) => {
+      const text = texts.get(e.storyId);
+      return !text?.digest && !text?.summary && !!e.representativeItemId;
+    })
+    .map((e) => e.representativeItemId!)
+    .slice(0, 10);
+  // Single-source stories skip digest generation; fall back to their representative report's summary
+  // via a single <=10 row PK lookup (compatible with historical hot_rankings JSONB and /en/hot).
+  const repSummaries = fallbackIds.length
+    ? new Map(
+        (await sql<{ article_id: string; summary: string }[]>`
+          SELECT article_id, summary FROM publications
+          WHERE article_id = ANY(${fallbackIds}::text[]) AND visibility = 'public' AND summary IS NOT NULL`
+        ).map((r) => [r.article_id, r.summary]),
+      )
+    : new Map<string, string>();
   return {
     computedAt: ranking.computedAt,
     windowHours: 48,
@@ -291,6 +308,7 @@ export async function loadHot(clip: (text: string | null) => string | null = car
       const picture = covers.get(e.storyId);
       const coverUrl = picture ? proxiedImage(picture.url, "full") : null;
       const text = texts.get(e.storyId);
+      const fallbackSummary = e.representativeItemId ? repSummaries.get(e.representativeItemId) ?? null : null;
       return {
         rank: e.rank,
         story: { publicId: e.storyPublicId, title: e.title },
@@ -303,7 +321,7 @@ export async function loadHot(clip: (text: string | null) => string | null = car
         sourceNames: [...new Set(e.sourceNames.map(publicSourceName))],
         participants: participants(e),
         spark: sparks.get(e.storyId) ?? [],
-        summary: clip(text?.digest ?? text?.summary ?? null),
+        summary: clip(text?.digest ?? text?.summary ?? fallbackSummary),
         latest: text?.latest?.title ?? null,
         cover: picture && coverUrl ? { url: coverUrl, srcSet: proxiedImageSet(picture.url, "hero") ?? undefined, width: picture.width, height: picture.height } : null,
       };

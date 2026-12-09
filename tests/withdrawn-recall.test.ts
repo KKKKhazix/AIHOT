@@ -1,21 +1,12 @@
 // Withdrawn history stays stored, but must not supply evidence for a later identity decision.
-import { stub } from './setup.ts';
+import "./setup.ts";
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { after, test } from 'node:test';
 import { sql, closeDb } from '@aihot/backend/db';
 import { candidateViews, recallFacts, relatedPosts } from '@aihot/backend/events/recall';
-import { consolidate, linkRelatedStories } from '@aihot/backend/events/consolidate';
-const prompts: string[] = [];
-const provider = await stub((_hit,request) => {
-  prompts.push(JSON.parse(request.body).messages[1].content);
-  return { choices: [{ message: { content: JSON.stringify({a:'fixture',b:'fixture',relation:'UNRELATED',difference:'different fixture facts',confidence:1}) } }], usage: {prompt_tokens:1,completion_tokens:1} };
-});
-for (const name of ['DEEPSEEK','XIAOMI_MIMO','LLM']) {
-  process.env[`${name}_BASE_URL`] = `${provider.url}/v1`;
-  process.env[`${name}_API_KEY`] = 'test-key';
-}
-after(async()=>{await provider.close(); await closeDb();});
+import { linkRelatedStories } from '@aihot/backend/events/related';
+after(async()=>{await closeDb();});
 async function fixture() {
   const key=randomUUID();
   await sql`INSERT INTO sources(id,name,kind,tier,participation_mode) VALUES(${key},'Withdrawal fixture','rss','T1','editorial')`;
@@ -67,18 +58,6 @@ test('withdrawn similarity hits do not consume a valid top candidate slot',async
     await sql`UPDATE publications SET title=${title} WHERE article_id=${row.id}`;
   }
   const rows=await recallFacts('query-'+old.key,query,0,1); assert.equal(rows.length,1); assert.equal(rows[0].factId,active.factId);
-});
-
-test('later story comparison uses an active root report instead of its withdrawn primary',async()=>{
-  const a=await fixture(),b=await fixture();
-  const old=await report(a,'withdrawn root primary','withdrawn',{role:'primary',age:2});
-  const active=await report(a,'active root report','public',{age:1}); await report(b,'other story','public');
-  prompts.length=0; const out=await consolidate([a.storyId,b.storyId]);
-  assert.equal(out.length,1); assert.equal(prompts.length,1); assert.equal(prompts[0].includes(old.title),false); assert.equal(prompts[0].includes(active.title),true);
-});
-test('an all-withdrawn story supplies no material for a new paid story comparison',async()=>{
-  const a=await fixture(),b=await fixture(); await report(a,'withdrawn story','withdrawn'); await report(b,'active story','public');
-  prompts.length=0; assert.deepEqual(await consolidate([a.storyId,b.storyId]),[]); assert.equal(prompts.length,0);
 });
 
 test('withdrawn bridge reports cannot create a new related link, while saved links remain',async()=>{

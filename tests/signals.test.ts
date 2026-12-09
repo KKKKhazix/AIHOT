@@ -1,16 +1,19 @@
-// Live news before history, and discussion posts that come before the first report: a discussion post
-// skips the analysis queue; history (a backfill that was already old when found) waits behind live
-// work and founds no event; a post that found no story is grouped again, while it still counts for
-// heat, when a fact close to it gains evidence (a report founds or joins it, a post attaches to it),
-// or when the post it quotes arrives and joins a fact.
+// Plane 3 hot_signal invariants: discussion posts skip analysis and attach to clean Story Cores;
+// history waits behind live work and founds no event; early posts wait in the 48h SignalWaitingRing
+// and wake when a matching fact arrives, upgrades evidenceVersion (fixing permanent bans while
+// skipping unchanged versions), or when a quoted X post joins a fact; Singleflight coalesces
+// concurrent grouping of the same post; ephemeral signal vectors never write to PostgreSQL embeddings.
 import { stub, tag } from "./setup.ts";
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { closeDb, sql } from "@aihot/backend/db";
 import { upsertMaterial } from "@aihot/backend/content/materials";
-import { mergeStories, moveToFact, requestRegroup } from "@aihot/backend/events/corrections";
+import { requestRegroup } from "@aihot/backend/events/corrections";
 import { groupArticle } from "@aihot/backend/events/group";
+import { activeEditorialIndex, signalWaitingRing } from "@aihot/backend/events/index";
+import { finishRematch, groupSignal } from "@aihot/backend/events/signals";
 import { heatRows } from "@aihot/backend/events/hot";
+import { ReceiptUnknownError } from "@aihot/backend/providers/receipts";
 import { queueProcessing, settleNonEditorial } from "@aihot/backend/jobs/content";
 import { stopBoss } from "@aihot/backend/jobs/queue";
 import { publishArticle } from "@aihot/backend/publication/publish";
@@ -18,44 +21,81 @@ import { publishArticle } from "@aihot/backend/publication/publish";
 const T = tag();
 const EDITORIAL = `test-sig-ed-${T}`;
 const SIGNAL = `test-sig-hs-${T}`;
-const TOPIC = `WL${T}`;
-/** Text of its own: close to nothing stored. */
-const ALONE = `ZZ${T}`;
+const TOPIC = `Wl${T}`;
+const ALONE = `Zz${T}`;
 
-// Embeddings: a text carrying one of the markers in VECTORS points in that marker's direction; texts
-// about the topic point one way, everything else another. The judge calls the first candidate the same
-// occurrence, unless the post says NOPE or the candidate says OTHER.
-// The topic's axis and the markers' dimensions are this run's own, so stored vectors of earlier runs never match them.
-const axis = 2 + (parseInt(T.slice(-4), 36) % 1000);
+// Keep axes inside [2, 250] so default 256d Matryoshka vectors work cleanly without out-of-bounds indices.
+const axis = 2 + (parseInt(T.slice(-4), 36) % 100);
 const VECTORS = new Map<string, Array<[number, number]>>();
-/** A direction in this run's dimensions base, base + 1, …, apart from the topic's. */
-const direction = (base: number, components: number[]): Array<[number, number]> => components.map((x, i) => [2 + ((axis - 2 + base + i) % 1000), x]);
+const direction = (base: number, components: number[]): Array<[number, number]> =>
+  components.map((x, i) => [2 + ((axis - 2 + base + i) % 240), x]);
+
 let postJudgements = 0;
-/** The candidates the judge was shown for the last post. */
-let shown: string[] = [];
+let shownCandidates: string[] = [];
+let crossPostHijackTarget = false;
 const provider = await stub((_hit, req) => {
-  const body = JSON.parse(req.body) as { input?: string[]; messages?: Array<{ role: string; content: string }> };
+  const body = JSON.parse(req.body) as { input?: string[]; dimensions?: number; messages?: Array<{ role: string; content: string }> };
   if (body.input) {
-    return { data: body.input.map((text, index) => {
-      const embedding = Array<number>(1024).fill(0);
-      const marked = [...VECTORS].find(([marker]) => text.includes(marker))?.[1];
-      if (marked) for (const [i, x] of marked) embedding[i] = x;
-      else embedding[text.includes(TOPIC) ? axis : text.includes(ALONE) ? axis + 1 : 1] = 1;
-      return { index, embedding };
-    }) };
+    const dims = Number(body.dimensions ?? 256);
+    return {
+      data: body.input.map((text, index) => {
+        const embedding = Array<number>(dims).fill(0);
+        const marked = [...VECTORS].find(([marker]) => text.includes(marker))?.[1];
+        if (marked) {
+          for (const [i, x] of marked) embedding[i % dims] = x;
+        } else {
+          embedding[(text.includes(TOPIC) ? axis : text.includes(ALONE) ? axis + 1 : 1) % dims] = 1;
+        }
+        return { index, embedding };
+      }),
+    };
   }
   const user = body.messages?.find((m) => m.role === "user")?.content ?? "";
-  const sections = user.split("\n\n");
-  const post = sections.find(section => section.startsWith("【帖子】"));
-  const candidates = sections.filter(section => section.startsWith("【候选 C"));
-  if (post) [postJudgements, shown] = [postJudgements + 1, candidates];
-  const no = post?.includes("NOPE");
-  const decisions = candidates.map((candidate, i) => ({
-    id: `C${i + 1}`, relation: i === 0 && !no && !candidate.includes("OTHER") ? "SAME_OCCURRENCE" : "UNRELATED", confidence: 0.95, note: "",
-  }));
-  const answer = { query: "收购", decisions, selection: { addsValue: true, reason: "fixture news" } };
-  return { id: "stub", choices: [{ message: { content: JSON.stringify(answer) } }], usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 } };
+  if (user.includes("【待判断讨论帖】")) {
+    const [candBlock, rest] = user.split("【待判断讨论帖】");
+    const candLines = (candBlock ?? "").split("\n").filter((l) => /^C\d+\s/.test(l));
+    const candByKey = new Map(candLines.map((l) => [/^C\d+/.exec(l)![0], l]));
+    const postLines = (rest ?? "").split("\n").filter((l) => /^P\d+\s/.test(l));
+    postJudgements += postLines.length;
+    shownCandidates = candLines;
+    const items = postLines.map((line) => {
+      const post = /^(P\d+)/.exec(line)![1]!;
+      const candKeys = (/\[候选:([^\]]+)\]/.exec(line)?.[1] ?? "").split(",").filter((k) => /^C\d+$/.test(k));
+      const no = line.includes("NOPE");
+      const firstKey = candKeys[0] ?? null;
+      const firstText = firstKey ? candByKey.get(firstKey) ?? "" : "";
+      if (crossPostHijackTarget && post === "P1") {
+        // Deliberately return a candidate key belonging ONLY to another post in the batch.
+        const foreignKey = [...candByKey.keys()].find((k) => !candKeys.includes(k)) ?? firstKey;
+        return { post, target: foreignKey, relation: "SAME_OCCURRENCE", confidence: 0.99 };
+      }
+      const match = !no && firstKey !== null && !firstText.includes("OTHER");
+      return {
+        post,
+        target: match ? firstKey : null,
+        relation: match ? "SAME_OCCURRENCE" : "UNRELATED",
+        confidence: 0.95,
+      };
+    });
+    return { id: "stub", choices: [{ message: { content: JSON.stringify({ items }) } }], usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 } };
+  }
+  if (user.includes("已公开精选参考 R")) {
+    return { id: "stub", choices: [{ message: { content: JSON.stringify({ addsValue: true, reason: "fixture" }) } }] };
+  }
+  const ids = [...user.matchAll(/【候选 (C\d+)】/g)].map((m) => m[1]!);
+  return {
+    id: "stub",
+    choices: [{
+      message: {
+        content: JSON.stringify({
+          decisions: ids.map((id, i) => ({ id, relation: i === 0 ? "SAME_OCCURRENCE" : "UNRELATED", confidence: 0.95 })),
+        }),
+      },
+    }],
+    usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 },
+  };
 });
+
 for (const name of ["DASHSCOPE_BASE_URL", "DEEPSEEK_BASE_URL"]) process.env[name] = `${provider.url}/v1`;
 for (const name of ["DASHSCOPE_API_KEY", "DEEPSEEK_API_KEY"]) process.env[name] = "test-key";
 
@@ -76,7 +116,6 @@ async function report(suffix: string, opts: { title: string; backfill?: string; 
   return articleId;
 }
 
-/** A discussion post found (and published) `hoursAgo`, recorded the way collection records it. */
 async function post(suffix: string, title: string, hoursAgo: number) {
   const at = new Date(Date.now() - hoursAgo * 3_600_000);
   const { articleId } = await upsertMaterial({ sourceId: SIGNAL, url: `https://example.com/sig-${T}-${suffix}`, title, via: "fetch", publishedAt: at });
@@ -90,6 +129,8 @@ before(async () => {
   await sql`INSERT INTO sources (id, name, kind, tier, participation_mode, next_fetch_at) VALUES
             (${EDITORIAL}, 'Test editorial', 'rss', 'T1', 'editorial', '2100-01-01'),
             (${SIGNAL}, 'Test signal', 'rss', 'T2', 'hot_signal', '2100-01-01')`;
+  activeEditorialIndex.clear();
+  signalWaitingRing.clear();
 });
 after(async () => {
   await provider.close();
@@ -97,7 +138,7 @@ after(async () => {
   await closeDb();
 });
 
-test("a discussion post that came before any report is grouped again when a report founds its fact", async () => {
+test("a discussion post that came before any report is grouped again when a report founds its fact (and never writes PG embeddings)", async () => {
   const { articleId: postId } = await upsertMaterial({ sourceId: SIGNAL, url: `https://example.com/sig-${T}-post`, title: `AMD to acquire ${TOPIC}`, via: "fetch", publishedAt: new Date(Date.now() - 60_000) });
   await queueProcessing(postId);
   const queued = await job(postId);
@@ -106,7 +147,7 @@ test("a discussion post that came before any report is grouped again when a repo
   assert.deepEqual(await settleNonEditorial(postId), { group: true });
   assert.equal((await groupArticle(postId, { signalOnly: true })).verdict, "signal-unmatched");
   const [decided] = await sql<{ verdict: string }[]>`SELECT verdict FROM grouping_decisions WHERE article_id = ${postId}`;
-  assert.equal(decided?.verdict, "signal-unmatched", "a post that found nothing is recorded as such");
+  assert.equal(decided?.verdict, "signal-unmatched");
 
   const reportId = await report("first", { title: `AMD 收购 ${TOPIC}` });
   const founded = await groupArticle(reportId);
@@ -114,14 +155,14 @@ test("a discussion post that came before any report is grouped again when a repo
   assert.equal(founded.rematched, 1);
   assert.deepEqual([(await job(postId))?.name, (await job(postId))?.data.signalOnly], ["events.group-signal", true]);
 
-  // The worker takes the job; here the test decides it.
   const again = await groupArticle(postId, { signalOnly: true });
   assert.equal(again.verdict, "signal");
   assert.equal(again.storyId, founded.storyId);
+  assert.equal((await sql`SELECT 1 FROM embeddings WHERE ref_id = ${postId}`).length, 0, "hot_signal posts never write to PostgreSQL embeddings");
 });
 
 test("a revised discussion post replaces its old story's heat and removes it when no story matches", async () => {
-  const markers = [`VA${T}`, `VB${T}`, `VC${T}`];
+  const markers = [`Va${T}`, `Vb${T}`, `Vc${T}`];
   markers.forEach((m, i) => VECTORS.set(m, direction(80 + i, [1])));
   const at = new Date(Date.now() - 60_000);
   const first = await groupArticle(await report("revision-first", { title: `Launch ${markers[0]}`, publishedAt: at }));
@@ -148,7 +189,7 @@ test("a revised discussion post replaces its old story's heat and removes it whe
 });
 
 test("a post revised away from its story is matched again when a report of its new subject arrives", async () => {
-  const markers = [`VR${T}`, `VS${T}`];
+  const markers = [`Vr${T}`, `Vs${T}`];
   markers.forEach((m, i) => VECTORS.set(m, direction(95 + i, [1])));
   const at = new Date(Date.now() - 60_000);
   const first = await groupArticle(await report("rematch-first", { title: `Launch ${markers[0]}`, publishedAt: at }));
@@ -165,28 +206,29 @@ test("a post revised away from its story is matched again when a report of its n
 });
 
 test("an earlier no to a fact does not withdraw the attachment to it made since", async () => {
-  const [launch, post] = [`VN${T}`, `VP${T}`];
+  const [launch, postM] = [`Vn${T}`, `Vp${T}`];
+  const shared = `SharedV${T}`;
   VECTORS.set(launch, direction(100, [1]));
-  VECTORS.set(post, direction(100, [0.8, 0.6]));
+  VECTORS.set(postM, direction(100, [0.8, 0.6]));
   const at = new Date(Date.now() - 60_000);
-  const { storyId } = await groupArticle(await report("earlier-no", { title: `Launch ${launch}`, publishedAt: at }));
+  const { storyId } = await groupArticle(await report("earlier-no", { title: `Launch ${shared} ${launch}`, publishedAt: at }));
   const material = (title: string) => ({ sourceId: SIGNAL, url: `https://example.com/sig-${T}-earlier-no-post`, title, bodyText: title, bodyStatus: "ok" as const, via: "fetch" as const, publishedAt: at });
-  const { articleId } = await upsertMaterial(material(`NOPE, first take on ${post}`));
+  const { articleId } = await upsertMaterial(material(`NOPE, first take on ${shared} ${postM}`));
   await settleNonEditorial(articleId);
   assert.equal((await groupArticle(articleId, { signalOnly: true })).verdict, "signal-unmatched");
   const revise = async (title: string) => {
     assert.equal((await upsertMaterial(material(title))).revised, true);
     await settleNonEditorial(articleId);
   };
-  await revise(`Second take on ${post}`);
+  await revise(`Second take on ${shared} ${postM}`);
   assert.equal((await groupArticle(articleId, { signalOnly: true, regroup: true })).storyId, storyId);
-  await revise(`Third take on ${post}`);
+  await revise(`Third take on ${shared} ${postM}`);
   assert.equal((await groupArticle(articleId, { signalOnly: true })).storyId, storyId);
   assert.deepEqual((await sql`SELECT story_id FROM story_signals WHERE article_id = ${articleId}`).map((r) => Number(r.story_id)), [storyId]);
 });
 
 test("a late re-evaluation that finds nothing keeps a post's heat in a story recall can no longer reach", async () => {
-  const markers = [`VL${T}`, `VM${T}`];
+  const markers = [`Vl${T}`, `Vm${T}`];
   markers.forEach((m, i) => VECTORS.set(m, direction(90 + i, [1])));
   const reportId = await report("late-first", { title: `Launch ${markers[0]}` });
   const { storyId } = await groupArticle(reportId);
@@ -194,11 +236,12 @@ test("a late re-evaluation that finds nothing keeps a post's heat in a story rec
   const { articleId } = await upsertMaterial(material(markers[0]!));
   await settleNonEditorial(articleId);
   assert.equal((await groupArticle(articleId, { signalOnly: true })).storyId, storyId);
-  // A withdrawn report found later stays in the story but is no recall evidence.
   const withdrawn = await report("late-withdrawn", { title: `Launch ${markers[0]} again` });
   assert.equal((await groupArticle(withdrawn)).storyId, storyId);
   await sql`UPDATE publications SET visibility = 'withdrawn' WHERE article_id = ${withdrawn}`;
-  await sql`UPDATE articles SET discovered_at = now() - interval '20 days' WHERE id = ${reportId}`;
+  // Move both discovered_at and created_at past the 60d recall window.
+  await sql`UPDATE articles SET discovered_at = now() - interval '65 days', created_at = now() - interval '65 days' WHERE id = ${reportId}`;
+  activeEditorialIndex.clear();
   assert.equal((await upsertMaterial(material(markers[1]!))).revised, true);
   await settleNonEditorial(articleId);
   assert.equal((await groupArticle(articleId, { signalOnly: true })).verdict, "signal-unmatched");
@@ -220,8 +263,6 @@ test("history waits behind live work and founds no event; a new source's post fr
 });
 
 test("a discussion post that quotes a post not yet collected joins its story when the original arrives", async () => {
-  // Dan Shipper's "SONNET 5.5 IS OUT!" quoted Anthropic's post a minute before it was collected; the
-  // original then joined the fact a report had already founded (same-fact: no new fact, no rematch).
   const tweetId = "99000000000007";
   const postIdForFixture = "19000000000007";
   const { articleId: postId } = await upsertMaterial({
@@ -249,8 +290,7 @@ test("a discussion post that quotes a post not yet collected joins its story whe
 });
 
 test("a post from earlier in the heat window is grouped again when a report founds its fact; one past the window is not", async () => {
-  // Techmeme had PHP2Shell nine hours before the first report; the six-hour look-back missed it.
-  const m = `HW${T}`;
+  const m = `Hw${T}`;
   VECTORS.set(m, direction(10, [1]));
   const recent = await post("hw-recent", `Unconfirmed report of a flaw ${m}`, 20);
   const old = await post("hw-old", `An older word on the flaw ${m}`, 50);
@@ -262,112 +302,148 @@ test("a post from earlier in the heat window is grouped again when a report foun
   assert.equal(await job(old), null, "it no longer counts for heat");
 });
 
-test("a report that joins a fact wakes the earlier posts close to it", async () => {
-  const [first, second, reaction] = [`JA${T}`, `JB${T}`, `JP${T}`];
+test("a report joining a fact upgrades evidenceVersion and wakes earlier waiting posts (fixing permanent ban)", async () => {
+  const [first, second, reaction] = [`Ja${T}`, `Jb${T}`, `Jp${T}`];
+  const shared = `JoinBrand${T}`;
   VECTORS.set(first, direction(20, [1, 0]));
   VECTORS.set(second, direction(20, [0.9, 0.436]));
   VECTORS.set(reaction, direction(20, [0.6, 0.8]));
-  const postId = await post("join", `Reaction ${reaction}`, 1);
+  // Found first report so pre-filter passes for `shared` and reaction stores its 256d vector (cos 0.60 < 0.735 -> unmatched).
+  const founded = await groupArticle(await report("join-1", { title: `${shared} Launch ${first}` }));
+  const postId = await post("join", `${shared} Reaction ${reaction}`, 1);
   assert.equal((await groupArticle(postId, { signalOnly: true })).verdict, "signal-unmatched");
 
-  const founded = await groupArticle(await report("join-1", { title: `Launch ${first}` }));
-  assert.deepEqual([founded.verdict, founded.rematched], ["new-story", 0], "not close to the first report");
-  const joined = await groupArticle(await report("join-2", { title: `Launch in detail ${second}` }));
+  // Second report merges into the fact (cos 0.90), raising centroid cosine with reaction above 0.735 and advancing evidenceVersion!
+  const joined = await groupArticle(await report("join-2", { title: `${shared} Launch in detail ${second}` }));
   assert.deepEqual([joined.verdict, joined.storyId, joined.rematched], ["same-fact", founded.storyId, 1]);
 
   const again = await groupArticle(postId, { signalOnly: true });
   assert.deepEqual([again.verdict, again.storyId], ["signal", founded.storyId]);
 });
 
-test("a post that joins a fact recalls it for posts close to it, earlier ones too; the judge still decides", async () => {
-  // PHP2Shell: posts about the warning, the patches and sites going offline were far from the reports
-  // about AI finding the flaws, and close to each other.
-  const [found, patch, warning, again] = [`PR${T}`, `PP${T}`, `PW${T}`, `PA${T}`];
-  VECTORS.set(found, direction(30, [1, 0]));
-  VECTORS.set(patch, direction(30, [0.8, 0.6]));
-  VECTORS.set(warning, direction(30, [0.4, 0.9165]));
-  VECTORS.set(again, direction(30, [0.4, 0.9165]));
-  const warningId = await post("peer-warning", `Admins warned of two critical flaws ${warning}`, 3);
-  assert.equal((await groupArticle(warningId, { signalOnly: true })).verdict, "signal-unmatched");
-  const founded = await groupArticle(await report("peer", { title: `AI helped find the flaws ${found}` }));
-  assert.deepEqual([founded.verdict, founded.rematched], ["new-story", 0]);
-
-  const patchId = await post("peer-patch", `Emergency patches for the flaws ${patch}`, 1);
-  const attached = await groupArticle(patchId, { signalOnly: true });
-  assert.deepEqual([attached.verdict, attached.storyId, attached.rematched], ["signal", founded.storyId, 1], "the earlier warning is close to this post");
-  const woken = await groupArticle(warningId, { signalOnly: true });
-  assert.deepEqual([woken.verdict, woken.storyId], ["signal", founded.storyId]);
-
-  const judged = postJudgements;
-  const twinId = await post("peer-again", `Admins warned again ${again}`, 0);
-  const twin = await groupArticle(twinId, { signalOnly: true });
-  assert.deepEqual([twin.verdict, twin.storyId, postJudgements - judged], ["signal", founded.storyId, 1], "a post identical to another post still goes to the judge");
-});
-
-test("a post the judge already answered for a fact is not woken by more evidence of that fact", async () => {
-  const [first, second, take] = [`OA${T}`, `OB${T}`, `OP${T}`];
-  VECTORS.set(first, direction(40, [1, 0]));
-  VECTORS.set(second, direction(40, [0.9, 0.436]));
-  VECTORS.set(take, direction(40, [0.8, 0.6]));
-  const founded = await groupArticle(await report("once-1", { title: `Launch ${first}` }));
-  const postId = await post("once", `NOPE, a take on something else ${take}`, 1);
-  assert.equal((await groupArticle(postId, { signalOnly: true })).verdict, "signal-unmatched", "the judge saw the fact and said no");
-
-  const joined = await groupArticle(await report("once-2", { title: `Launch in detail ${second}` }));
-  assert.deepEqual([joined.verdict, joined.storyId, joined.rematched], ["same-fact", founded.storyId, 0]);
-});
-
-test("a fact the judge said a post is not about is not offered again when another fact wakes the post", async () => {
-  const [elsewhere, here, take] = [`NA${T}`, `NB${T}`, `NP${T}`];
+test("a fact the judge said a post is not about is not offered again at the same evidenceVersion when another fact wakes it", async () => {
+  const [elsewhere, here, take] = [`Na${T}`, `Nb${T}`, `Np${T}`];
+  const shared = `AnsBrand${T}`;
   VECTORS.set(elsewhere, direction(50, [1, 0]));
   VECTORS.set(take, direction(50, [0.8, 0.6]));
   VECTORS.set(here, direction(50, [0.342, 0.94]));
-  await groupArticle(await report("answered-1", { title: `OTHER launch ${elsewhere}` }));
-  const takeId = await post("answered", `A take ${take}`, 1);
+  await groupArticle(await report("answered-1", { title: `${shared} OTHER launch ${elsewhere}` }));
+  const takeId = await post("answered", `${shared} take ${take}`, 1);
   assert.equal((await groupArticle(takeId, { signalOnly: true })).verdict, "signal-unmatched", "the judge said no to the first fact");
 
-  const founded = await groupArticle(await report("answered-2", { title: `Launch ${here}` }));
+  const founded = await groupArticle(await report("answered-2", { title: `${shared} Launch ${here}` }));
   assert.deepEqual([founded.verdict, founded.rematched], ["new-story", 1]);
   const again = await groupArticle(takeId, { signalOnly: true });
-  assert.deepEqual([again.verdict, again.storyId, shown.length], ["signal", founded.storyId, 1], "only the new fact went to the judge");
+  assert.deepEqual([again.verdict, again.storyId, shownCandidates.length], ["signal", founded.storyId, 1], "only the new fact went to the judge");
 });
 
-test("a post an editor moved recalls the fact they chose, not the one the model picked", async () => {
-  const [picked, chosen, moved, later] = [`MA${T}`, `MB${T}`, `MP${T}`, `ML${T}`];
-  VECTORS.set(picked, direction(60, [1, 0, 0]));
-  VECTORS.set(chosen, direction(60, [0, 0, 1]));
-  VECTORS.set(moved, direction(60, [0.8, 0.6, 0]));
-  VECTORS.set(later, direction(60, [0.45, 0.85, 0.27]));
-  const launch = await groupArticle(await report("moved-1", { title: `Launch ${picked}` }));
-  const pricing = await groupArticle(await report("moved-2", { title: `Pricing ${chosen}` }));
-  await mergeStories(pricing.storyId!, launch.storyId!, "test: one story", "test");
-  const movedId = await post("moved", `Reaction ${moved}`, 2);
-  assert.deepEqual([(await groupArticle(movedId, { signalOnly: true })).verdict], ["signal"], "the model put it with the launch");
-  const [fact] = await sql<{ public_id: string }[]>`SELECT public_id FROM facts WHERE id = ${pricing.factId!}`;
-  await moveToFact(movedId, fact!.public_id, "test: about the pricing", "test");
-
-  const laterId = await post("moved-later", `Another reaction ${later}`, 1);
-  await groupArticle(laterId, { signalOnly: true });
-  const [decision] = await sql<{ candidates: Array<{ id: number }> }[]>`SELECT candidates FROM grouping_decisions WHERE article_id = ${laterId} ORDER BY id DESC LIMIT 1`;
-  assert.deepEqual(decision!.candidates.map((c) => c.id), [pricing.factId], "the moved post stands for the editor's fact only");
-});
-
-test("an editor's regroup asks the judge again about a fact it said no to; grouping on its own does not", async () => {
-  const [fact, take] = [`RA${T}`, `RP${T}`];
-  VECTORS.set(fact, direction(70, [1, 0]));
+test("an editor's regroup asks the judge again about a fact it said no to; grouping on its own does not; Singleflight deduplicates concurrent calls", async () => {
+  const [factM, take] = [`Ra${T}`, `Rp${T}`];
+  const shared = `RegroupBrand${T}`;
+  VECTORS.set(factM, direction(70, [1, 0]));
   VECTORS.set(take, direction(70, [0.8, 0.6]));
-  const launch = await groupArticle(await report("regroup-fact", { title: `OTHER launch ${fact}` }));
-  const takeId = await post("regroup-take", `A take ${take}`, 1);
+  const launch = await groupArticle(await report("regroup-fact", { title: `${shared} OTHER launch ${factM}` }));
+  const takeId = await post("regroup-take", `${shared} take ${take}`, 1);
   const offered = async () => (await sql<{ candidates: Array<{ id: number }> }[]>`
     SELECT candidates FROM grouping_decisions WHERE article_id = ${takeId} ORDER BY id DESC LIMIT 1`)[0]!.candidates.map((c) => c.id);
-  assert.equal((await groupArticle(takeId, { signalOnly: true })).verdict, "signal-unmatched");
-  assert.deepEqual(await offered(), [launch.factId], "the judge said no to the launch");
-  assert.equal((await groupArticle(takeId, { signalOnly: true })).verdict, "signal-unmatched");
-  assert.deepEqual(await offered(), [], "grouped again on its own, it is not asked again");
 
+  // Concurrent groupArticle calls on the same hot_signal post coalesce via in-memory Singleflight (1 judgement, 0 ReceiptBusyError).
+  const before = postJudgements;
+  const [r1, r2] = await Promise.all([
+    groupArticle(takeId, { signalOnly: true }),
+    groupArticle(takeId, { signalOnly: true }),
+  ]);
+  assert.equal(r1.verdict, "signal-unmatched");
+  assert.equal(r2.verdict, "signal-unmatched");
+  assert.equal(postJudgements - before, 1, "Singleflight prevents duplicate LLM calls and ReceiptBusyError");
+  assert.deepEqual(await offered(), [launch.factId], "the judge said no to the launch");
+
+  // Grouping again on its own skips unchanged evidenceVersion.
+  assert.equal((await groupArticle(takeId, { signalOnly: true })).verdict, "signal-unmatched");
+  assert.deepEqual(await offered(), [], "grouped again on its own, unchanged fact is not asked again");
+
+  // Editor regroup clears evaluatedVersions and offers the launch again.
   await requestRegroup(takeId, `regroup-${T}`);
   const [queued] = await sql<{ data: { regroup?: boolean } }[]>`SELECT data FROM pgboss.job WHERE singleton_key = ${`manual:group:${takeId}:regroup-${T}`}`;
   assert.equal(queued?.data.regroup, true);
-  assert.equal((await groupArticle(takeId, { regroup: queued!.data.regroup })).verdict, "signal-unmatched");
+  assert.equal((await groupArticle(takeId, { signalOnly: true, regroup: queued!.data.regroup })).verdict, "signal-unmatched");
   assert.deepEqual(await offered(), [launch.factId], "the editor's regroup offers the launch again");
+});
+
+test("a batched signal with an unresolved unknown receipt refuses to re-bill in a reshuffled batch", async () => {
+  const [rMark, pMark] = [`UkR${T}`, `UkP${T}`];
+  const shared = `UnknownGuard${T}`;
+  VECTORS.set(rMark, direction(110, [1, 0]));
+  VECTORS.set(pMark, direction(110, [0.8, 0.6]));
+  await groupArticle(await report("uk-root", { title: `${shared} Launch ${rMark}` }));
+  const postId = await post("uk-post", `${shared} reaction ${pMark}`, 1);
+
+  const [unknownReceipt] = await sql<{ id: number }[]>`
+    INSERT INTO receipts (logical_key, service, model, purpose, subject, status, request)
+    VALUES (${`unknown-guard-${T}`}, 'deepseek', 'deepseek-flash', 'signal_gray', ${`signal-batch:${postId}x2`}, 'unknown', '{}'::jsonb)
+    RETURNING id`;
+  await sql`UPDATE articles SET grouping_status = 'pending', grouping_receipt_id = ${unknownReceipt!.id} WHERE id = ${postId}`;
+
+  const before = postJudgements;
+  await assert.rejects(groupSignal(postId, { embedWaitMs: 0, llmWaitMs: 0 }), (err: unknown) =>
+    err instanceof ReceiptUnknownError && err.receiptId === Number(unknownReceipt!.id));
+  assert.equal(postJudgements, before, "must never re-bill while prior batch receipt is still unknown");
+});
+
+test("cold-start restart hydrates 48h unmatched waiting signals from DB so finishRematch still wakes them", async () => {
+  const shared = `ColdRestart${T}`;
+  // Use a separate vector so the new report cannot join a fact from an earlier test.
+  VECTORS.set(shared, direction(190, [1]));
+  const postId = await post("cold-post", `${shared} benchmark architecture details`, 1);
+  assert.equal((await groupArticle(postId, { signalOnly: true })).verdict, "signal-unmatched");
+
+  // Simulate worker restart / blue-green cutover wiping in-memory SignalWaitingRing.
+  signalWaitingRing.clear();
+  assert.equal(signalWaitingRing.size, 0);
+
+  // Use deferRematch=true so we exercise finishRematch directly right after cold restart.
+  const title = `${shared} benchmark architecture release`;
+  const reportId = await report("cold-report", { title });
+  const founded = await groupArticle(reportId, { deferRematch: true });
+  assert.equal(founded.verdict, "new-story");
+  assert.equal(await job(postId), null);
+  const rematch = await finishRematch({
+    articleId: reportId,
+    factId: founded.factId!,
+    storyId: founded.storyId!,
+    evidenceVersion: 1,
+    text: title,
+  });
+  assert.deepEqual(rematch, { rematched: 1 }, "DB cold-hydration must wake the matching waiting post after restart");
+  assert.equal((await job(postId))?.data.signalOnly, true);
+});
+
+test("a multi-post signal batch rejects an LLM target belonging only to another post in the same batch", async () => {
+  const [f1, f2, p1, p2] = [`BpF1${T}`, `BpF2${T}`, `BpP1${T}`, `BpP2${T}`];
+  const b1 = `BatchAlpha${T}`;
+  const b2 = `BatchBeta${T}`;
+  VECTORS.set(f1, direction(130, [1, 0]));
+  VECTORS.set(p1, direction(130, [0.8, 0.6]));
+  VECTORS.set(f2, direction(160, [1, 0]));
+  VECTORS.set(p2, direction(160, [0.8, 0.6]));
+  const s1 = await groupArticle(await report("bp-f1", { title: `${b1} Launch ${f1}` }));
+  const s2 = await groupArticle(await report("bp-f2", { title: `${b2} Launch ${f2}` }));
+  const post1 = await post("bp-p1", `${b1} commentary ${p1}`, 1);
+  const post2 = await post("bp-p2", `${b2} commentary ${p2}`, 1);
+
+  crossPostHijackTarget = true;
+  try {
+    const [r1, r2] = await Promise.all([
+      groupSignal(post1, { embedWaitMs: 25, llmWaitMs: 50 }),
+      groupSignal(post2, { embedWaitMs: 25, llmWaitMs: 50 }),
+    ]);
+    const [firstId, secondId] = [post1, post2].sort();
+    const firstRes = firstId === post1 ? r1 : r2;
+    const secondRes = secondId === post1 ? r1 : r2;
+    const secondStory = secondId === post1 ? s1.storyId : s2.storyId;
+    assert.equal(firstRes.verdict, "signal-unmatched", "post P1 must reject foreign candidate IDs from another post in the same batch");
+    assert.deepEqual([secondRes.verdict, secondRes.storyId], ["signal", secondStory]);
+  } finally {
+    crossPostHijackTarget = false;
+  }
 });

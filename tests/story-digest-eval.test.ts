@@ -13,7 +13,7 @@ import { after, test } from "node:test";
 import { promisify } from "node:util";
 import { REPO_ROOT } from "@aihot/backend/config";
 import { closeDb, sql } from "@aihot/backend/db";
-import { composeStoryDigest } from "@aihot/backend/events/digest";
+import { composeStoryDigest, DIGEST_MAX_REPORTS, shouldEnqueueDigest } from "@aihot/backend/events/digest";
 import { parseDigestEvalJsonl } from "../scripts/eval-story-digests-core.ts";
 
 const exec = promisify(execFile);
@@ -178,4 +178,58 @@ test("nothing is sent when the calls exceed the limit or the candidate cannot be
   assert.match(identical.stderr, /same as the site's prompt/);
   assert.equal(provider.hits(), 0);
   assert.deepEqual(readdirSync(dir).filter((name) => name.startsWith("story-digests-")), [], "no report for a run that did not start");
+});
+
+test("digest caps inputs at Top-12 so editing a 13th low-priority report keeps hash stable, and gates single-source stories", async (t) => {
+  const provider = await stub(() => answer("", "Acme 发布 Atlas 后多家媒体与机构持续跟进，完整覆盖官方公告与核心实测结果。", [120, 30]));
+  pointModels(provider.url, ["deepseek-flash"]);
+  t.after(async () => { await provider.close(); });
+
+  const t1 = await source("cap-t1", "T1");
+  const g = await story("Acme Atlas 多源综述稳定性验证");
+
+  // Single-source story is gated out of automatic digest enqueue.
+  await report(t1, g, { suffix: "cap-0", title: "Acme 官方公告 Atlas 发布", hours: 20 });
+  const gateSingle = await shouldEnqueueDigest(g.id);
+  assert.equal(gateSingle.enqueue, false);
+  assert.equal(gateSingle.reason, "single-source");
+
+  // Add 13 distinct secondary sources (14 total reports); the oldest non-T1 report without extra priority falls outside Top-12.
+  const mediaIds: string[] = [];
+  for (let i = 1; i <= 13; i++) {
+    const src = await source(`cap-m-${i}`, "T2");
+    const id = await report(src, g, { suffix: `cap-${i}`, title: `媒体 ${i} 跟进报道 Atlas`, hours: 19 - i });
+    await sql`UPDATE publications SET first_party = false WHERE article_id = ${id}`;
+    mediaIds.push(id);
+  }
+
+  const gateMulti = await shouldEnqueueDigest(g.id);
+  assert.equal(gateMulti.enqueue, true);
+  assert.equal(gateMulti.delaySeconds, 600);
+
+  const before = provider.hits();
+  const first = await composeStoryDigest(g.id);
+  assert.equal(first.updated, true);
+  assert.equal(provider.hits(), before + 1);
+
+  const [saved] = await sql<{ article_ids: string[] }[]>`SELECT article_ids FROM story_digests WHERE story_id = ${g.id} ORDER BY version DESC LIMIT 1`;
+  assert.equal(saved!.article_ids.length, DIGEST_MAX_REPORTS);
+
+  // Modify a report outside Top-12: digest inputs hash stays identical -> zero new LLM call!
+  const excluded = mediaIds.find((id) => !saved!.article_ids.includes(id));
+  assert.ok(excluded, "at least one report sits outside Top-12");
+  await sql`UPDATE publications SET summary = '第 13 篇未入选摘要变更' WHERE article_id = ${excluded}`;
+  const second = await composeStoryDigest(g.id);
+  assert.equal(second.updated, false, "editing a report outside Top-12 must not invalidate the saved digest hash");
+  assert.equal(provider.hits(), before + 1);
+
+  // A new development Fact arriving during cooldown must be deferred (enqueue=true, delaySeconds > 600), never silently dropped.
+  const followSrc = await source("cap-followup", "T2");
+  const [newFact] = await sql<{ id: number }[]>`
+    INSERT INTO facts (public_id, story_id, title, subject, action, object)
+    VALUES (${`f-${randomUUID()}`}, ${g.id}, 'Atlas 后续新进展', 'Acme', '更新', 'Atlas') RETURNING id`;
+  await report(followSrc, { ...g, factId: Number(newFact!.id) }, { suffix: "cap-follow", title: "Atlas 后续新进展", hours: 0 });
+  const deferred = await shouldEnqueueDigest(g.id);
+  assert.equal(deferred.enqueue, true, "new fact within cooldown must schedule a deferred digest instead of throttling to drop");
+  assert.ok(deferred.delaySeconds > 600, `expected cooldown deferral > 600s, got ${deferred.delaySeconds}s`);
 });

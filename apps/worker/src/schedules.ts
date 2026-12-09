@@ -15,7 +15,7 @@ import { followXRenames } from "@aihot/backend/sources/x-renames";
 import { dajialaConfigured } from "@aihot/backend/providers/dajiala";
 import { refreshSourceIcons } from "@aihot/backend/sources/icons";
 import { computeHotRanking, snapshotHeat } from "@aihot/backend/events/hot";
-import { linkRelatedStories } from "@aihot/backend/events/consolidate";
+import { linkRelatedStories } from "@aihot/backend/events/related";
 import { composeDueReports } from "@aihot/backend/reports/compose";
 import { pushDueReports, reportPushConfigured } from "@aihot/backend/notify/reports";
 import { feishuBusyUntil } from "@aihot/backend/notify/feishu";

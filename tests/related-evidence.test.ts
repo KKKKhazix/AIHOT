@@ -11,9 +11,8 @@ import { closeDb, sql } from "@aihot/backend/db";
 import { upsertMaterial } from "@aihot/backend/content/materials";
 import { publishArticle } from "@aihot/backend/publication/publish";
 import { stopBoss } from "@aihot/backend/jobs/queue";
-import { pruneGroupingDecisions } from "@aihot/backend/events/related";
+import { linkRelatedStories, pruneGroupingDecisions } from "@aihot/backend/events/related";
 import { mergeStoryInto } from "@aihot/backend/events/merge";
-import { linkRelatedStories } from "@aihot/backend/events/consolidate";
 import { buildApp } from "../apps/api/src/app.ts";
 
 const source = `related-evidence-${tag()}`;

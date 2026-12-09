@@ -1,7 +1,8 @@
-// Event jobs: serial editorial report grouping, isolated concurrent discussion-signal grouping, debounced digests.
+// Event jobs: serial editorial report grouping, isolated micro-batched discussion-signal grouping, gated debounced digests.
 import type { PgBoss } from "pg-boss";
-import { finishRematch, groupArticle } from "../events/group.ts";
-import { composeStoryDigest } from "../events/digest.ts";
+import { groupArticle } from "../events/group.ts";
+import { finishRematch, groupSignal } from "../events/signals.ts";
+import { composeStoryDigest, DIGEST_DEBOUNCE_SECONDS, shouldEnqueueDigest } from "../events/digest.ts";
 import { settleNonEditorial } from "./content.ts";
 import { articlePriority, enqueue, ensureQueue, QUEUES, work } from "./queue.ts";
 import { sql } from "../db.ts";
@@ -12,20 +13,41 @@ export async function registerEventJobs(boss: PgBoss) {
   await work(boss, QUEUES.group, { localConcurrency: 1, pollingIntervalSeconds: 0.5 }, async (data) => {
     const { articleId, signalOnly, regroup } = data;
     // Legacy discussion jobs still queued on events.group during deploy drain safely.
-    if (signalOnly && !(await settleNonEditorial(articleId)).group) return { verdict: "skipped" };
-    const result = await groupArticle(articleId, { signalOnly, regroup, deferRematch: true });
+    if (signalOnly) {
+      if (!(await settleNonEditorial(articleId)).group) return { verdict: "skipped" };
+      return groupSignal(articleId, { regroup, deferRematch: true, embedWaitMs: 5_000, llmWaitMs: 30_000 });
+    }
+    const result = await groupArticle(articleId, { regroup, deferRematch: true });
     if (result.storyId && !result.verdict.startsWith("signal")) {
-      await enqueue(QUEUES.digest, { storyId: result.storyId }, { singletonKey: `story:${result.storyId}`, startAfter: 60 });
+      const gate = await shouldEnqueueDigest(result.storyId);
+      if (gate.enqueue) {
+        // Keep long cooldown deferrals on a separate singletonKey so urgent editorial withdrawal/correction
+        // digests (`story:${storyId}`) are never blocked behind a 3h delayed job.
+        const singletonKey = gate.delaySeconds > DIGEST_DEBOUNCE_SECONDS
+          ? `story-cooldown:${result.storyId}`
+          : `story:${result.storyId}`;
+        await enqueue(QUEUES.digest, { storyId: result.storyId }, {
+          singletonKey,
+          ...(gate.delaySeconds > 0 ? { startAfter: gate.delaySeconds } : {}),
+        });
+      }
     }
     return result;
   });
-  // High-volume hot_signal posts run on their own queue so bursts never delay editorial report selection.
-  await work(boss, QUEUES.groupSignal, { localConcurrency: 4, pollingIntervalSeconds: 1 }, async (data) => {
+  // High-volume hot_signal posts run on their own queue with 12-way concurrency so 10-post micro-batches
+  // fill rapidly during bursts without ever delaying editorial report selection.
+  await work(boss, QUEUES.groupSignal, { localConcurrency: 12, pollingIntervalSeconds: 1 }, async (data) => {
     const { articleId, regroup } = data;
     if (!(await settleNonEditorial(articleId)).group) return { verdict: "skipped" };
-    return groupArticle(articleId, { signalOnly: true, regroup, deferRematch: true });
+    return groupSignal(articleId, { regroup, deferRematch: true, embedWaitMs: 5_000, llmWaitMs: 30_000 });
   });
-  await work(boss, QUEUES.rematch, { localConcurrency: 1 }, finishRematch);
+  await work(boss, QUEUES.rematch, { localConcurrency: 1 }, async (task) => {
+    const res = await finishRematch(task);
+    if (res.reclaimError || res.rematchError) {
+      throw new Error(`Rematch failed: ${[res.reclaimError, res.rematchError].filter(Boolean).join("; ")}`);
+    }
+    return res;
+  });
   await work(boss, QUEUES.digest, { localConcurrency: 3, pollingIntervalSeconds: 5 }, ({ storyId }) => composeStoryDigest(storyId));
 }
 

@@ -2,8 +2,9 @@ import { pollFor } from "./poll.ts";
 // Event grouping invariants: an editor's decision made while the model is deciding stands; a
 // revision keeps its membership without asking the model; an explicit regroup drops the automatic
 // membership at once and decides again; a story's root is its earliest fact that still holds reports;
-// a development joins through the root or the fact most sources report;
-// two stories a report ties together merge only when both models see one story in their roots.
+// a development joins through the root or the fact most sources report; stories repeatedly tied
+// together link as related; loadHot falls back to representative summary when digest is absent;
+// backdated imports ingested together remain mutually visible in the 60d index (Case 18).
 import { embeddingsStub, gate, stub, tag } from "./setup.ts";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -11,55 +12,65 @@ import { after, before, test } from "node:test";
 import { closeDb, sql } from "@aihot/backend/db";
 import { detachFromFact, requestRegroup } from "@aihot/backend/events/corrections";
 import { upsertMaterial } from "@aihot/backend/content/materials";
-import { consolidate, linkRelatedStories } from "@aihot/backend/events/consolidate";
+import { linkRelatedStories } from "@aihot/backend/events/related";
 import { survivingStory } from "@aihot/backend/events/identity";
 import { groupArticle } from "@aihot/backend/events/group";
+import { activeEditorialIndex } from "@aihot/backend/events/index";
 import { mergeFactInto, mergeStoryInto } from "@aihot/backend/events/merge";
 import { candidateViews } from "@aihot/backend/events/recall";
 import { stopBoss } from "@aihot/backend/jobs/queue";
 import { publishArticle } from "@aihot/backend/publication/publish";
-import { loadStoryDetail, resolveStory } from "@aihot/backend/publication/stories";
+import { loadHot, loadStoryDetail, resolveStory } from "@aihot/backend/publication/stories";
 
 const T = tag();
 const SOURCE = `test-events-${T}`;
 const FACT_TITLE = `测试事件${T}发布新模型`;
 
-// The model calls the first candidate the same occurrence (and, asked about a pair, agrees), but
-// only once the test lets it answer; the same stub serves the judge and the review model.
 let hold = gate();
 let asked = gate();
 type Rel = "SAME_OCCURRENCE" | "SAME_STORY" | "UNRELATED" | "ROUNDUP";
 let relation: Rel = "SAME_OCCURRENCE";
-/** What the pair prompt answers when it differs from the batch answer. */
 let pairRelation: Rel | null = null;
-/** Answer every candidate of a batch prompt, not only the first. */
 let answerAll = false;
+
 const provider = await stub(async (_hit, req) => {
   asked.open();
   await hold.promise;
   const body = JSON.parse(req.body) as { messages: Array<{ content: string }> };
   const user = body.messages[1]!.content;
-  const pair = user.includes("报道 A");
-  const ids = [...user.matchAll(/【候选 (C\d+)】/g)].map((m) => m[1]!);
-  const answer = pair
-    ? { a: "发布", b: "发布", relation: pairRelation ?? relation, difference: "", confidence: 0.95 }
-    : { query: "发布新模型", decisions: ids.map((id, index) => ({ id, relation: answerAll || index === 0 ? relation : "UNRELATED", confidence: 0.95, note: "" })), selection: { addsValue: true, reason: "fixture news" } };
+  let answer: unknown;
+  if (user.includes("【待判断讨论帖】")) {
+    const postLines = user.split("【待判断讨论帖】")[1]!.trim().split("\n").filter((line) => /^P\d+\b/.test(line));
+    answer = {
+      items: postLines.map((line) => {
+        const post = /^(P\d+)/.exec(line)?.[1] ?? "P1";
+        const firstCand = /\[候选:(C\d+)/.exec(line)?.[1] ?? null;
+        return { post, target: relation === "UNRELATED" ? null : firstCand, relation, confidence: 0.95 };
+      }),
+    };
+  } else if (user.includes("已公开精选参考 R")) {
+    answer = { addsValue: true, reason: "fixture news" };
+  } else if (user.includes("报道 A")) {
+    answer = { a: "发布", b: "发布", relation: pairRelation ?? relation, difference: "", confidence: 0.95 };
+  } else {
+    const ids = [...user.matchAll(/【候选 (C\d+)】/g)].map((m) => m[1]!);
+    answer = {
+      decisions: ids.map((id, index) => ({
+        id,
+        relation: answerAll || index === 0 ? relation : "UNRELATED",
+        confidence: 0.95,
+      })),
+    };
+  }
   return { id: "stub", choices: [{ message: { content: JSON.stringify(answer) } }], usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 } };
 });
-for (const name of ["DEEPSEEK", "XIAOMI_MIMO"]) {
-  process.env[`${name}_BASE_URL`] = `${provider.url}/v1`;
-  process.env[`${name}_API_KEY`] = "test-key";
-}
+process.env.DEEPSEEK_BASE_URL = `${provider.url}/v1`;
+process.env.DEEPSEEK_API_KEY = "test-key";
 const embeddings = await embeddingsStub();
 
 let storyId: number;
 let factId: number;
 
-/**
- * A text that shares no character with any other report of the run: the embeddings stub compares
- * character pairs, and sixteen random capitals shared enough pairs with an earlier test's report now
- * and then to be recalled. CJK Extension A, which no fixed text here uses, each character drawn once.
- */
 const drawn = new Set<number>();
 function randomText() {
   const chars: number[] = [];
@@ -72,9 +83,20 @@ function randomText() {
   return String.fromCharCode(...chars);
 }
 
-async function report(suffix: string, title = FACT_TITLE, summary = "摘要", publishedAt = new Date(), sourceId = SOURCE) {
+/** Ages an existing root back `hours` (non-backfill) so fresh queries at `now` land in the 72h..96h gray window without triggering `isHistorical`. */
+async function ageRoot(articleId: string, hours = 80) {
+  await sql`UPDATE articles SET published_at = now() - make_interval(hours => ${hours}),
+    discovered_at = now() - make_interval(hours => ${hours}),
+    timeline_at = now() - make_interval(hours => ${hours}), backfill = false WHERE id = ${articleId}`;
+  await sql`UPDATE publications SET published_at = now() - make_interval(hours => ${hours}),
+    discovered_at = now() - make_interval(hours => ${hours}),
+    timeline_at = now() - make_interval(hours => ${hours}), backfill = false WHERE article_id = ${articleId}`;
+  activeEditorialIndex.clear();
+}
+
+async function report(suffix: string, title = FACT_TITLE, summary = "摘要", publishedAt = new Date(), sourceId = SOURCE, rawTitle?: string) {
   const { articleId } = await upsertMaterial({
-    sourceId, url: `https://example.com/events-${T}-${suffix}`, title: `Model launch ${T} ${suffix}`, bodyText: "A new model.", bodyStatus: "ok", via: "fetch", publishedAt,
+    sourceId, url: `https://example.com/events-${T}-${suffix}`, title: rawTitle ?? (title === FACT_TITLE ? `Model launch ${T} ${suffix}` : title), bodyText: "A new model.", bodyStatus: "ok", via: "fetch", publishedAt,
   });
   await sql`INSERT INTO analyses (article_id, input_revision, origin, relevance, category, title_zh, summary_zh, score, selected, output)
             VALUES (${articleId}, 1, 'rule', 'pass', 'ai-models', ${title}, ${summary}, 80, false, ${sql.json({ fact: { title, subject: "测试", action: "发布", object: "模型" } })})`;
@@ -88,7 +110,6 @@ async function setScope(articleId: string, scope: "single" | "composite", fact: 
 
 before(async () => {
   await sql`INSERT INTO sources (id, name, kind, tier, participation_mode, next_fetch_at) VALUES (${SOURCE}, 'Test events', 'rss', 'T1', 'editorial', '2100-01-01')`;
-  // An existing fact with one report: the candidate every later report meets.
   const [story] = await sql<{ id: number }[]>`INSERT INTO stories (public_id, title, first_report_at, latest_at) VALUES (${randomUUID()}, ${FACT_TITLE}, now(), now()) RETURNING id`;
   storyId = story!.id;
   const [fact] = await sql<{ id: number }[]>`INSERT INTO facts (public_id, story_id, title) VALUES (${`f-${T}`}, ${storyId}, ${FACT_TITLE}) RETURNING id`;
@@ -97,6 +118,7 @@ before(async () => {
   await sql`INSERT INTO fact_articles (fact_id, article_id, role) VALUES (${factId}, ${first}, 'report')`;
   await sql`INSERT INTO story_signals (story_id, article_id, participant_key, source_id, kind, observed_at)
             VALUES (${storyId}, ${first}, ${`source:${SOURCE}`}, ${SOURCE}, 'editorial', now() - interval '1 minute')`;
+  await ageRoot(first, 80);
 });
 after(async () => {
   await provider.close();
@@ -272,7 +294,6 @@ test("old story addresses and grouping targets reach the survivor after a long s
   for (const publicId of [original!.public_id, alias]) assert.deepEqual(await resolveStory(publicId), { kind: "merged", storyId: last.story, target: survivor!.public_id });
   assert.deepEqual(await resolveStory(survivor!.public_id), { kind: "found", storyId: last.story, publicId: survivor!.public_id });
   assert.equal((await survivingStory(first.story))[0]?.id, last.story);
-  // Multi-hop merges flatten merged_into and story_aliases directly onto the surviving story.
   const [flattened] = await sql<{ merged_into: number | null }[]>`SELECT merged_into FROM stories WHERE id = ${first.story}`;
   assert.equal(Number(flattened!.merged_into), last.story);
   const [flattenedAlias] = await sql<{ story_id: number }[]>`SELECT story_id FROM story_aliases WHERE public_id = ${alias}`;
@@ -296,6 +317,8 @@ test("explicitly insufficient original material cannot found an event or retain 
 });
 
 test("a detach made while the model is deciding the report's fact stands", async () => {
+  hold = gate();
+  asked = gate();
   const id = await report("race");
   const grouping = groupArticle(id);
   await Promise.race([asked.promise, grouping.then(() => assert.fail("grouping ended without asking the model"))]);
@@ -312,7 +335,7 @@ test("a detach made while the model is deciding the report's fact stands", async
   assert.deepEqual({ ...publication }, { fact_id: null, story_id: null }, "it is shown on its own");
 });
 
-test("a report joins the fact the model names, and a revision keeps that membership without asking again", async () => {
+test("a report joins the matching fact, and a revision keeps that membership without asking again", async () => {
   hold = gate();
   hold.open();
   const id = await report("second");
@@ -321,7 +344,6 @@ test("a report joins the fact the model names, and a revision keeps that members
   assert.equal(first.factId, factId);
   const hits = provider.hits();
 
-  // A revision sends the report through grouping again: nothing to decide, nothing to pay.
   const again = await groupArticle(id);
   assert.equal(again.verdict, "kept");
   assert.equal(again.factId, factId);
@@ -340,7 +362,6 @@ test("an explicit regroup drops the automatic membership and decides again", asy
 
   await requestRegroup(id, `third-${T}`);
   assert.equal((await sql`SELECT 1 FROM fact_articles WHERE article_id = ${id}`).length, 0, "until it is decided again it is evidence for no fact");
-  // The same candidates and text reuse the paid verdict (receipts); the decision is still made again.
   const regrouped = await groupArticle(id);
   assert.equal(regrouped.verdict, "same-fact");
   assert.equal(regrouped.factId, factId);
@@ -356,12 +377,12 @@ test("a development attaches to the story's earliest fact that still holds repor
   hold = gate();
   hold.open();
   const text = randomText();
-  // A story whose first fact was emptied (a regroup, a detach, or a merge carried it over).
   const [story] = await sql<{ id: number }[]>`INSERT INTO stories (public_id, title, first_report_at, latest_at) VALUES (${randomUUID()}, ${text}, now(), now()) RETURNING id`;
   await sql`INSERT INTO facts (public_id, story_id, title) VALUES (${`fe-${T}`}, ${story!.id}, 'emptied')`;
   const [fact] = await sql<{ id: number }[]>`INSERT INTO facts (public_id, story_id, title) VALUES (${`fr-${T}`}, ${story!.id}, ${text}) RETURNING id`;
   const first = await report("root", text, text);
   await sql`INSERT INTO fact_articles (fact_id, article_id, role) VALUES (${fact!.id}, ${first}, 'report')`;
+  await ageRoot(first, 80);
 
   relation = "SAME_STORY";
   try {
@@ -374,22 +395,21 @@ test("a development attaches to the story's earliest fact that still holds repor
   }
 });
 
-
-/** A story whose only fact holds one report with the given text, published at `publishedAt`. */
-async function storyWithRoot(text: string, suffix: string, publishedAt = new Date()) {
+/** A story whose only fact holds one report with the given text, optionally aged back `ageHours` to put fresh queries into the gray window. */
+async function storyWithRoot(text: string, suffix: string, opts: { ageHours?: number; rawTitle?: string } = {}) {
   const [story] = await sql<{ id: number; public_id: string }[]>`INSERT INTO stories (public_id, title, first_report_at, latest_at) VALUES (${randomUUID()}, ${text}, now(), now()) RETURNING id, public_id`;
   const [fact] = await sql<{ id: number }[]>`INSERT INTO facts (public_id, story_id, title) VALUES (${`fs-${suffix}-${T}`}, ${story!.id}, ${text}) RETURNING id`;
-  const article = await report(suffix, text, text, publishedAt);
+  const article = await report(suffix, text, text, new Date(), SOURCE, opts.rawTitle);
   await sql`INSERT INTO fact_articles (fact_id, article_id, role) VALUES (${fact!.id}, ${article}, 'report')`;
+  if (opts.ageHours) await ageRoot(article, opts.ageHours);
+  else activeEditorialIndex.clear();
   return { storyId: Number(story!.id), publicId: String(story!.public_id), factId: Number(fact!.id), articleId: article };
 }
 
-// Failure cases before changing the writer: a merge during judgement can strand either a signal or
-// a newly created fact; a signal-only detach can leave evidence because it has no fact membership.
 for (const relationToRoot of ["SAME_OCCURRENCE", "SAME_STORY"] as const) {
   test(`a ${relationToRoot} decision made before a merge is retried without writing into the retired story`, async () => {
     const text = randomText();
-    const from = await storyWithRoot(text, `merge-race-${relationToRoot}`);
+    const from = await storyWithRoot(text, `merge-race-${relationToRoot}`, { ageHours: 80 });
     const into = await storyWithRoot(randomText(), `merge-target-${relationToRoot}`);
     const id = await report(`merge-query-${relationToRoot}`, text, text);
     relation = relationToRoot;
@@ -425,10 +445,12 @@ test("detaching a discussion post removes its signal even though it has no fact 
 });
 
 test("a manual detach during a discussion judgement wins just as it does for an editorial report", async () => {
-  // The post shares most of a story's wording: recalled, but not close enough to attach without a judgement.
-  const text = randomText() + randomText();
-  await storyWithRoot(text, "signal-race-root");
-  const reaction = text.slice(0, 26) + randomText().slice(0, 6);
+  // Two competing Story Cores sharing marker+shared keep top-1/top-2 margin < 0.06, deterministically routing to GRAY_SIGNAL.
+  const marker = `SigRace${T.replace(/\d/g, (d) => String.fromCharCode(97 + Number(d)))}`;
+  const shared = randomText() + randomText();
+  await storyWithRoot(`${marker}${shared}甲`, "signal-race-root-a", { rawTitle: `${marker}${shared}甲` });
+  await storyWithRoot(`${marker}${shared}乙`, "signal-race-root-b", { rawTitle: `${marker}${shared}乙` });
+  const reaction = `${marker}${shared}`;
   const source = `${SOURCE}-discussion-race`;
   await sql`INSERT INTO sources (id,name,kind,tier,participation_mode) VALUES (${source},'Discussion race','rss','T2','hot_signal')`;
   const { articleId } = await upsertMaterial({ sourceId: source, url: `https://example.org/${source}`, title: reaction,
@@ -443,8 +465,6 @@ test("a manual detach during a discussion judgement wins just as it does for an 
   assert.equal((await sql`SELECT 1 FROM story_signals WHERE article_id = ${articleId}`).length, 0);
 });
 
-// Facts store date-only input at Beijing midnight: a UTC conversion must not shift it a day back,
-// and a malformed or impossible model date must neither abort grouping nor silently roll forward.
 test("fact dates survive candidate recall without a timezone shift and invalid dates stay unknown", async () => {
   hold = gate(); hold.open();
   for (const date of ["2026-09-30", "2026-13-01", "2026-02-30"]) {
@@ -487,7 +507,7 @@ test("a composite arriving after independent products only mentions them even wh
   try {
     const hits = provider.hits();
     assert.deepEqual(await groupArticle(id), { verdict: "roundup" });
-    assert.equal(provider.hits() - hits, 1, "one batch call, no pair review or consolidation");
+    assert.equal(provider.hits() - hits, 1, "one gray call, no pair review or consolidation");
     const memberships = await sql<{ fact_id: number; role: string }[]>`SELECT fact_id, role FROM fact_articles WHERE article_id = ${id} ORDER BY fact_id`;
     assert.deepEqual(memberships.map((r) => [Number(r.fact_id), r.role]), [[one.factId, "mention"], [two.factId, "mention"]]);
     assert.equal((await sql`SELECT 1 FROM story_signals WHERE article_id = ${id}`).length, 0);
@@ -497,15 +517,12 @@ test("a composite arriving after independent products only mentions them even wh
   } finally { answerAll = false; }
 });
 
-test("a newly identified composite loses automatic membership and cannot serve as an old root or redirect bridge", async () => {
+test("a newly identified composite loses automatic membership and cannot redirect its empty story", async () => {
   hold = gate(); hold.open();
   const text = randomText();
   const old = await storyWithRoot(text, "old-composite-root");
   await setScope(old.articleId, "composite");
   const actual = await storyWithRoot(text, "actual-product-root");
-  const hits = provider.hits();
-  assert.deepEqual(await consolidate([old.storyId, actual.storyId]), []);
-  assert.equal(provider.hits(), hits, "known composite is not root evidence even before repair");
   const result = await groupArticle(old.articleId);
   assert.equal(result.verdict, "roundup", "a normal grouping pass does not keep a newly identified composite");
   const memberships = await sql<{ fact_id: number; role: string }[]>`SELECT fact_id, role FROM fact_articles WHERE article_id = ${old.articleId}`;
@@ -528,7 +545,7 @@ test("composite classification never deletes an editor's explicit membership", a
 test("ROUNDUP answers describe a pair, not the single query's identity; grounded conditions reach its new fact", async () => {
   hold = gate(); hold.open();
   const text = randomText();
-  await storyWithRoot(text, "roundup-pair-candidate");
+  await storyWithRoot(text, "roundup-pair-candidate", { ageHours: 80 });
   const id = await report("single-roundup-pair", text, text);
   await setScope(id, "single", { title: text, subject: "测试", action: "发布", object: "模型", evidence: "A new model.", conditions: [{ text: "仅预览用户", quote: "Preview users only." }] });
   relation = "ROUNDUP";
@@ -548,13 +565,13 @@ test("a story's root is the fact reported first, not the one with the lowest num
   hold.open();
   const early = randomText(), late = randomText();
   const [story] = await sql<{ id: number }[]>`INSERT INTO stories (public_id, title, first_report_at, latest_at) VALUES (${randomUUID()}, ${early}, now(), now()) RETURNING id`;
-  // Created first (lower id), reported later: a fact carried over from a merged or imported story.
   const [later] = await sql<{ id: number }[]>`INSERT INTO facts (public_id, story_id, title) VALUES (${`ft-late-${T}`}, ${story!.id}, ${late}) RETURNING id`;
   const [first] = await sql<{ id: number }[]>`INSERT INTO facts (public_id, story_id, title) VALUES (${`ft-early-${T}`}, ${story!.id}, ${early}) RETURNING id`;
   await sql`INSERT INTO fact_articles (fact_id, article_id, role) VALUES (${later!.id}, ${await report("late-fact", late, late)}, 'report')`;
-  await sql`INSERT INTO fact_articles (fact_id, article_id, role) VALUES (${first!.id}, ${await report("early-fact", early, early, new Date(Date.now() - 2 * 3600_000))}, 'report')`;
+  const earlyArt = await report("early-fact", early, early);
+  await sql`INSERT INTO fact_articles (fact_id, article_id, role) VALUES (${first!.id}, ${earlyArt}, 'report')`;
+  await ageRoot(earlyArt, 80);
 
-  // A development of the fact reported first joins the story through it.
   relation = "SAME_STORY";
   try {
     const result = await groupArticle(await report("follow-up", early, early));
@@ -565,8 +582,6 @@ test("a story's root is the fact reported first, not the one with the lowest num
   }
 });
 
-// Failure case: a leak (or a listing whose page gives only a date) started the story, so the launch is
-// not its root; every listing, evaluation and day-one post of the launch then founded an event of its own.
 test("a development of the fact most sources report joins its story, though an earlier leak started it", async () => {
   hold = gate();
   hold.open();
@@ -576,12 +591,15 @@ test("a development of the fact most sources report joins its story, though an e
   const [story] = await sql<{ id: number }[]>`INSERT INTO stories (public_id, title, first_report_at, latest_at) VALUES (${randomUUID()}, ${leak}, now(), now()) RETURNING id`;
   const [first] = await sql<{ id: number }[]>`INSERT INTO facts (public_id, story_id, title) VALUES (${`ft-leak-${T}`}, ${story!.id}, ${leak}) RETURNING id`;
   const [main] = await sql<{ id: number }[]>`INSERT INTO facts (public_id, story_id, title) VALUES (${`ft-launch-${T}`}, ${story!.id}, ${launch}) RETURNING id`;
-  // The leak has more reports, all from one source; the launch has fewer, from two: sources decide.
   for (const n of [1, 2, 3]) {
-    await sql`INSERT INTO fact_articles (fact_id, article_id, role) VALUES (${first!.id}, ${await report(`leak-${n}`, leak, leak, new Date(Date.now() - (2 + n) * 3600_000))}, 'report')`;
+    const leakArt = await report(`leak-${n}`, leak, leak);
+    await sql`INSERT INTO fact_articles (fact_id, article_id, role) VALUES (${first!.id}, ${leakArt}, 'report')`;
+    await ageRoot(leakArt, 82 + n);
   }
   for (const source of [SOURCE, other]) {
-    await sql`INSERT INTO fact_articles (fact_id, article_id, role) VALUES (${main!.id}, ${await report(`launch-${source}`, launch, launch, new Date(), source)}, 'report')`;
+    const launchArt = await report(`launch-${source}`, launch, launch, new Date(), source);
+    await sql`INSERT INTO fact_articles (fact_id, article_id, role) VALUES (${main!.id}, ${launchArt}, 'report')`;
+    await ageRoot(launchArt, 80);
   }
   const [view] = await candidateViews([{ factId: Number(main!.id), storyId: Number(story!.id), factTitle: launch, score: 1 }]);
   assert.deepEqual([view!.storyRoot, view!.storyMain], [false, true], "the leak started the story; the launch is what most sources report");
@@ -596,37 +614,10 @@ test("a development of the fact most sources report joins its story, though an e
   }
 });
 
-test("two stories a report ties together merge when both models see one story in their roots", async () => {
-  hold = gate();
-  hold.open();
-  const text = randomText();
-  // Published a minute apart: which story is older does not depend on the VM's clock never stepping back.
-  const older = await storyWithRoot(`${text}甲`, "older", new Date(Date.now() - 120_000));
-  const newer = await storyWithRoot(`${text}乙`, "newer", new Date(Date.now() - 60_000));
-  relation = "SAME_STORY";
-  answerAll = true;
-  try {
-    const result = await groupArticle(await report("bridge", text, text));
-    assert.equal(result.verdict, "new-fact-in-story");
-    assert.deepEqual(result.consolidated?.map((c) => [c.from, c.into, c.merge]), [[newer.storyId, older.storyId, true]]);
-    assert.equal(result.storyId, older.storyId, "the report ends up in the surviving story");
-    const [merged] = await sql<{ merged_into: number | null }[]>`SELECT merged_into FROM stories WHERE id = ${newer.storyId}`;
-    assert.equal(Number(merged!.merged_into), older.storyId);
-    const [alias] = await sql<{ story_id: number }[]>`SELECT story_id FROM story_aliases WHERE public_id = ${newer.publicId}`;
-    assert.equal(Number(alias!.story_id), older.storyId, "the merged story's public id keeps answering");
-  } finally {
-    relation = "SAME_OCCURRENCE";
-    answerAll = false;
-  }
-});
-
-test("editor-confirmed identities skip automatic comparison and merging, while explicit editor merges work", async () => {
+test("editor-confirmed identities skip automatic merging, while explicit editor merges work", async () => {
   const one = await storyWithRoot(randomText(), "manual-one");
   const two = await storyWithRoot(randomText(), "manual-two");
   await sql`UPDATE stories SET origin = 'manual' WHERE id = ${one.storyId}`;
-  const hits = provider.hits();
-  assert.deepEqual(await consolidate([one.storyId, two.storyId]), []);
-  assert.equal(provider.hits(), hits, "no paid comparison can undo an editor-confirmed identity");
   assert.equal(await mergeStoryInto(one.storyId, two.storyId, "automatic", "grouping"), null);
   assert.equal(await mergeStoryInto(two.storyId, one.storyId, "automatic", "grouping"), null);
   assert.ok(await mergeStoryInto(two.storyId, one.storyId, "editor explicitly confirmed", "test-editor"));
@@ -634,63 +625,23 @@ test("editor-confirmed identities skip automatic comparison and merging, while e
   assert.equal(Number(merged!.merged_into), one.storyId);
 });
 
-test("an editor identity correction during comparison prevents merging and is not reported as a successful merge", async () => {
-  const one = await storyWithRoot(randomText(), "manual-race-one");
-  const two = await storyWithRoot(randomText(), "manual-race-two");
-  hold = gate(); asked = gate();
-  const pending = consolidate([one.storyId, two.storyId]);
-  await Promise.race([asked.promise, pending.then(() => assert.fail("comparison ended without asking"))]);
-  await sql`UPDATE stories SET origin = 'manual' WHERE id = ${one.storyId}`;
-  hold.open();
-  const result = await pending;
-  assert.equal(result.length, 1);
-  assert.equal(result[0]!.merge, false);
-  const rows = await sql`SELECT merged_into FROM stories WHERE id IN (${one.storyId}, ${two.storyId})`;
-  assert.deepEqual(rows.map((row) => row.merged_into), [null, null]);
-});
-
-test("two stories stay apart when their roots are different events, whatever the report ties them with", async () => {
-  hold = gate();
-  hold.open();
-  const text = randomText();
-  const one = await storyWithRoot(`${text}甲`, "one", new Date(Date.now() - 120_000));
-  const two = await storyWithRoot(`${text}乙`, "two", new Date(Date.now() - 60_000));
-  relation = "SAME_STORY";
-  pairRelation = "UNRELATED";
-  answerAll = true;
-  try {
-    const result = await groupArticle(await report("comparison", text, text));
-    assert.deepEqual(result.consolidated?.map((c) => [c.from, c.into, c.merge, c.second]), [[two.storyId, one.storyId, false, null]]);
-    const rows = await sql<{ merged_into: number | null }[]>`SELECT merged_into FROM stories WHERE id IN (${one.storyId}, ${two.storyId})`;
-    assert.deepEqual(rows.map((r) => r.merged_into), [null, null]);
-  } finally {
-    relation = "SAME_OCCURRENCE";
-    pairRelation = null;
-    answerAll = false;
-  }
-});
-
 test("a story whose reports all moved away keeps its address: it redirects to where the last one went", async () => {
   hold = gate();
   hold.open();
   const text = randomText();
   const old = await storyWithRoot(text, "moving");
-  // A second report of the old story, about something no other report mentions.
   const other = randomText();
   const staying = await report("staying", other, other);
   await sql`INSERT INTO fact_articles (fact_id, article_id, role) VALUES (${old.factId}, ${staying}, 'report')`;
-  // With the decision that put it there, as grouping records one with every membership it writes.
   await sql`INSERT INTO grouping_decisions (article_id, fact_id, story_id, verdict) VALUES (${staying}, ${old.factId}, ${old.storyId}, 'same-fact')`;
   const target = await storyWithRoot(text, "target");
 
-  // The first report moves to the story it belongs to; the old story still has a report and stays.
   await requestRegroup(old.articleId, `moving-${T}`);
   const moved = await groupArticle(old.articleId);
   assert.equal(moved.verdict, "same-fact");
   assert.equal(moved.storyId, target.storyId);
   assert.equal(moved.redirected, undefined);
 
-  // The last one leaves too: the old story redirects to where it went.
   await requestRegroup(staying, `staying-${T}`);
   const last = await groupArticle(staying);
   assert.equal(last.verdict, "new-story");
@@ -703,27 +654,26 @@ test("stories that reports keep tying together without merging list each other a
   hold = gate();
   hold.open();
   const text = randomText();
-  const one = await storyWithRoot(`${text}甲`, "related-one");
-  const two = await storyWithRoot(`${text}乙`, "related-two");
+  const one = await storyWithRoot(`${text}甲`, "related-one", { ageHours: 80, rawTitle: `${text}甲` });
+  const two = await storyWithRoot(`${text}乙`, "related-two", { ageHours: 80, rawTitle: `${text}乙` });
   const links = async () =>
     (await sql<{ story_id: number; other_id: number; relation: string }[]>`
       SELECT story_id, other_id, relation FROM story_links WHERE story_id IN (${one.storyId}, ${two.storyId}) ORDER BY story_id`)
       .map((l) => [Number(l.story_id), Number(l.other_id), l.relation]);
-  // Each report is a development of both stories; their roots are different events, so they stay apart.
   relation = "SAME_STORY";
-  pairRelation = "UNRELATED";
   answerAll = true;
   try {
-    await groupArticle(await report("tie-one", text, text));
+    const tieOne = await report("tie-one", text, text, new Date(), SOURCE, text);
+    await groupArticle(tieOne);
+    await ageRoot(tieOne, 80);
     await linkRelatedStories();
     assert.deepEqual(await links(), [], "one report is not enough");
 
-    await groupArticle(await report("tie-two", text, text));
+    await groupArticle(await report("tie-two", text, text, new Date(), SOURCE, text));
     await linkRelatedStories();
     assert.deepEqual(await links(), [[one.storyId, two.storyId, "related"], [two.storyId, one.storyId, "related"]]);
   } finally {
     relation = "SAME_OCCURRENCE";
-    pairRelation = null;
     answerAll = false;
   }
 });
@@ -737,7 +687,7 @@ test("long report and fact titles stay complete on stories and story development
   const frameTitle = `${randomText()}：研究团队正式公布最新可验证数学推理基准并同步开放全部代码权重与详细评测复现文档供社区独立核验`;
   assert.ok(rootTitle.length > 60 && devTitle.length > 60 && frameTitle.length > 60);
 
-  const sharedSummary = `${randomText()}${randomText()}${randomText()}${randomText()}${randomText()}`;
+  const sharedSummary = Array.from({ length: 12 }, randomText).join("");
   const rootId = await report("long-root", rootTitle, `${sharedSummary} 根报道摘要`);
   await sql`UPDATE analyses SET output = ${sql.json({ scope: "single", fact: null })} WHERE article_id = ${rootId}`;
   await publishArticle(rootId);
@@ -749,6 +699,7 @@ test("long report and fact titles stay complete on stories and story development
   assert.equal(rootRow!.story_title, rootTitle);
   assert.equal(rootRow!.fact_title, rootTitle);
 
+  await ageRoot(rootId, 80);
   const devId = await report("long-dev", devTitle, `${sharedSummary} 后续评论摘要`);
   await sql`UPDATE analyses SET output = ${sql.json({ scope: "single", fact: null })} WHERE article_id = ${devId}`;
   await publishArticle(devId);
@@ -781,44 +732,95 @@ test("concurrent editorial reports of the same new occurrence serialize without 
   hold = gate();
   hold.open();
   const sharedTopic = `${randomText()} 联合发布全新一代多模态推理架构`;
-  // Which calls happen follows the embeddings stub's similarity: recall needs 0.6, and a merge below
-  // 0.85 is confirmed by a pair review. The random characters move each score by a few hundredths, so
-  // every pair is worded about 0.1 from both lines (checked below): the first report recalls only the
-  // unrelated conc-prior, so it pays for judgeBatch too; the second recalls only the first report's
-  // fact, always below 0.85.
-  const prior = await storyWithRoot(`${sharedTopic} 官方正式开源公告之前的早期技术预告与路线图说明及合作伙伴名单`, "conc-prior", new Date(Date.now() - 3600_000));
   const firstId = await report("conc-first", `${sharedTopic} 官方正式开源公告`, `${sharedTopic} 完整参数与开源协议细节`);
-  const secondId = await report("conc-second", `${sharedTopic} 媒体跟进报道`, `${sharedTopic} 完整参数与开源协议细节补充报道及多家厂商首批测试与社区开发者的使用反馈`);
+  const secondId = await report("conc-second", `${sharedTopic} 官方正式开源公告`, `${sharedTopic} 完整参数与开源协议细节`);
 
   const beforeHits = provider.hits();
-  let callIndex = 0;
-  const origRelation = relation;
-  try {
-    // First report sees only conc-prior (UNRELATED -> founds new story); second report runs serially after it and joins that new fact.
-    relation = "UNRELATED";
-    const p1 = groupArticle(firstId).then((res) => { relation = "SAME_OCCURRENCE"; return res; });
-    const p2 = groupArticle(secondId);
-    const [r1, r2] = await Promise.all([p1, p2]);
-    callIndex = provider.hits() - beforeHits;
-    assert.equal(r1.verdict, "new-story");
-    assert.equal(r2.verdict, "same-fact");
-    assert.equal(r1.storyId, r2.storyId);
-    assert.equal(r1.factId, r2.factId);
-    assert.equal(callIndex, 3, "1 batch call for firstId + 1 batch + 1 pair review for secondId (no duplicate batch call)");
-    // The recorded candidates show the wording still keeps its distance from both lines.
-    for (const [id, fact] of [[firstId, prior.factId], [secondId, r1.factId]] as const) {
-      const [decision] = await sql<{ candidates: { id: number; score: number }[] }[]>`
-        SELECT candidates FROM grouping_decisions WHERE article_id = ${id} ORDER BY id DESC LIMIT 1`;
-      assert.deepEqual(decision!.candidates.map((c) => Number(c.id)), [Number(fact)], "each report recalls exactly one fact");
-      const { score } = decision!.candidates[0]!;
-      assert.ok(score >= 0.64 && score <= 0.81, `score ${score} sits too close to recall (0.6) or the pair review (0.85); reword the fixture`);
-    }
-  } finally {
-    relation = origRelation;
-  }
+  const [r1, r2] = await Promise.all([groupArticle(firstId), groupArticle(secondId)]);
+  assert.equal(r1.verdict, "new-story");
+  assert.equal(r2.verdict, "same-fact");
+  assert.equal(r1.storyId, r2.storyId);
+  assert.equal(r1.factId, r2.factId);
+  assert.equal(provider.hits(), beforeHits, "deterministic CG-UF merges identical concurrent launch reports at ¥0 LLM cost");
+});
 
-  const batchReceipts = await sql<{ subject: string; status: string }[]>`
-    SELECT subject, status FROM receipts WHERE purpose = 'group_article' AND subject IN (${`article:${firstId}`}, ${`article:${secondId}`})`;
-  assert.equal(batchReceipts.length, 2, "each report pays for exactly one group_article batch receipt");
-  assert.ok(batchReceipts.every((r) => r.status === 'completed'), "no receipt is left in received");
+test("loadHot falls back to representative publication summary when a single-source hot story has no digest", async () => {
+  const text = randomText();
+  const repId = await report("hot-fallback", `${text} 单源热榜新闻`, "单源代表报道摘要兜底内容");
+  const grouped = await groupArticle(repId);
+  const [st] = await sql<{ public_id: string }[]>`SELECT public_id FROM stories WHERE id = ${grouped.storyId!}`;
+  await sql`UPDATE stories SET digest = NULL WHERE id = ${grouped.storyId!}`;
+  const computedAt = new Date().toISOString();
+  const hot = await loadHot(undefined, {
+    id: 1,
+    computedAt,
+    ruleVersion: "v1",
+    coverage: null,
+    entries: [{
+      rank: 1,
+      storyId: grouped.storyId!,
+      storyPublicId: st!.public_id,
+      title: `${text} 单源热榜新闻`,
+      heat: 12,
+      trend: "new",
+      trendPct: 100,
+      badges: [],
+      participantCount: 1,
+      sourceCount: 1,
+      signalCount: 1,
+      reportCount: 1,
+      sourceNames: ["Test events"],
+      latestAt: computedAt,
+      firstReportAt: computedAt,
+      representativeItemId: repId,
+      representativeUrl: `https://example.com/events-${T}-hot-fallback`,
+      representativeSource: "Test events",
+      participants: [{ sourceId: SOURCE, name: "Test events", kind: "editorial", tier: "T1" }],
+    }],
+  });
+  assert.equal(hot.entries.length, 1);
+  assert.equal(hot.entries[0]!.summary, "单源代表报道摘要兜底内容");
+});
+
+test("Case 18: backdated imports ingested together stay mutually visible in ActiveEditorialIndex via created_at", async () => {
+  hold = gate();
+  hold.open();
+  const text = `${randomText()} 回溯导入同事件发布`;
+  // Both discovered_at are 75 days ago (past 60d), while created_at is now(): ActiveEditorialIndex must see both!
+  const oldDisc = new Date(Date.now() - 75 * 86_400_000);
+  const recentPub = new Date(Date.now() - 3_600_000);
+  const a = await report("case18-a", text, text, recentPub);
+  const b = await report("case18-b", text, text, recentPub);
+  await sql`UPDATE articles SET discovered_at = ${oldDisc} WHERE id IN (${a}, ${b})`;
+  activeEditorialIndex.clear();
+
+  const r1 = await groupArticle(a);
+  assert.equal(r1.verdict, "new-story");
+  activeEditorialIndex.clear(); // force cold reload from PostgreSQL to verify GREATEST(discovered_at, created_at) query
+  const r2 = await groupArticle(b);
+  assert.equal(r2.verdict, "same-fact");
+  assert.equal(r2.factId, r1.factId);
+});
+
+test("cross-process partial detach from a multi-report fact is evicted from ActiveEditorialIndex on syncIfStale", async () => {
+  hold = gate();
+  hold.open();
+  const topic = `${randomText()} 跨进程成员纠偏同步验证`;
+  const a = await report("xproc-a", `${topic} 官方公告`, `${topic} 详情`);
+  const b = await report("xproc-b", `${topic} 官方公告`, `${topic} 详情`);
+  const r1 = await groupArticle(a);
+  const r2 = await groupArticle(b);
+  assert.equal(r2.factId, r1.factId);
+  assert.equal(activeEditorialIndex.getFact(r1.factId!)?.repSigs.length, 2);
+
+  // Simulate another process (API detach / admin date-archive resetAutomatic) deleting `b` from fact_articles
+  // WITHOUT updating facts.updated_at (proves syncIfStale detects member count drop cleanly with zero fact locks).
+  const prevVersion = activeEditorialIndex.getFact(r1.factId!)!.evidenceVersion;
+  await sql`DELETE FROM fact_articles WHERE fact_id = ${r1.factId!} AND article_id = ${b}`;
+
+  await activeEditorialIndex.syncIfStale(true);
+  const refreshed = activeEditorialIndex.getFact(r1.factId!);
+  assert.ok(refreshed, "surviving report keeps the fact alive");
+  assert.deepEqual(refreshed.repSigs.map((s) => s.id), [a], "detached report must be evicted from cached repSigs");
+  assert.ok(refreshed.evidenceVersion >= prevVersion, "full fact reload must never regress evidenceVersion");
 });

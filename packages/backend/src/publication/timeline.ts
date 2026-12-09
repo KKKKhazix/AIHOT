@@ -24,7 +24,8 @@ export interface TimelineQuery extends TimelineFilters {
 }
 
 /** A row of the timeline: its facts (none for a standalone article) and the digests folded under it. */
-interface Grouped {
+/** A row of the timeline: an event's facts of one day, a fact without an event, or a standalone item ("a" + its id). */
+export interface Grouped {
   gk: string;
   anchor: number;
   facts: number[];
@@ -220,7 +221,7 @@ async function assembleRows(page: Grouped[], q: TimelineQuery, now: Date): Promi
       ...(alsoFactIds.length ? { alsoFactIds } : {}),
       additionalSourceCount: new Set(reports.filter((r) => r.source_id !== repSource).map((r) => r.source_id)).size,
       reportCount: new Set(reports.map((r) => r.article_id)).size,
-      memberIds: [...new Set([...facts.flatMap((f) => f.candidates.map((m) => m.id)), ...g.digests])],
+      memberIds: [...new Set([...facts.flatMap((f) => f.candidates.map((m) => m.id)), ...g.digests])].sort(),
     } : null;
     const developments = [...facts.slice(1).map((f) => ({ id: f.rep.id, at: f.at as number | null })), ...g.digests.map((id) => ({ id, at: null }))];
     // A lone report names no other; with developments under it the row still carries its members for the unread filter.
@@ -253,13 +254,24 @@ async function assembleRows(page: Grouped[], q: TimelineQuery, now: Date): Promi
 const UNFILTERED: TimelineFilters = { channel: "all", category: null, tag: null };
 const rowsByFact = new WeakMap<Grouped[], Map<number, Grouped>>();
 
+/** Home's unfiltered rows, newest first: read afresh at a given time, else as home has them cached. */
+export const homeRows = (now?: Date): Promise<Grouped[]> => (now ? queryGroupedAnchors(UNFILTERED, now) : groupedAnchors(UNFILTERED));
+
+/**
+ * Rows another list keeps of home's, each with some of its facts and digests (a topic's): assembled as home
+ * assembles its own, so the most reported of the facts kept leads and the counts are home's way.
+ */
+export function assembleKeptRows(rows: Grouped[], now: Date): Promise<TimelineCard[]> {
+  return assembleRows(rows, UNFILTERED, now);
+}
+
 /**
  * The row of home's unfiltered timeline that an article leads: its group and developments, exactly as
  * the row shows them. Null when the article leads no row there (a development, a report that is not its
  * fact's representative, an independent source's own card) or its row names nothing besides it.
  */
 export async function leadRowOf(articleId: string, factId: number, now?: Date): Promise<{ group: GroupInfo; developments?: GroupReport[] } | null> {
-  const grouped = now ? await queryGroupedAnchors(UNFILTERED, now) : await groupedAnchors(UNFILTERED);
+  const grouped = await homeRows(now);
   let byFact = rowsByFact.get(grouped);
   if (!byFact) {
     byFact = new Map(grouped.flatMap((g) => g.facts.map((f) => [f, g] as const)));

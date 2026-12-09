@@ -291,7 +291,9 @@ test("the card an event sent before it was merged away that day is the surviving
 });
 
 // Failure cases: the owner's own article takes the event's card of the day, or waits behind it.
-test("an independent selected source neither takes nor waits for the event's card of the day", async () => {
+// Failure cases: the owner's own article is held because another report of the same news went first, or
+// holds that report back; or, regrouped and selected again, it is sent a second time.
+test("an independent selected source neither takes nor waits for the event's card of the day, nor for its fact's", async () => {
   const own = `${TARGET}-own`;
   installModules([{ name: "test-presentation", independentSelectedSources: [own] }]);
   try {
@@ -299,6 +301,35 @@ test("an independent selected source neither takes nor waits for the event's car
     const reports = [await reportOf(story, EVENING, own), await reportOf(story, EVENING), await reportOf(story, EVENING), await reportOf(story, EVENING, own)];
     for (const report of reports) await pushSelected(report.id);
     assert.deepEqual(await Promise.all(reports.map((r) => cardsOf(r.id))), [[TARGET], [TARGET], [], [TARGET]]);
+
+    // Grouped into the fact of a card the group already has, the owner's article is still sent; and its
+    // card does not hold back the next day's report of that fact.
+    const sameFact = await alsoIn(reports[1]!.fact, LATER, own);
+    await pushSelected(sameFact);
+    assert.deepEqual(await cardsOf(sameFact), [TARGET], "the owner's article beside an official card of the same news");
+    const other = await event();
+    const first = await reportOf(other, EVENING, own);
+    await pushSelected(first.id);
+    const official = await alsoIn(first.fact, MORNING);
+    await pushSelected(official);
+    assert.deepEqual(await cardsOf(official), [TARGET], "the news gets its card though the owner's article on it went first");
+    const before = requests.length;
+    await pushSelected(sameFact);
+    assert.equal(requests.length, before, "once sent, the owner's article is not sent again");
+    // Sent, or dropped by hand, under its fact's key before each of the owner's articles was keyed by itself:
+    // that card still counts, a drop as much as a send.
+    for (const status of ["sent", "skipped"]) {
+      const earlier = await reportOf(null, EVENING, own);
+      await sql`INSERT INTO deliveries (target_key, subject_kind, subject_id, dedupe_key, status)
+        VALUES (${TARGET}, 'selected', ${earlier.id}, ${`selected:fact:${earlier.fact}`}, ${status})`;
+      await pushSelected(earlier.id);
+      assert.equal(requests.length, before, `an article ${status} under the earlier key is not sent again`);
+    }
+    // Two of the owner's articles on the same news: each its own card.
+    const one = await reportOf(null, EVENING, own);
+    const two = await alsoIn(one.fact, LATER, own);
+    for (const id of [one.id, two]) await pushSelected(id);
+    assert.deepEqual([await cardsOf(one.id), await cardsOf(two)], [[TARGET], [TARGET]], "two of the owner's articles on one fact, two cards");
   } finally { installModules([]); }
 });
 

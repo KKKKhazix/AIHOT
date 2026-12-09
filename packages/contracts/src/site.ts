@@ -431,9 +431,9 @@ export interface TopicSummary extends TopicLink {
   definition: string;
   /** Companies: their logo mark where the site has one, else their initial. */
   brand: Brand | null;
-  /** Selected reports, one per fact (as v1 and RSS count the selected set). */
+  /** Rows of its selected reports, as home folds them: one per fact, an event's facts of one day in one row. */
   total: number;
-  /** Of those, in the last 30 days. */
+  /** Of those rows, in the last 30 days. */
   recent: number;
   /** Enough content to be listed and indexed. */
   indexable: boolean;
@@ -452,11 +452,23 @@ export interface SearchSuggestions {
   hot: Array<{ rank: number; title: string; to: string }>;
 }
 
+/** A topic page's row: home's row of the same event's day, kept to the topic's facts. */
+export interface TopicPageRow {
+  /** Its place in the list and its day, as home places its rows. */
+  anchorAt: string;
+  group: GroupInfo | null;
+  /** The topic's other facts of the event that day, under the lead. */
+  developments?: GroupReport[];
+}
+
 export interface TopicPage {
   topic: TopicSummary & { groupName: string; /** Every listed report, selected or not. */ poolTotal: number };
   /** The site's modules' parts of the page, under their names; each module's web part draws its own. */
   modules: Record<string, unknown>;
+  /** Each row's lead. */
   items: FeedItemSummary[];
+  /** Each item's row, in the same order. */
+  rows?: TopicPageRow[];
   /** Of the items' tags, each that is a topic's own, with that topic's slug. */
   tagTopics?: Record<string, string>;
   page: number;

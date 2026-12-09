@@ -432,6 +432,7 @@ export const topicPage: Overlay<TopicPage> = (r, c) => ({
   ...r,
   topic: { ...topicSummary(r.topic, c), groupName: TOPIC_GROUP_EN[r.topic.group]?.name ?? r.topic.groupName },
   items: r.items.map((it) => feedItem(it, c)),
+  ...(r.rows ? { rows: r.rows.map((row) => (row.developments ? { ...row, developments: row.developments.map((d) => groupReport(d, c)) } : row)) } : {}),
 });
 
 export const suggestions: Overlay<SearchSuggestions> = (r, c) => ({

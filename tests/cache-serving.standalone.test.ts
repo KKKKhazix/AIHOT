@@ -326,10 +326,13 @@ test("clean ASCII needs no pasted-tail correction; trailing dots, punctuation an
   for (const path of ["/api/v1/items!", "/og/pages/a!", "/feed/b!", "/example/a%E3%80", "/topics/%E6%99%BA"]) assert.equal(resolveRedirect(path, ""), null);
 });
 
-test("only expired image addresses have a cacheable refusal, even with a matching validator", async (t) => {
+test("expired and deterministic invalid image refusals carry bounded public cache headers without validators, while malformed queries stay no-store", async (t) => {
   const app = await buildMediaApp();
   t.after(() => app.close());
-  for (const [exp, reason, cc] of [["1700000000", "expired", "public, max-age=86400"], ["4102444800", "invalid", "no-store"]]) {
+  for (const [exp, reason, cc] of [
+    ["1700000000", "expired", "public, max-age=86400, s-maxage=86400"],
+    ["4102444800", "invalid", "public, max-age=300, s-maxage=300"],
+  ]) {
     const result = await app.inject({
       url: "/api/img-proxy?u=https%3A%2F%2Fexample.org%2Fimage.jpg&mode=card&sig=wrong&exp=" + exp,
       headers: { "if-none-match": "*" },
@@ -340,6 +343,15 @@ test("only expired image addresses have a cacheable refusal, even with a matchin
     assert.equal(result.headers.etag, undefined);
     assert.equal(result.body, "forbidden\n");
   }
+  const missing = await app.inject({ url: "/api/img-proxy?u=https%3A%2F%2Fexample.org%2Fimage.jpg", headers: { "if-none-match": "*" } });
+  assert.equal(missing.statusCode, 400);
+  assert.equal(missing.headers["x-img-proxy-sig"], "invalid");
+  assert.equal(missing.headers["cache-control"], "public, max-age=300, s-maxage=300");
+  assert.equal(missing.headers.etag, undefined);
+  const duplicate = await app.inject({ url: "/api/img-proxy?u=https%3A%2F%2Fexample.org%2Fa.jpg&u=https%3A%2F%2Fexample.org%2Fb.jpg" });
+  assert.equal(duplicate.statusCode, 400);
+  assert.equal(duplicate.headers["x-img-proxy-sig"], "invalid");
+  assert.equal(duplicate.headers["cache-control"], "no-store");
 });
 
 test("MCP module answers survive unrelated lists and reports, and change immediately on their own scope", async (t) => {

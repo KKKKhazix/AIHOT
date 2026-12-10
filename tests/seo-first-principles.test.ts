@@ -377,9 +377,15 @@ test("Gate 6b: withdrawn items return 410 Gone and hot-topics never leaks intern
 test("Gate 6c: withdrawn articles and isolated sources revoke 30-day /api/img-proxy URLs at origin immediately", async (t) => {
   const png = await sharp({ create: { width: 64, height: 64, channels: 3, background: "#176b75" } }).png().toBuffer();
   const jpg = await sharp({ create: { width: 64, height: 64, channels: 3, background: "#176b75" } }).jpeg().toBuffer();
+  const gif = await sharp(Buffer.from([255, 0, 0, 0, 0, 255]), { raw: { width: 1, height: 2, channels: 3, pageHeight: 1 } }).gif({ loop: 0, delay: [80, 80] }).toBuffer();
   let upstreamHits = 0;
   const imgServer = createServer((req, res) => {
     upstreamHits++;
+    if (req.url?.endsWith(".gif")) {
+      res.writeHead(200, { "content-type": "image/gif" });
+      res.end(gif);
+      return;
+    }
     if (req.url?.endsWith(".jpg")) {
       res.writeHead(200, { "content-type": "image/jpeg" });
       res.end(jpg);
@@ -565,21 +571,21 @@ test("Gate 6c: withdrawn articles and isolated sources revoke 30-day /api/img-pr
       await new Promise<void>((resolve) => slowServer.close(() => resolve()));
     }
 
-    // In-flight AVIF request racing with withdrawal during queueRendition enqueue must still return 410 no-store.
-    const avifArt = `${T}-media-avif-race`;
-    const avifImgUrl = `${imgBase}/avif-race-${T}.jpg`;
+    // In-flight animated GIF request racing with withdrawal during queueRendition enqueue must still return 410 no-store.
+    const animArt = `${T}-media-anim-race`;
+    const animImgUrl = `${imgBase}/anim-race-${T}.gif`;
     await sql`INSERT INTO articles (id, source_id, identity_key, url, title, language, timeline_at, discovered_at, body_status, body_text, body_html, grouping_status)
-      VALUES (${avifArt}, ${SRC_A}, ${avifArt}, ${`https://example.org/${avifArt}`}, 'AVIF Queue Race', 'en', ${RECENT_AT}, ${RECENT_AT}, 'ok', ${LONG_EN_BODY}, ${`<p>Body</p><img src="${avifImgUrl}">`}, 'complete')`;
+      VALUES (${animArt}, ${SRC_A}, ${animArt}, ${`https://example.org/${animArt}`}, 'Anim Queue Race', 'en', ${RECENT_AT}, ${RECENT_AT}, 'ok', ${LONG_EN_BODY}, ${`<p>Body</p><img src="${animImgUrl}">`}, 'complete')`;
     await sql`INSERT INTO analyses (article_id, input_revision, origin, relevance, category, title_zh, summary_zh, score, selected)
-      VALUES (${avifArt}, 1, 'rule', 'pass', 'ai-models', 'AVIF Queue Race', 'Summary', 85, true)`;
-    await publishArticle(avifArt, { releasedAt: RECENT_AT });
-    const avifExp = Math.floor(Date.now() / 1000) + 86_400;
-    const signedAvif = `/api/img-proxy?u=${encodeURIComponent(avifImgUrl)}&mode=card${AVIF_MODE_SUFFIX}&exp=${avifExp}&sig=${signature(avifImgUrl, "card", avifExp)}`;
+      VALUES (${animArt}, 1, 'rule', 'pass', 'ai-models', 'Anim Queue Race', 'Summary', 85, true)`;
+    await publishArticle(animArt, { releasedAt: RECENT_AT });
+    const animExp = Math.floor(Date.now() / 1000) + 86_400;
+    const signedAnim = `/api/img-proxy?u=${encodeURIComponent(animImgUrl)}&mode=card${AVIF_MODE_SUFFIX}&exp=${animExp}&sig=${signature(animImgUrl, "card", animExp)}`;
     const enqueueEntered = Promise.withResolvers<void>();
     const enqueueRelease = Promise.withResolvers<void>();
     const origSend = PgBoss.prototype.send;
     const sendMock = t.mock.method(PgBoss.prototype, "send", async function (this: PgBoss, name: string, data: object, options?: object) {
-      if (name === "media.prepare" && (data as { url?: string })?.url === avifImgUrl) {
+      if (name === "media.prepare" && (data as { url?: string })?.url === animImgUrl) {
         enqueueEntered.resolve();
         await enqueueRelease.promise;
         return null;
@@ -587,15 +593,15 @@ test("Gate 6c: withdrawn articles and isolated sources revoke 30-day /api/img-pr
       return origSend.call(this, name, data, options);
     });
     try {
-      const avifReq = app.inject(signedAvif);
+      const animReq = app.inject(signedAnim);
       await enqueueEntered.promise;
-      await sql`INSERT INTO editorial_overrides (article_id, fields, visibility) VALUES (${avifArt}, '{}'::jsonb, 'withdrawn')`;
-      await publishArticle(avifArt);
+      await sql`INSERT INTO editorial_overrides (article_id, fields, visibility) VALUES (${animArt}, '{}'::jsonb, 'withdrawn')`;
+      await publishArticle(animArt);
       enqueueRelease.resolve();
-      const avifRes = await avifReq;
-      assert.equal(avifRes.statusCode, 410, "withdrawal during queueRendition await must still return 410 Gone");
-      assert.equal(avifRes.headers["cache-control"], "no-store");
-      assert.equal(avifRes.headers["x-img-proxy-sig"], "revoked");
+      const animRes = await animReq;
+      assert.equal(animRes.statusCode, 410, "withdrawal during queueRendition await must still return 410 Gone");
+      assert.equal(animRes.headers["cache-control"], "no-store");
+      assert.equal(animRes.headers["x-img-proxy-sig"], "revoked");
     } finally {
       sendMock.mock.restore();
     }

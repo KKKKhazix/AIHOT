@@ -2,6 +2,7 @@
 // is fetched once through the egress route and both get the same file.
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
+import { createReadStream } from "node:fs";
 import { promisify } from "node:util";
 import { brotliCompress, constants as zlibConstants } from "node:zlib";
 import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
@@ -9,11 +10,11 @@ import path from "node:path";
 import sharp, { type Metadata, type Sharp } from "sharp";
 import { config } from "../config.ts";
 import { guardedFetch, HttpStatusError, type GuardedResponse } from "../lib/http-fetch.ts";
+import { sha256 } from "../lib/ids.ts";
 import { AVIF_MODE_SUFFIX } from "@aihot/contracts/site";
 import { IMAGE_WIDTHS, AVIF_MODES } from "./renditions.ts";
 import { GIF_VIDEO_MODE, isGifUrl, X_VIDEO_MODE } from "./imgproxy.ts";
 import { isXVideoUrl } from "../lib/video-url.ts";
-import { luma, ssim } from "./similarity.ts";
 import { recordUpstream, upstreamAllowed } from "./upstream.ts";
 
 // Bound libvips native thread pool and operation cache so media transcoding stays within predictable CPU and memory.
@@ -39,34 +40,116 @@ const PROXY_MAX_BYTES = 15 * 1024 * 1024;
 const ORIGINAL_MAX_BYTES = 32 * 1024 * 1024;
 const ORIGINAL_MAX_ENTRIES = 32;
 export const SVG_PASSTHROUGH_MAX_BYTES = 128 * 1024;
-const recentOriginals = new Map<string, { value: GuardedResponse; until: number }>();
+interface OriginalEntry { value: GuardedResponse; until: number; urlHash: string }
+const recentOriginals = new Map<string, OriginalEntry>();
+const originalKeysByHash = new Map<string, Set<string>>();
 let originalBytes = 0;
 export interface PreparedImage {
   body: Buffer;
   type: string;
   /** A GIF awaiting background conversion must not hide its replacement behind a multi-day cache. */
   pendingAnimation?: boolean;
-  /** The rendition standing in for an AVIF variant not prepared yet, under the same rule. */
-  pendingAvif?: boolean;
   pendingVideo?: boolean;
 }
+export interface MediaFileResult {
+  file: string;
+  relPath: string;
+  size: number;
+  type: string;
+  etag: string;
+  /** Only set when bytes are already in RAM (small hot cache hit or cold produce); never readFile'd on large disk hits. */
+  body?: Buffer;
+  pendingAnimation?: boolean;
+  pendingVideo?: boolean;
+}
+export type GifVideoLocation =
+  | { status: "ready"; file: string; relPath: string; size: number; etag: string }
+  | { status: "unavailable" }
+  | { status: "pending" };
 const inflight = new Map<string, Promise<PreparedImage>>();
 const originals = new Map<string, Promise<GuardedResponse>>();
 const failures = new Map<string, { until: number; error: unknown }>();
 
-// Bounded hot memory LRU for small finalized renditions (avatars, icons, thumbnails).
+// Bounded hot memory LRU for small finalized renditions (avatars, icons, thumbnails) and a lightweight
+// metadata LRU for finalized disk renditions so X-Accel-Redirect and streaming avoid reading file bodies.
 // Validated by file mtime + size so cross-process replacements (e.g. worker GIF->WebP) stay coherent.
 const compressSvg = promisify(brotliCompress);
 let hotImageLimit = 48 * 1024 * 1024;
 const HOT_IMAGE_MAX_ITEM_BYTES = 192 * 1024;
-interface HotImageEntry { body: Buffer; type: string; mtimeMs: number; etag: string }
+const DISK_META_MAX_ENTRIES = 8_192;
+interface HotImageEntry { body: Buffer; type: string; mtimeMs: number; etag: string; urlHash: string }
+interface DiskMetaEntry { file: string; relPath: string; size: number; mtimeMs: number; type: string; etag: string; urlHash: string }
 const hotImages = new Map<string, HotImageEntry>();
+const hotKeysByHash = new Map<string, Set<string>>();
 let hotImageBytes = 0;
+const diskMeta = new Map<string, DiskMetaEntry>();
+const diskMetaKeysByHash = new Map<string, Set<string>>();
 /** Side-channel ETag table keyed by the returned Buffer, preserving PreparedImage's exact object shape. */
 const bufferEtags = new WeakMap<Buffer, string>();
 
+function addHashIndex(index: Map<string, Set<string>>, hash: string, key: string): void {
+  let set = index.get(hash);
+  if (!set) {
+    set = new Set();
+    index.set(hash, set);
+  }
+  set.add(key);
+}
+
+function removeHashIndex(index: Map<string, Set<string>>, hash: string, key: string): void {
+  const set = index.get(hash);
+  if (!set) return;
+  set.delete(key);
+  if (set.size === 0) index.delete(hash);
+}
+
+function deleteHotImage(key: string): void {
+  const prev = hotImages.get(key);
+  if (!prev) return;
+  hotImageBytes -= prev.body.length;
+  hotImages.delete(key);
+  removeHashIndex(hotKeysByHash, prev.urlHash, key);
+}
+
+function deleteDiskMeta(key: string): void {
+  const prev = diskMeta.get(key);
+  if (!prev) return;
+  diskMeta.delete(key);
+  removeHashIndex(diskMetaKeysByHash, prev.urlHash, key);
+}
+
+function deleteOriginal(key: string): void {
+  const prev = recentOriginals.get(key);
+  if (!prev) return;
+  originalBytes -= prev.value.body.length;
+  recentOriginals.delete(key);
+  removeHashIndex(originalKeysByHash, prev.urlHash, key);
+}
+
+function rememberDiskMeta(key: string, entry: DiskMetaEntry): void {
+  if (diskMeta.has(key)) deleteDiskMeta(key);
+  while (diskMeta.size >= DISK_META_MAX_ENTRIES) {
+    const oldest = diskMeta.keys().next().value;
+    if (oldest === undefined) break;
+    deleteDiskMeta(oldest);
+  }
+  diskMeta.set(key, entry);
+  addHashIndex(diskMetaKeysByHash, entry.urlHash, key);
+}
+
+/** Legacy image-1200 shares the single 1200px reading disk rendition so identical widths are stored once. */
+function canonicalDiskMode(mode: string): string {
+  return mode === "image-1200" ? "reading" : mode;
+}
+
 export function computeImageEtag(type: string, body: Buffer): string {
   return `"${createHash("sha256").update(type).update("\0").update(body).digest("hex")}"`;
+}
+
+async function streamFileEtag(file: string, type: string): Promise<string> {
+  const hash = createHash("sha256").update(type).update("\0");
+  for await (const chunk of createReadStream(file)) hash.update(chunk as Buffer);
+  return `"${hash.digest("hex")}"`;
 }
 
 export function preparedImageEtag(image: Pick<PreparedImage, "body" | "type">): string {
@@ -87,10 +170,9 @@ function parseEtagSidecar(raw: string | null, bytes: number, type: string): stri
 
 export function setHotImageCacheLimit(maxBytes: number): void {
   hotImageLimit = maxBytes;
-  for (const [key, entry] of hotImages) {
+  for (const key of [...hotImages.keys()]) {
     if (hotImageBytes <= maxBytes) break;
-    hotImages.delete(key);
-    hotImageBytes -= entry.body.length;
+    deleteHotImage(key);
   }
 }
 
@@ -101,12 +183,46 @@ const EVICTABLE_MODES = [
   X_VIDEO_MODE,
 ];
 
-/** Drops in-memory cached images and originals (e.g. when another process revokes media). */
+/** Whether any in-memory media caches currently hold entries (used to skip needless background refreshes). */
+export function hasHotMedia(): boolean {
+  return hotImages.size > 0 || diskMeta.size > 0 || recentOriginals.size > 0;
+}
+
+/** Drops all in-memory cached images, disk metadata and originals. */
 export function clearHotMediaCaches(): void {
   hotImages.clear();
+  hotKeysByHash.clear();
   hotImageBytes = 0;
+  diskMeta.clear();
+  diskMetaKeysByHash.clear();
   recentOriginals.clear();
+  originalKeysByHash.clear();
   originalBytes = 0;
+}
+
+function evictIndexByHashes(index: Map<string, Set<string>>, hashes: ReadonlySet<string>, removeKey: (key: string) => void): void {
+  if (index.size === 0 || hashes.size === 0) return;
+  if (hashes.size <= index.size) {
+    for (const hash of hashes) {
+      const keys = index.get(hash);
+      if (!keys) continue;
+      for (const key of [...keys]) removeKey(key);
+    }
+    return;
+  }
+  for (const [hash, keys] of [...index.entries()]) {
+    if (!hashes.has(hash)) continue;
+    for (const key of [...keys]) removeKey(key);
+  }
+}
+
+/** Precisely evicts only the revoked upstream URL hashes from in-memory caches without clearing unrelated entries. */
+export function evictHotMediaByHashes(hashes: ReadonlySet<string> | Iterable<string>): void {
+  const set = hashes instanceof Set ? hashes : new Set(hashes);
+  if (set.size === 0) return;
+  evictIndexByHashes(hotKeysByHash, set, deleteHotImage);
+  evictIndexByHashes(diskMetaKeysByHash, set, deleteDiskMeta);
+  evictIndexByHashes(originalKeysByHash, set, deleteOriginal);
 }
 
 /** Evicts every cached rendition on disk and in memory for revoked upstream media URLs. */
@@ -114,26 +230,14 @@ export async function evictCachedMedia(urls: Iterable<string>): Promise<void> {
   const unique = [...new Set(urls)];
   if (unique.length === 0) return;
   const urlSet = new Set(unique);
-  for (const [key, orig] of recentOriginals) {
-    const sep = key.indexOf("|");
-    if (sep >= 0 && urlSet.has(key.slice(sep + 1))) {
-      originalBytes -= orig.value.body.length;
-      recentOriginals.delete(key);
-    }
-  }
+  evictHotMediaByHashes(new Set(unique.map(sha256)));
   for (const key of failures.keys()) {
-    const sep = key.indexOf("|");
+    const sep = key.lastIndexOf("|");
     if (sep >= 0 && urlSet.has(key.slice(sep + 1))) failures.delete(key);
   }
   const deletions: Promise<void>[] = [];
   for (const url of unique) {
     for (const mode of EVICTABLE_MODES) {
-      const key = `${mode}|${url}`;
-      const hot = hotImages.get(key);
-      if (hot) {
-        hotImageBytes -= hot.body.length;
-        hotImages.delete(key);
-      }
       const file = cacheFile(url, mode);
       for (const suffix of ["", ".type", ".etag", ".prepared"]) {
         deletions.push(rm(`${file}${suffix}`, { force: true }).catch(() => {}));
@@ -145,30 +249,36 @@ export async function evictCachedMedia(urls: Iterable<string>): Promise<void> {
 
 function rememberHotImage(key: string, entry: HotImageEntry): void {
   if (!hotImageLimit || entry.body.length > Math.min(HOT_IMAGE_MAX_ITEM_BYTES, hotImageLimit)) return;
-  const prev = hotImages.get(key);
-  if (prev) {
-    hotImageBytes -= prev.body.length;
-    hotImages.delete(key);
-  }
+  if (hotImages.has(key)) deleteHotImage(key);
   while (hotImageBytes + entry.body.length > hotImageLimit) {
     const oldest = hotImages.keys().next().value;
     if (oldest === undefined) break;
-    hotImageBytes -= hotImages.get(oldest)!.body.length;
-    hotImages.delete(oldest);
+    deleteHotImage(oldest);
   }
   hotImages.set(key, entry);
   hotImageBytes += entry.body.length;
+  addHashIndex(hotKeysByHash, entry.urlHash, key);
 }
 
-function attachEtag(file: string, key: string, image: PreparedImage, sidecar: string | null, mtimeMs: number | null): PreparedImage {
+function attachEtag(
+  file: string,
+  relPath: string,
+  key: string,
+  url: string,
+  image: PreparedImage,
+  sidecar: string | null,
+  mtimeMs: number | null,
+): PreparedImage {
   const cached = parseEtagSidecar(sidecar, image.body.length, image.type);
   const etag = cached ?? computeImageEtag(image.type, image.body);
   bufferEtags.set(image.body, etag);
   if (!cached) {
     void writeFile(`${file}.etag`, `${image.body.length}\t${image.type}\t${etag}`).catch(() => {});
   }
-  if (mtimeMs !== null && !image.pendingAnimation && !image.pendingAvif && !image.pendingVideo) {
-    rememberHotImage(key, { body: image.body, type: image.type, mtimeMs, etag });
+  if (mtimeMs !== null && !image.pendingAnimation && !image.pendingVideo) {
+    const urlHash = sha256(url);
+    rememberDiskMeta(key, { file, relPath, size: image.body.length, mtimeMs, type: image.type, etag, urlHash });
+    rememberHotImage(key, { body: image.body, type: image.type, mtimeMs, etag, urlHash });
   }
   return image;
 }
@@ -185,29 +295,30 @@ export function failureSeconds(error: unknown): number {
 // Responsive candidates and a later lightbox can request the same source in successive turns.
 // Keep at most 32 MiB / 32 originals for one minute as well as sharing in-flight downloads.
 function pruneOriginals(now: number): void {
-  for (const [url, entry] of recentOriginals) {
-    if (entry.until <= now) {
-      originalBytes -= entry.value.body.length;
-      recentOriginals.delete(url);
-    }
+  for (const [key, entry] of [...recentOriginals.entries()]) {
+    if (entry.until <= now) deleteOriginal(key);
   }
 }
 
-function rememberOriginal(key: string, value: GuardedResponse): void {
+function rememberOriginal(key: string, url: string, value: GuardedResponse): void {
   const now = Date.now();
   pruneOriginals(now);
   if (value.body.length > ORIGINAL_MAX_BYTES) return;
+  if (recentOriginals.has(key)) deleteOriginal(key);
   while (recentOriginals.size >= ORIGINAL_MAX_ENTRIES || originalBytes + value.body.length > ORIGINAL_MAX_BYTES) {
-    const first = recentOriginals.keys().next().value!;
-    originalBytes -= recentOriginals.get(first)!.value.body.length;
-    recentOriginals.delete(first);
+    const first = recentOriginals.keys().next().value;
+    if (first === undefined) break;
+    deleteOriginal(first);
   }
-  recentOriginals.set(key, { value, until: now + ORIGINAL_TTL_MS });
+  const urlHash = sha256(url);
+  recentOriginals.set(key, { value, until: now + ORIGINAL_TTL_MS, urlHash });
   originalBytes += value.body.length;
+  addHashIndex(originalKeysByHash, urlHash, key);
 }
-function original(url: string, maxBytes = PROXY_MAX_BYTES): Promise<GuardedResponse> {
+function original(url: string, maxBytes = PROXY_MAX_BYTES, preferGif = false): Promise<GuardedResponse> {
   // A raw-image refusal must not prevent the same GIF from becoming a small poster and movie.
-  const key = `${maxBytes}|${url}`;
+  const gif = preferGif || isGifUrl(url);
+  const key = `${maxBytes}|${gif ? "gif|" : ""}${url}`;
   pruneOriginals(Date.now());
   const recent = recentOriginals.get(key);
   if (recent) {
@@ -220,8 +331,8 @@ function original(url: string, maxBytes = PROXY_MAX_BYTES): Promise<GuardedRespo
   failures.delete(key);
   let job = originals.get(key);
   if (!job) {
-    job = fetchOriginal(url, maxBytes).then((res) => {
-      rememberOriginal(key, res);
+    job = fetchOriginal(url, maxBytes, gif).then((res) => {
+      rememberOriginal(key, url, res);
       return res;
     }).catch((error: unknown) => {
       // A failed original is not refetched while its failure is kept; this also coalesces failures across signed
@@ -236,13 +347,18 @@ function original(url: string, maxBytes = PROXY_MAX_BYTES): Promise<GuardedRespo
   return job;
 }
 
-async function fetchOriginal(url: string, maxBytes: number): Promise<GuardedResponse> {
+async function fetchOriginal(url: string, maxBytes: number, preferGif = false): Promise<GuardedResponse> {
   const allowed = upstreamAllowed();
   if (!allowed.ok) throw new ImageBudgetExceeded(allowed.reason);
   const video = isXVideoUrl(url);
+  // Request image/gif ahead of WebP/AVIF for .gif URLs so auto-format CDNs do not convert GIFs to
+  // WebP/AVIF before animation handling or FFmpeg MP4 transcoding runs.
+  const accept = video ? "video/mp4"
+    : preferGif ? "image/gif,image/*;q=0.8"
+    : "image/avif,image/webp,image/*,*/*;q=0.8";
   const res = await guardedFetch(url, {
     timeoutMs: 20_000, maxBytes,
-    headers: { accept: video ? "video/mp4" : "image/avif,image/webp,image/*,*/*;q=0.8" },
+    headers: { accept },
     ...(video ? { redirectPolicy: "same-origin" as const } : {}),
   });
   recordUpstream(res.body.length);
@@ -304,9 +420,172 @@ export function produceImage(url: string, mode: string): Promise<PreparedImage> 
   return job;
 }
 
-function cacheFile(url: string, mode: string): string {
+function cacheRelPath(url: string, mode: string): string {
   const key = createHash("sha256").update(`${mode}|${url}`).digest("hex");
-  return path.join(CACHE_DIR, key.slice(0, 2), key);
+  return `${key.slice(0, 2)}/${key}`;
+}
+
+function cacheFile(url: string, mode: string): string {
+  return path.join(CACHE_DIR, cacheRelPath(url, mode));
+}
+
+async function isGifVideoPending(url: string, requestedMode: string): Promise<boolean> {
+  if (requestedMode !== "reading" || !isGifUrl(url)) return false;
+  const videoFile = cacheFile(url, GIF_VIDEO_MODE);
+  const [ready, skipped] = await Promise.all([
+    stat(videoFile, { throwIfNoEntry: false }),
+    stat(`${videoFile}.prepared`, { throwIfNoEntry: false }),
+  ]);
+  return !ready && !skipped;
+}
+
+async function tryFinalizedDiskHit(
+  url: string,
+  cacheMode: string,
+  requestedMode: string,
+): Promise<MediaFileResult | null> {
+  const key = `${cacheMode}|${url}`;
+  const relPath = cacheRelPath(url, cacheMode);
+  const file = path.join(CACHE_DIR, relPath);
+
+  const metaHit = diskMeta.get(key);
+  const hotHit = hotImages.get(key);
+  if (metaHit || hotHit) {
+    const info = await stat(file, { throwIfNoEntry: false });
+    if (info) {
+      if (metaHit && metaHit.size === info.size && metaHit.mtimeMs === info.mtimeMs) {
+        diskMeta.delete(key);
+        diskMeta.set(key, metaHit);
+        let body: Buffer | undefined;
+        if (hotHit && hotHit.body.length === info.size && hotHit.mtimeMs === info.mtimeMs) {
+          hotImages.delete(key);
+          hotImages.set(key, hotHit);
+          bufferEtags.set(hotHit.body, hotHit.etag);
+          body = hotHit.body;
+        } else if (hotHit) {
+          deleteHotImage(key);
+        }
+        const pendingVideo = await isGifVideoPending(url, requestedMode);
+        return {
+          file,
+          relPath,
+          size: metaHit.size,
+          type: metaHit.type,
+          etag: metaHit.etag,
+          ...(body ? { body } : {}),
+          ...(pendingVideo ? { pendingVideo: true } : {}),
+        };
+      }
+      if (hotHit && hotHit.body.length === info.size && hotHit.mtimeMs === info.mtimeMs) {
+        hotImages.delete(key);
+        hotImages.set(key, hotHit);
+        bufferEtags.set(hotHit.body, hotHit.etag);
+        rememberDiskMeta(key, { file, relPath, size: info.size, mtimeMs: info.mtimeMs, type: hotHit.type, etag: hotHit.etag, urlHash: hotHit.urlHash });
+        const pendingVideo = await isGifVideoPending(url, requestedMode);
+        return {
+          file,
+          relPath,
+          size: info.size,
+          type: hotHit.type,
+          etag: hotHit.etag,
+          body: hotHit.body,
+          ...(pendingVideo ? { pendingVideo: true } : {}),
+        };
+      }
+    }
+    if (metaHit) deleteDiskMeta(key);
+    if (hotHit) deleteHotImage(key);
+  }
+
+  // Finalized disk hit without reading file bytes into V8 heap (zero-copy for X-Accel-Redirect and large MP4/image streams).
+  const info = await stat(file, { throwIfNoEntry: false });
+  if (!info) return null;
+  const [meta, sidecar] = await Promise.all([
+    readFile(`${file}.type`, "utf8").catch(() => null),
+    readFile(`${file}.etag`, "utf8").catch(() => null),
+  ]);
+  if (!meta) return null;
+  let etag = parseEtagSidecar(sidecar, info.size, meta);
+  if (meta === "video/mp4") {
+    if (!etag) {
+      etag = await streamFileEtag(file, meta);
+      void writeFile(`${file}.etag`, `${info.size}\t${meta}\t${etag}`).catch(() => {});
+    }
+    rememberDiskMeta(key, { file, relPath, size: info.size, mtimeMs: info.mtimeMs, type: meta, etag, urlHash: sha256(url) });
+    return { file, relPath, size: info.size, type: meta, etag };
+  }
+  if (!etag) return null;
+  const finalized =
+    (meta !== "image/gif" || Boolean(await stat(`${file}.prepared`, { throwIfNoEntry: false })))
+    && (meta !== "image/svg+xml" || info.size <= SVG_PASSTHROUGH_MAX_BYTES || Boolean(await stat(`${file}.prepared`, { throwIfNoEntry: false })));
+  if (!finalized) return null;
+  rememberDiskMeta(key, { file, relPath, size: info.size, mtimeMs: info.mtimeMs, type: meta, etag, urlHash: sha256(url) });
+  const pendingVideo = await isGifVideoPending(url, requestedMode);
+  return {
+    file,
+    relPath,
+    size: info.size,
+    type: meta,
+    etag,
+    ...(pendingVideo ? { pendingVideo: true } : {}),
+  };
+}
+
+/**
+ * Resolves a cached or freshly prepared rendition as a disk descriptor for HTTP serving (X-Accel-Redirect
+ * or streaming createReadStream), avoiding full-file readFile into V8 heap on finalized disk hits.
+ * When a legacy URL (e.g. `card-avif` or `image-1200`) misses the canonical disk file, reuses an
+ * existing legacy disk file if still present so valid signed URLs never regress to 502 if upstream vanished.
+ */
+export async function prepareMediaFile(url: string, mode: string, legacyDiskMode?: string): Promise<MediaFileResult> {
+  const diskMode = canonicalDiskMode(mode);
+  const canonicalHit = await tryFinalizedDiskHit(url, diskMode, mode);
+  if (canonicalHit) return canonicalHit;
+
+  const legacyCandidates = [...new Set([legacyDiskMode, mode].filter((m): m is string => Boolean(m) && m !== diskMode))];
+  for (const candidate of legacyCandidates) {
+    const legacyHit = await tryFinalizedDiskHit(url, candidate, mode);
+    if (legacyHit) return legacyHit;
+    // Unfinalized legacy disk files (e.g. pre-existing animated GIF under image-1200) also avoid upstream refetch.
+    const legacyRelPath = cacheRelPath(url, candidate);
+    const legacyFile = path.join(CACHE_DIR, legacyRelPath);
+    try {
+      const [body, meta, sidecar, info] = await Promise.all([
+        readFile(legacyFile),
+        readFile(`${legacyFile}.type`, "utf8"),
+        readFile(`${legacyFile}.etag`, "utf8").catch(() => null),
+        stat(legacyFile),
+      ]);
+      const img = await cachedImage(legacyFile, body, meta, candidate);
+      const attached = attachEtag(legacyFile, legacyRelPath, `${candidate}|${url}`, url, img, sidecar, info.mtimeMs);
+      return {
+        file: legacyFile,
+        relPath: legacyRelPath,
+        size: attached.body.length,
+        type: attached.type,
+        etag: preparedImageEtag(attached),
+        body: attached.body,
+        ...(attached.pendingAnimation ? { pendingAnimation: true } : {}),
+      };
+    } catch {
+      // No usable legacy file on disk for this candidate; try next or fall through to canonical generation.
+    }
+  }
+
+  const relPath = cacheRelPath(url, diskMode);
+  const file = path.join(CACHE_DIR, relPath);
+  const image = await produceImage(url, mode);
+  const etag = preparedImageEtag(image);
+  return {
+    file,
+    relPath,
+    size: image.body.length,
+    type: image.type,
+    etag,
+    body: image.body,
+    ...(image.pendingAnimation ? { pendingAnimation: true } : {}),
+    ...(image.pendingVideo ? { pendingVideo: true } : {}),
+  };
 }
 
 async function saveImage(file: string, image: { body: Buffer; type: string }): Promise<string> {
@@ -351,18 +630,21 @@ async function cachedImage(file: string, body: Buffer, type: string, mode: strin
 }
 
 // Previously published images can still have a full rendition after their upstream URL goes away.
-async function readingSource(url: string): Promise<Buffer> {
+async function readingSource(url: string): Promise<{ body: Buffer; fromFullCache: boolean }> {
   try {
-    return await readFile(cacheFile(url, "full"));
+    return { body: await readFile(cacheFile(url, "full")), fromFullCache: true };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    return (await original(url, isGifUrl(url) ? ORIGINAL_MAX_BYTES : PROXY_MAX_BYTES)).body;
+    const gif = isGifUrl(url);
+    return { body: (await original(url, gif ? ORIGINAL_MAX_BYTES : PROXY_MAX_BYTES, gif)).body, fromFullCache: false };
   }
 }
 
 async function produce(url: string, mode: string): Promise<PreparedImage> {
-  const key = `${mode}|${url}`;
-  const file = cacheFile(url, mode);
+  const diskMode = canonicalDiskMode(mode);
+  const key = `${diskMode}|${url}`;
+  const relPath = cacheRelPath(url, diskMode);
+  const file = path.join(CACHE_DIR, relPath);
   const hot = hotImages.get(key);
   if (hot) {
     const info = await stat(file).catch(() => null);
@@ -370,10 +652,10 @@ async function produce(url: string, mode: string): Promise<PreparedImage> {
       hotImages.delete(key);
       hotImages.set(key, hot);
       bufferEtags.set(hot.body, hot.etag);
-      return { body: hot.body, type: hot.type };
+      const pendingVideo = await isGifVideoPending(url, mode);
+      return pendingVideo ? { body: hot.body, type: hot.type, pendingVideo: true } : { body: hot.body, type: hot.type };
     }
-    hotImageBytes -= hot.body.length;
-    hotImages.delete(key);
+    deleteHotImage(key);
   }
   try {
     const [body, meta, sidecar, info] = await Promise.all([
@@ -382,38 +664,53 @@ async function produce(url: string, mode: string): Promise<PreparedImage> {
       readFile(`${file}.etag`, "utf8").catch(() => null),
       stat(file),
     ]);
-    const img = await cachedImage(file, body, meta, mode);
+    const img = await cachedImage(file, body, meta, diskMode);
+    if (await isGifVideoPending(url, mode)) {
+      return attachEtag(file, relPath, key, url, { ...img, pendingVideo: true }, sidecar, info.mtimeMs);
+    }
+    return attachEtag(file, relPath, key, url, img, sidecar, info.mtimeMs);
+  } catch {
+    // not cached
+  }
+  if (diskMode === "reading") {
+    const { body, fromFullCache } = await readingSource(url);
+    const preview = await resizeImage(body, "", diskMode);
+    await mkdir(path.dirname(file), { recursive: true });
+    const etag = await saveImage(file, preview);
+    let pendingVideo = false;
     if (mode === "reading" && isGifUrl(url)) {
       const videoFile = cacheFile(url, GIF_VIDEO_MODE);
       const [ready, skipped] = await Promise.all([
         stat(videoFile, { throwIfNoEntry: false }),
         stat(`${videoFile}.prepared`, { throwIfNoEntry: false }),
       ]);
-      if (!ready && !skipped) return attachEtag(file, key, { ...img, pendingVideo: true }, sidecar, info.mtimeMs);
+      if (!ready && !skipped) {
+        if (isGifHeader(body) || fromFullCache) {
+          pendingVideo = true;
+        } else {
+          // Upstream served a non-GIF (e.g. static PNG/JPEG/WebP at a .gif URL) even with Accept: image/gif.
+          // Record unavailable up front so media.prepare is never queued for a doomed FFmpeg transcode.
+          await mkdir(path.dirname(videoFile), { recursive: true });
+          await writeFile(`${videoFile}.prepared`, "unavailable");
+        }
+      }
     }
-    return attachEtag(file, key, img, sidecar, info.mtimeMs);
-  } catch {
-    // not cached
-  }
-  if (mode === "reading") {
-    const body = await readingSource(url);
-    const preview = await resizeImage(body, "", mode);
-    await mkdir(path.dirname(file), { recursive: true });
-    await saveImage(file, preview);
-    return { ...preview, pendingVideo: isGifUrl(url) };
+    const info = await stat(file).catch(() => null);
+    const out: PreparedImage = pendingVideo ? { ...preview, pendingVideo: true } : preview;
+    return attachEtag(file, relPath, key, url, out, `${out.body.length}\t${out.type}\t${etag}`, info?.mtimeMs ?? null);
   }
   const res = await original(url);
   const suppliedType = res.headers.get("content-type") ?? "";
-  if (mode === X_VIDEO_MODE && (suppliedType.split(";")[0] !== "video/mp4" || res.body.toString("ascii", 4, 8) !== "ftyp")) {
+  if (diskMode === X_VIDEO_MODE && (suppliedType.split(";")[0] !== "video/mp4" || res.body.toString("ascii", 4, 8) !== "ftyp")) {
     throw new Error("upstream did not serve an MP4");
   }
-  const image = mode === X_VIDEO_MODE ? { body: res.body, type: "video/mp4" } : await resizeImage(res.body, suppliedType, mode);
+  const image = diskMode === X_VIDEO_MODE ? { body: res.body, type: "video/mp4" } : await resizeImage(res.body, suppliedType, diskMode);
   await mkdir(path.dirname(file), { recursive: true });
   const etag = await saveImage(file, image);
   if (image.type === "image/svg+xml" && image.body.length > SVG_PASSTHROUGH_MAX_BYTES) await writeFile(`${file}.prepared`, "original");
-  const prepared = await cachedImage(file, image.body, image.type, mode);
+  const prepared = await cachedImage(file, image.body, image.type, diskMode);
   const info = await stat(file).catch(() => null);
-  return attachEtag(file, key, prepared, `${prepared.body.length}\t${prepared.type}\t${etag}`, info?.mtimeMs ?? null);
+  return attachEtag(file, relPath, key, url, prepared, `${prepared.body.length}\t${prepared.type}\t${etag}`, info?.mtimeMs ?? null);
 }
 
 /** Only the serial media worker runs the encoder. A cold player can still use the original GIF. */
@@ -426,6 +723,33 @@ export async function cachedGifVideo(url: string): Promise<Buffer | null> {
   }
 }
 
+/** Locates a prepared GIF video on disk without buffering the MP4 into V8 heap. */
+export async function locateGifVideo(url: string): Promise<GifVideoLocation> {
+  const key = `${GIF_VIDEO_MODE}|${url}`;
+  const relPath = cacheRelPath(url, GIF_VIDEO_MODE);
+  const file = path.join(CACHE_DIR, relPath);
+  const info = await stat(file, { throwIfNoEntry: false });
+  if (!info) {
+    if (diskMeta.has(key)) deleteDiskMeta(key);
+    const skipped = await stat(`${file}.prepared`, { throwIfNoEntry: false });
+    return skipped ? { status: "unavailable" } : { status: "pending" };
+  }
+  const metaHit = diskMeta.get(key);
+  if (metaHit && metaHit.size === info.size && metaHit.mtimeMs === info.mtimeMs) {
+    diskMeta.delete(key);
+    diskMeta.set(key, metaHit);
+    return { status: "ready", file, relPath, size: info.size, etag: metaHit.etag };
+  }
+  const sidecar = await readFile(`${file}.etag`, "utf8").catch(() => null);
+  let etag = parseEtagSidecar(sidecar, info.size, "video/mp4");
+  if (!etag) {
+    etag = await streamFileEtag(file, "video/mp4");
+    void writeFile(`${file}.etag`, `${info.size}\tvideo/mp4\t${etag}`).catch(() => {});
+  }
+  rememberDiskMeta(key, { file, relPath, size: info.size, mtimeMs: info.mtimeMs, type: "video/mp4", etag, urlHash: sha256(url) });
+  return { status: "ready", file, relPath, size: info.size, etag };
+}
+
 export async function prepareGifVideo(url: string): Promise<void> {
   const file = cacheFile(url, GIF_VIDEO_MODE);
   if (await stat(file, { throwIfNoEntry: false }) || await stat(`${file}.prepared`, { throwIfNoEntry: false })) return;
@@ -435,11 +759,15 @@ export async function prepareGifVideo(url: string): Promise<void> {
   };
   let gif: Buffer;
   try {
-    const cached = await readingSource(url);
-    // A previously prepared full image can already be animated WebP. FFmpeg needs the GIF for timing.
-    gif = cached.subarray(0, 3).toString() === "GIF" ? cached : (await original(url, ORIGINAL_MAX_BYTES)).body;
+    const { body: cached } = await readingSource(url);
+    // A previously prepared full image can already be animated WebP. FFmpeg needs the GIF for timing,
+    // requested with Accept: image/gif so auto-format CDNs do not serve WebP/AVIF instead.
+    gif = isGifHeader(cached) ? cached : (await original(url, ORIGINAL_MAX_BYTES, true)).body;
   } catch (error) {
-    if (error instanceof HttpStatusError && [401, 403, 404, 410].includes(error.status)) {
+    if (
+      (error instanceof HttpStatusError && [401, 403, 404, 410].includes(error.status))
+      || (error instanceof Error && error.message === "large preview source is not GIF")
+    ) {
       await markUnavailable();
       return;
     }
@@ -460,9 +788,13 @@ export async function prepareGifVideo(url: string): Promise<void> {
       "-threads", "1", "-c:v", "libx264", "-crf", "23", "-pix_fmt", "yuv420p",
       "-fps_mode", "vfr", "-movflags", "+faststart", "-f", "mp4", tmp + ".mp4",
     ], { timeout: 120_000, killSignal: "SIGKILL" });
+    const mp4Info = await stat(tmp + ".mp4");
+    const etag = await streamFileEtag(tmp + ".mp4", "video/mp4");
+    await writeFile(`${tmp}.etag`, `${mp4Info.size}\tvideo/mp4\t${etag}`);
     await rename(tmp + ".mp4", file);
+    await rename(`${tmp}.etag`, `${file}.etag`).catch(() => {});
   } finally {
-    await Promise.all([rm(tmp, { force: true }), rm(tmp + ".mp4", { force: true })]);
+    await Promise.all([rm(tmp, { force: true }), rm(tmp + ".mp4", { force: true }), rm(`${tmp}.etag`, { force: true })]);
   }
 }
 
@@ -496,81 +828,6 @@ export async function convertAnimated(url: string, mode: string): Promise<number
   }
   await saveImage(file, { body: webp, type: "image/webp" });
   return body.length - webp.length;
-}
-
-/** Qualities tried for an AVIF variant, lowest first; above the last one it is rarely smaller than the rendition. */
-const AVIF_QUALITIES = [50, 60, 70];
-
-/**
- * A rendition's AVIF variant once background preparation made one. Until then the rendition stands in
- * (marked pending, so caches keep it a minute), and it stays for good when no AVIF was clearly smaller at
- * the same sharpness, or for animations and vectors: a browser that chose the AVIF source always gets a
- * picture, never an error.
- */
-export async function produceAvif(url: string, mode: string): Promise<PreparedImage> {
-  const avifMode = `${mode}${AVIF_MODE_SUFFIX}`;
-  const key = `${avifMode}|${url}`;
-  const file = cacheFile(url, avifMode);
-  const hot = hotImages.get(key);
-  if (hot) {
-    const info = await stat(file).catch(() => null);
-    if (info && info.size === hot.body.length && info.mtimeMs === hot.mtimeMs) {
-      hotImages.delete(key);
-      hotImages.set(key, hot);
-      bufferEtags.set(hot.body, hot.etag);
-      return { body: hot.body, type: hot.type };
-    }
-    hotImageBytes -= hot.body.length;
-    hotImages.delete(key);
-  }
-  const [avif, sidecar, info] = await Promise.all([
-    readFile(file).catch(() => null),
-    readFile(`${file}.etag`, "utf8").catch(() => null),
-    stat(file).catch(() => null),
-  ]);
-  if (avif) return attachEtag(file, key, { body: avif, type: "image/avif" }, sidecar, info?.mtimeMs ?? null);
-  const image = await produceImage(url, mode);
-  if (image.pendingAnimation || (image.type !== "image/jpeg" && image.type !== "image/webp")) return image;
-  if (await readFile(`${file}.prepared`).then(() => true, () => false)) return image;
-  return { ...image, pendingAvif: true };
-}
-
-/**
- * Prepares a rendition's AVIF variant (media.prepare; several encodes are too heavy for a request): from
- * the original, at the lowest quality whose SSIM against the lossless resize reaches the rendition's own,
- * kept only when at least a tenth smaller. Pictures with transparency keep their rendition. Returns the
- * bytes saved; 0 when the rendition stays, which is recorded so the variant is not tried again.
- */
-export async function convertAvif(url: string, mode: string): Promise<number> {
-  const file = cacheFile(url, `${mode}${AVIF_MODE_SUFFIX}`);
-  if (await readFile(file).then(() => true, () => false) || await readFile(`${file}.prepared`).then(() => true, () => false)) return 0;
-  const rendition = await produceImage(url, mode);
-  let avif: Buffer | null = null;
-  if (!rendition.pendingAnimation && (rendition.type === "image/jpeg" || rendition.type === "image/webp")) {
-    const res = await original(url);
-    const still = await stillRendition(res.body, res.headers.get("content-type") ?? "", mode, true);
-    if (!("kept" in still) && (await still.image.clone().stats()).isOpaque) avif = await sharpAvif(still.image, rendition.body);
-  }
-  await mkdir(path.dirname(file), { recursive: true });
-  if (!avif) {
-    await writeFile(`${file}.prepared`, "original");
-    return 0;
-  }
-  await saveImage(file, { body: avif, type: "image/avif" });
-  return rendition.body.length - avif.length;
-}
-
-async function sharpAvif(image: Sharp, rendition: Buffer): Promise<Buffer | null> {
-  const reference = await luma(image);
-  const target = ssim(reference, await luma(rendition));
-  if (target === null) return null;
-  for (const quality of AVIF_QUALITIES) {
-    const avif = await image.clone().avif({ quality, effort: 4 }).toBuffer();
-    // A higher quality only adds bytes.
-    if (avif.length > rendition.length * 0.9) return null;
-    if ((ssim(reference, await luma(avif)) ?? 0) >= target) return avif;
-  }
-  return null;
 }
 
 /** Deterministic output for a signed rendition: the request's Accept header never changes the bytes. */

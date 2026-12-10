@@ -9,14 +9,15 @@ import { isReportKey, isReportKind, REPORT_NAMES, REPORT_NAMES_EN, reportDateLab
 import { topicDefinition, topicName } from "@aihot/contracts/taxonomy";
 import { TOPIC_GROUP_EN } from "@aihot/industry/english";
 import * as english from "@aihot/backend/publication/english";
-import { loadItemOgCard, loadItemPoster } from "@aihot/backend/publication/og";
+import { itemOgCard, itemPoster, loadItemShare } from "@aihot/backend/publication/og";
 import { loadReport } from "@aihot/backend/publication/reports";
 import { findTopic, TOPIC_GROUPS, TOPICS } from "@aihot/backend/publication/topics";
-import { loadStoryShare, resolveStory } from "@aihot/backend/publication/stories";
-import { ogEtag, renderOg, type OgCard } from "@aihot/backend/media/og";
+import { HEAT_WINDOW_HOURS, loadStoryShare, resolveStory } from "@aihot/backend/publication/stories";
+import { findOgFile, ogCacheRelPath, ogEtag, renderOg, type OgCard } from "@aihot/backend/media/og";
 import { posterEtag, renderPoster } from "@aihot/backend/media/poster";
 import { CARDS, REPORTS, SITE, subjectAfter, withSubject } from "@aihot/site";
 import { etagMatches } from "../http/respond.ts";
+import { canAccelRedirect } from "./media.ts";
 
 /** The pages' share cards: the site's texts, and the topic count of the topic list. */
 const PAGES: Record<Locale, Record<string, OgCard>> = {
@@ -32,22 +33,43 @@ const PAGES: Record<Locale, Record<string, OgCard>> = {
 
 /**
  * Article, event and report images carry editable content. A reader may keep a copy for five
- * minutes; shared caches are refreshed on publication changes. Brand images keep their own lifetime.
+ * minutes; shared caches keep recent content for an hour and historical (>24h) content for 7 days
+ * (publication edits and withdrawals purge exact OG URLs). Brand images keep their own lifetime.
  */
 const CONTENT_IMAGE_CACHE = "public, max-age=300, s-maxage=3600, must-revalidate";
+const HISTORICAL_IMAGE_CACHE = "public, max-age=300, s-maxage=604800, must-revalidate";
+const HISTORICAL_AGE_MS = 24 * 3600_000;
+const STORY_HISTORICAL_AGE_MS = HEAT_WINDOW_HOURS * 3600_000;
 /** An English card whose words are not all in English yet: kept a minute, so it turns English soon after they are. */
 const WAITING_IMAGE_CACHE = `public, max-age=${WAITING_ENGLISH_SECONDS}, s-maxage=${WAITING_ENGLISH_SECONDS}, must-revalidate`;
 
+function contentImageCache(timestamp: string | null | undefined, allowHistorical = true, minAgeMs = HISTORICAL_AGE_MS): string {
+  if (!allowHistorical) return CONTENT_IMAGE_CACHE;
+  const ageMs = Date.now() - Date.parse(timestamp ?? "");
+  return Number.isFinite(ageMs) && ageMs >= minAgeMs ? HISTORICAL_IMAGE_CACHE : CONTENT_IMAGE_CACHE;
+}
+
 const images = new Map<string, Buffer>();
 const rendering = new Map<string, Promise<Buffer>>();
+const renderingFile = new Map<string, Promise<string>>();
 const waiting: Array<() => void> = [];
 let bytes = 0;
 let active = 0;
 
-async function renderImage(tag: string, render: () => Promise<{ png: Buffer }>) {
+async function withRenderSlot<T>(run: () => Promise<T>): Promise<T> {
   if (active < 3) active++;
   else await new Promise<void>((resolve) => waiting.push(resolve));
   try {
+    return await run();
+  } finally {
+    const next = waiting.shift();
+    if (next) next();
+    else active--;
+  }
+}
+
+async function renderImage(tag: string, render: () => Promise<{ png: Buffer }>) {
+  return withRenderSlot(async () => {
     const { png } = await render();
     const previous = images.get(tag);
     if (previous) {
@@ -62,11 +84,7 @@ async function renderImage(tag: string, render: () => Promise<{ png: Buffer }>) 
       bytes -= body.length;
     }
     return png;
-  } finally {
-    const next = waiting.shift();
-    if (next) next();
-    else active--;
-  }
+  });
 }
 
 function pngFor(tag: string, render: () => Promise<{ png: Buffer }>) {
@@ -84,19 +102,41 @@ function pngFor(tag: string, render: () => Promise<{ png: Buffer }>) {
   return pending;
 }
 
+async function accelPathFor(fileName: string, render: () => Promise<{ png: Buffer }>): Promise<string> {
+  const cached = await findOgFile(fileName);
+  if (cached) return cached.relPath;
+  let pending = renderingFile.get(fileName);
+  if (!pending) {
+    pending = withRenderSlot(async () => {
+      const hit = await findOgFile(fileName);
+      if (hit) return hit.relPath;
+      await render();
+      return (await findOgFile(fileName))?.relPath ?? ogCacheRelPath(fileName);
+    }).finally(() => renderingFile.delete(fileName));
+    renderingFile.set(fileName, pending);
+  }
+  return pending;
+}
+
 async function sendPng(
   req: FastifyRequest,
   reply: FastifyReply,
-  opts: { tag: string; waiting: boolean; cacheControl: string; render: () => Promise<{ png: Buffer }> },
+  opts: { tag: string; fileName: string; waiting: boolean; cacheControl: string; render: () => Promise<{ png: Buffer }> },
 ) {
   reply.header("ETag", opts.tag).header("Cache-Control", opts.waiting ? WAITING_IMAGE_CACHE : opts.cacheControl);
   if (etagMatches(req.headers["if-none-match"], opts.tag)) return reply.code(304).send();
+  if (canAccelRedirect(req)) {
+    const relPath = await accelPathFor(opts.fileName, opts.render);
+    return reply.type("image/png").header("X-Accel-Redirect", `/_internal_ogcache/${relPath}`).send();
+  }
   return reply.type("image/png").send(await pngFor(opts.tag, opts.render));
 }
 
 async function send(req: FastifyRequest, reply: FastifyReply, card: OgCard, maxAge: number, cacheControl = `public, max-age=${maxAge}, s-maxage=${maxAge * 7}, stale-while-revalidate=86400`) {
+  const hash = ogEtag(card);
   return sendPng(req, reply, {
-    tag: `"og-${ogEtag(card)}"`,
+    tag: `"og-${hash}"`,
+    fileName: hash,
     waiting: card.lang === "en" && (needsEnglish(card.title) || needsEnglish(card.subtitle)),
     cacheControl,
     render: () => renderOg(card),
@@ -128,21 +168,24 @@ function registerIn(app: FastifyInstance, lang: Locale) {
   app.get(`${og}/items/:file`, async (req, reply) => {
     const file = (req.params as { file: string }).file;
     if (!file.endsWith(".png")) return notFound(reply);
-    const card = await loadItemOgCard(file.slice(0, -4), lang);
-    if (!card) return notFound(reply);
-    return send(req, reply, card, 3600, CONTENT_IMAGE_CACHE);
+    const item = await loadItemShare(file.slice(0, -4), lang);
+    if (!item) return notFound(reply);
+    return send(req, reply, itemOgCard(item, lang), 3600, contentImageCache(item.timelineAt));
   });
 
   // Phone share poster for an article (1080×1440), generated on first request and cached by content.
   app.get(`${og}/posters/:file`, async (req, reply) => {
     const file = (req.params as { file: string }).file;
     if (!file.endsWith(".png")) return notFound(reply);
-    const poster = await loadItemPoster(file.slice(0, -4), lang);
-    if (!poster) return notFound(reply);
+    const item = await loadItemShare(file.slice(0, -4), lang);
+    if (!item) return notFound(reply);
+    const poster = itemPoster(item, lang);
+    const hash = posterEtag(poster);
     return sendPng(req, reply, {
-      tag: `"poster-${posterEtag(poster)}"`,
+      tag: `"poster-${hash}"`,
+      fileName: `poster-${hash}`,
       waiting: en && (needsEnglish(poster.title) || needsEnglish(poster.summary)),
-      cacheControl: CONTENT_IMAGE_CACHE,
+      cacheControl: contentImageCache(item.timelineAt),
       render: () => renderPoster(poster),
     });
   });
@@ -155,6 +198,7 @@ function registerIn(app: FastifyInstance, lang: Locale) {
     if (!found) return notFound(reply);
     const r = en ? await english.inEnglish(found, english.reportHeading) : found;
     const count = r.sections.reduce((n, s) => n + s.items.length, 0);
+    const cacheControl = contentImageCache(found.generatedAt);
     // A quiet day's issue (REPORTS.quiet) has nothing to count.
     if (en) {
       const unit = count === 1 ? ENGLISH!.reports.entry.one : ENGLISH!.reports.shareUnit;
@@ -164,14 +208,14 @@ function registerIn(app: FastifyInstance, lang: Locale) {
         subtitle: r.lead?.leadParagraph ?? r.overview,
         meta: count > 0 ? `${count} ${unit} · ${r.readingMinutes} min read` : null,
         lang: "en",
-      }, 3600, CONTENT_IMAGE_CACHE);
+      }, 3600, cacheControl);
     }
     return send(req, reply, {
       kicker: `${withSubject(REPORT_NAMES[r.kind])} · ${reportDateLabel(r.kind, r.key)}`,
       title: r.lead?.title ?? r.title,
       subtitle: r.lead?.leadParagraph ?? r.overview,
       meta: count > 0 ? `${count} ${REPORTS.shareUnit} · 约 ${r.readingMinutes} 分钟读完` : null,
-    }, 3600, CONTENT_IMAGE_CACHE);
+    }, 3600, cacheControl);
   });
 
   app.get(`${og}/topics/:file`, async (req, reply) => {
@@ -202,6 +246,8 @@ function registerIn(app: FastifyInstance, lang: Locale) {
     if (!detail) return notFound(reply);
     const s = en ? await english.inEnglish(detail, english.storyHeading) : detail;
     const { rank } = s;
+    // Stories within the 48h hot ranking window (counting all linked signals/reports) can still enter Top 10 as earlier stories decay out.
+    const storyCache = contentImageCache(detail.signalLatestAt, !rank, STORY_HISTORICAL_AGE_MS);
     return send(req, reply, en
       ? {
         kicker: rank ? `No. ${rank} on Trending · Story` : "Story",
@@ -217,6 +263,6 @@ function registerIn(app: FastifyInstance, lang: Locale) {
         subtitle: s.latest ?? s.digest,
         meta: `${s.sourceCount} 个来源 · ${s.reportCount} 篇报道`,
         accent: rank ? "hot" : "teal",
-      }, 3600, CONTENT_IMAGE_CACHE);
+      }, 3600, storyCache);
   });
 }

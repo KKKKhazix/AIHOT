@@ -11,7 +11,6 @@ import { chatJson } from "@aihot/backend/providers/llm";
 import { BudgetExceededError, failureKind, ModelOutputError, ReceiptUnknownError } from "@aihot/backend/providers/receipts";
 import { autoReleaseUnknownReceipts } from "@aihot/backend/operations/recover";
 import { collectFindings } from "@aihot/backend/operations/alerts";
-import { navCounts } from "@aihot/backend/admin/navigation";
 import { runsOverview } from "@aihot/backend/admin/runs";
 import { getBoss, stopBoss } from "@aihot/backend/jobs/queue";
 
@@ -104,10 +103,9 @@ test("a timed-out primary keeps its unknown receipt after the backup succeeds, a
   await sql`UPDATE receipts SET updated_at = now() - interval '31 minutes' WHERE id = ${original!.id}`;
   assert.equal((await autoReleaseUnknownReceipts()).released, 0);
   assert.equal((await sql`SELECT status FROM receipts WHERE id = ${original!.id}`)[0]!.status, "unknown");
-  // Kept unknown for billing only: not on the admin badge, the runs page's list or the alerts, where
+  // Kept unknown for billing only: not on the runs overview or the alerts, where
   // such primaries would pile up and push out the receipts that do block work.
-  assert.equal((await navCounts()).runs, 0);
-  await getBoss(); // the runs page and the alerts read the job tables
+  await getBoss(); // the runs overview and the alerts read the job tables
   assert.equal((await runsOverview()).receipts.issues.some((receipt) => receipt.id === original!.id), false);
   assert.equal((await collectFindings()).some((finding) => finding.key === "receipts.unknown"), false);
 });

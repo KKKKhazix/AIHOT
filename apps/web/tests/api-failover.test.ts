@@ -32,7 +32,7 @@ function fixture(name: string) {
         res.statusCode = state.changelogStatus;
         return res.end(JSON.stringify({ latestVersion: name, releases: [] }));
       case "/api/site/meta": return res.end(JSON.stringify({ changelogVersion: name }));
-      case "/api/admin/me":
+      case "/api/admin/page-access":
       case "/api/v1/probe": return res.end(JSON.stringify({ name }));
       default: res.statusCode = 404; res.end("{}");
     }
@@ -137,7 +137,7 @@ test("read failover, authenticated reads and at-most-once read counts", async (t
   const [api, { createWebServer }] = await Promise.all([
     import("../app/lib/api.server.ts"), import("../server.ts"),
   ]).finally(() => { process.env = originalEnv; });
-  const { adminGet, adminSignedIn } = await import("../app/lib/admin.server.ts");
+  const { adminPageAccess, grayGet } = await import("../app/lib/admin.server.ts");
   const { enqueueDocumentRead, flushDocumentReads } = await import("../app/lib/bot-reads.server.ts");
   assert.deepEqual(api.API_UPSTREAMS, [primary, fallback]);
   let now = 1_800_000_000_000;
@@ -225,9 +225,11 @@ test("read failover, authenticated reads and at-most-once read counts", async (t
     assert.deepEqual(hosts, ["fallback.test"], "the proxy sees the built loader's cooldown");
   });
 
-  await t.test("admin reads preserve cookies, fail over on transport errors and respect HTTP refusals", async (t) => {
-    const request = new Request("http://web.test/admin/", { headers: { cookie: "session=test", "user-agent": "test-reader" } });
-    const path = "/api/admin/me";
+  await t.test("private page reads preserve cookies, fail over on transport errors and respect HTTP refusals", async (t) => {
+    const request = new Request("http://web.test/admin/expiry", { headers: { cookie: "session=test", "user-agent": "test-reader" } });
+    const accessPath = "/api/admin/page-access";
+    const previewPath = "/api/admin/preview";
+    const dataPath = "/api/preview/example";
     const calls: string[] = [];
     let status = 200;
     t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
@@ -237,16 +239,16 @@ test("read failover, authenticated reads and at-most-once read counts", async (t
       if (status === 200 && url.startsWith(primary)) throw refused;
       return Response.json({ name: "reader" }, { status });
     });
-    assert.deepEqual(await adminGet(request, path), { name: "reader" });
+    assert.deepEqual(await adminPageAccess(request), { name: "reader" });
     now += 5_000;
-    assert.equal(await adminSignedIn(request), true);
-    assert.deepEqual(calls, [primary + path, fallback + path, primary + path, fallback + path]);
+    assert.deepEqual(await grayGet(request, dataPath), { name: "reader" });
+    assert.deepEqual(calls, [primary + accessPath, fallback + accessPath, primary + previewPath, fallback + previewPath, fallback + dataPath]);
     now += 5_000;
     for (status of [401, 404, 500]) {
       calls.length = 0;
-      await assert.rejects(adminGet(request, path));
-      assert.equal(await adminSignedIn(request), false);
-      assert.deepEqual(calls, [primary + path, primary + path]);
+      await assert.rejects(adminPageAccess(request));
+      await assert.rejects(grayGet(request, dataPath));
+      assert.deepEqual(calls, [primary + accessPath, primary + previewPath]);
     }
   });
 

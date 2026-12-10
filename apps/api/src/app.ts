@@ -2,14 +2,12 @@ import Fastify, { LogController, type FastifyInstance, type FastifyReply, type F
 import { randomUUID } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import { OAUTH_PROBE_PATHS, resolveRedirect } from "@aihot/contracts/http-policy";
-import { ADMIN } from "@aihot/site";
 import { sql } from "@aihot/backend/db";
 import { errorSignature, logError } from "@aihot/backend/lib/log-error";
 import { notifyServerError, serverModules } from "@aihot/backend/modules";
 import { registerSite } from "./routes/site.ts";
 import { registerOg } from "./routes/og.ts";
 import { registerAdminAuth } from "./routes/admin-auth.ts";
-import { registerAdmin } from "./routes/admin.ts";
 import { registerIngest } from "./routes/ingest.ts";
 import { registerV1, registerV1Fallbacks } from "./routes/v1.ts";
 import { registerAgent } from "./routes/agent.ts";
@@ -150,8 +148,6 @@ export async function buildApp(options: { originCache?: boolean | OriginCacheOpt
   registerSite(app);
   registerOg(app);
   registerAdminAuth(app);
-  // Admin pages and sign-in are site-dependent; preview identity is available on every site.
-  if (ADMIN) registerAdmin(app);
   registerIngest(app);
   registerV1(app);
   registerAgent(app);

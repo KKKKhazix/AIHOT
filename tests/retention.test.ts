@@ -13,10 +13,7 @@ after(closeDb);
 const now = new Date("2035-05-01T12:00:00Z");
 const ago = (days: number) => new Date(+now - days * 86_400_000);
 
-test("housekeeping expires sessions, operational history, 3d collection receipts, and >30d hot_signal payloads without losing running work or dedup keys", async () => {
-  const [admin] = await sql`INSERT INTO admin_users (email) VALUES ('ops@example.org') RETURNING id`;
-  await sql`INSERT INTO admin_sessions (id_hash, user_id, csrf_token, expires_at) VALUES
-    ('expired', ${admin.id}, 'x', ${now}), ('live', ${admin.id}, 'y', ${ago(-1)})`;
+test("housekeeping expires operational history, 3d collection receipts, and >30d hot_signal payloads without losing running work or dedup keys", async () => {
   await sql`INSERT INTO job_runs (job, status, started_at) VALUES
     ('a','ok',${ago(31)}), ('b','skipped',${ago(31)}), ('c','failed',${ago(91)}),
     ('d','running',${ago(100)}), ('e','failed',${ago(90)}), ('f','ok',${ago(30)})`;
@@ -53,7 +50,6 @@ test("housekeeping expires sessions, operational history, 3d collection receipts
   await sql`INSERT INTO story_signals (story_id, article_id, participant_key, source_id, kind, observed_at) VALUES (${story.id}, 'sig-old-x', 'signal', 'signal', 'signal', ${ago(31)})`;
 
   const first = await dailyRetention(now);
-  assert.equal(first.deletedAdminSessions, 1);
   assert.equal(first.deletedJobRuns, 3);
   assert.equal(first.deletedFetchRuns, 3);
   assert.equal(first.deletedIngestEvents, 5001);
@@ -61,7 +57,6 @@ test("housekeeping expires sessions, operational history, 3d collection receipts
   assert.equal(first.prunedReceiptPayloads, 1);
   assert.equal(first.prunedHotSignalPayloads, 2);
   assert.equal(first.compactedDeliveryPayloads, 1);
-  assert.deepEqual((await sql`SELECT id_hash FROM admin_sessions`).map(r => r.id_hash), ["live"]);
   assert.deepEqual((await sql`SELECT job FROM job_runs ORDER BY job`).map(r => r.job), ["d","e","f"]);
   // Quiet source keeps running (1), its last real ok/failed outcome (3) even when followed by skipped (8), while older skipped (7) is pruned.
   assert.deepEqual((await sql`SELECT detail FROM fetch_runs ORDER BY id`).map(r => r.detail.n), [1,3,8,5,6]);
@@ -123,7 +118,7 @@ test("housekeeping expires sessions, operational history, 3d collection receipts
   assert.deepEqual({ ...revisedRow }, { revision: 2, title: "Corrected signal headline", published_at: correctedDate });
 
   const again = await dailyRetention(now);
-  for (const key of ["deletedAdminSessions", "deletedJobRuns", "deletedFetchRuns", "deletedIngestEvents", "deletedStoryHeat",
+  for (const key of ["deletedJobRuns", "deletedFetchRuns", "deletedIngestEvents", "deletedStoryHeat",
     "deletedGroupingDecisions", "prunedReceiptPayloads", "prunedHotSignalPayloads", "compactedDeliveryPayloads"] as const) assert.equal(again[key], 0, key);
 });
 

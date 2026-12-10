@@ -28,9 +28,6 @@ import { defineServerModule, installModules } from "@aihot/backend/modules";
 import { forwardFeedbackToFeishu, forwardPendingFeedback, moduleHandlesFeedback, sitePath, sniffImageType, submitFeedback, FeedbackRejected, feedbackSourceHash, feedbackEmailKey } from "@aihot/backend/operations/feedback";
 import { dailyRetention } from "@aihot/backend/operations/retention";
 import { buildApp } from "../apps/api/src/app.ts";
-import { registerAdmin } from "../apps/api/src/routes/admin.ts";
-import { ADMIN } from "@aihot/site";
-import { passwordLogin, SESSION_COOKIE } from "@aihot/backend/admin/auth";
 
 function disableFeedbackForwarding(t: TestContext) {
   const previous = process.env.FEISHU_INTERNAL_ENABLED;
@@ -446,32 +443,7 @@ test("an unknown kind, an idea outside a suggestion and a stale version are refu
   const [row] = (await listFeedback({ id })).rows;
   assert.deepEqual([row!.kind, row!.idea], ["question", null], "a feedback that is no longer a suggestion leaves the pool");
   assert.ok(!(await listFeedback({ kind: "suggestion" })).ideas.some((i) => i.idea === `千问上榜 ${T}`));
-});
-
-test("the admin page filters by kind and idea and edits both through the API", async () => {
-  const app = await buildApp();
-  // The engine's admin API, which a site without admin pages does not mount.
-  if (!ADMIN) registerAdmin(app);
-  const originalPassword = config.adminPassword;
-  config.adminPassword = "feedback-handling-test-password";
-  try {
-    const { token } = await passwordLogin(config.adminPassword, "/admin", "test");
-    const cookie = `${SESSION_COOKIE}=${token}`;
-    const headers = { cookie, "x-csrf-token": (await app.inject({ method: "GET", url: "/api/admin/me", headers: { cookie } })).json().csrf };
-    const idea = `动态下面能评论 ${T}`;
-    const { id } = await ask("想在每条动态下面评论", "198.51.100.31");
-    const version = new Date((await listFeedback({ id })).rows[0]!.updated_at).toISOString();
-    const edited = await app.inject({ method: "PATCH", url: `/api/admin/feedback/${id}`, headers, payload: { kind: "suggestion", idea, version } });
-    assert.equal(edited.statusCode, 200, edited.body);
-    const listed = await app.inject({ method: "GET", url: `/api/admin/feedback?kind=suggestion&idea=${encodeURIComponent(idea)}`, headers: { cookie } });
-    assert.deepEqual(listed.json().rows.map((r: { id: number }) => r.id), [id]);
-    assert.deepEqual(listed.json().ideas.find((i: { idea: string }) => i.idea === idea)?.people, 1);
-    const bugs = await app.inject({ method: "GET", url: "/api/admin/feedback?kind=bug", headers: { cookie } });
-    assert.ok(!bugs.json().rows.some((r: { id: number }) => r.id === id));
-  } finally {
-    config.adminPassword = originalPassword;
-    await app.close();
-  }
+  assert.ok(!(await listFeedback({ kind: "bug" })).rows.some((r) => r.id === id));
 });
 
 // Repeated or flooding submissions are paused for a while; real corrections and changed reports stay
@@ -649,24 +621,13 @@ test("email moderation does not block shared domains, anonymous security reports
   assert.ok((await submitFeedback({ ...forged, ip: "203.0.113.238", content: "the real reader's security report" })).id);
 });
 
-test("the authenticated moderation API enforces the pause on multipart submissions for both hosts", async t => {
+test("email moderation enforces the pause on multipart submissions for both hosts until released", async t => {
   disableFeedbackForwarding(t);
   const app = await buildApp();
-  // The engine's admin API, which a site without admin pages does not mount.
-  if (!ADMIN) registerAdmin(app);
-  const originalPassword = config.adminPassword;
-  config.adminPassword = "feedback-moderation-test-password";
   try {
     const input = { content: "confirmed multipart abuse", email: "multipart-abuse@example.com", ip: "203.0.113.239", userAgent: "Firefox" };
     const { id } = await submitFeedback(input);
-    const payload = { feedbackId: id, reason: "confirmed repeated abuse" };
-    assert.equal((await app.inject({ method: "POST", url: "/api/admin/feedback-bans", payload })).statusCode, 401);
-    const { token } = await passwordLogin(config.adminPassword, "/admin", "test");
-    const cookie = `${SESSION_COOKIE}=${token}`;
-    const me = await app.inject({ method: "GET", url: "/api/admin/me", headers: { cookie } });
-    const headers = { cookie, "x-csrf-token": me.json().csrf };
-    assert.equal((await app.inject({ method: "POST", url: "/api/admin/feedback-bans", headers: { cookie }, payload })).statusCode, 403);
-    assert.equal((await app.inject({ method: "POST", url: "/api/admin/feedback-bans", headers, payload })).statusCode, 204);
+    await banFeedbackEmail(id, "confirmed repeated abuse", "test");
     const form = new FormData();
     form.set("email", input.email.toUpperCase());
     form.set("content", "changing network and browser");
@@ -680,11 +641,9 @@ test("the authenticated moderation API enforces the pause on multipart submissio
       assert.equal(response.headers["cache-control"], "no-store");
     }
     assert.equal((await sql`SELECT 1 FROM feedback WHERE lower(email)=${input.email}`).length, 1);
-    const released = await app.inject({ method: "DELETE", url: `/api/admin/feedback-bans/${encodeURIComponent(feedbackEmailKey(input.email))}`, headers: { ...headers, "content-type": "application/json" }, payload: {} });
-    assert.equal(released.statusCode, 204, released.body);
+    await unbanSource(feedbackEmailKey(input.email), "test");
     assert.ok((await submitFeedback({ ...input, ip: "203.0.113.240" })).id);
   } finally {
-    config.adminPassword = originalPassword;
     await app.close();
   }
 });

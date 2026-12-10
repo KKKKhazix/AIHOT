@@ -3,7 +3,7 @@ import { closeDb, setDbSessionTimeouts } from "@aihot/backend/db";
 import { logError } from "@aihot/backend/lib/log-error";
 import { installModules } from "@aihot/backend/modules";
 import { SERVER_MODULES } from "@aihot/site/modules/server";
-import { ADMIN, DEPLOYMENT } from "@aihot/site";
+import { DEPLOYMENT } from "@aihot/site";
 import { startHeartbeat } from "@aihot/backend/operations/heartbeat";
 import { startWorkerWatchdog } from "@aihot/backend/operations/watch";
 import { closeSearchIndex } from "@aihot/backend/publication/search-index";
@@ -17,10 +17,6 @@ assertProductionSecrets([
   ["auth", "IMG_PROXY_SIGN_SECRET"],
   ...DEPLOYMENT.requiredSecrets,
 ]);
-// A site with admin pages needs a usable password.
-if (config.environmentName === "production" && ADMIN && !(config.adminPassword && config.adminPassword.length >= 12)) {
-  throw new Error("Refusing to start in production: set ADMIN_PASSWORD (at least 12 characters)");
-}
 
 const app = await buildApp({ originCache: true });
 await app.listen({ port: config.apiPort, host: process.env.API_HOST || "127.0.0.1" });

@@ -1,27 +1,19 @@
 import { pollFor } from "./poll.ts";
-import { createHmac } from "node:crypto";
-import { config } from "@aihot/backend/config";
 import { tag } from "./setup.ts";
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
+import { ZodError } from "zod";
 import { sql, closeDb } from "@aihot/backend/db";
 import { createSource, updateSource } from "@aihot/backend/admin/sources";
 import { overrideFields, rerun, setSeoIndexed, setVisibility } from "@aihot/backend/admin/content";
 import { upsertMaterial } from "@aihot/backend/content/materials";
 import { publishArticle } from "@aihot/backend/publication/publish";
 import { getBoss, stopBoss } from "@aihot/backend/jobs/queue";
-import { sha256 } from "@aihot/backend/lib/ids";
-import { ADMIN } from "@aihot/site";
-import { buildApp } from "../apps/api/src/app.ts";
-import { registerAdmin } from "../apps/api/src/routes/admin.ts";
 
 const T = tag();
 const sourceId = `admin-${T}`;
 await sql`INSERT INTO sources (id, name, kind, tier) VALUES (${sourceId}, 'Admin review', 'rss', 'T1')`;
-const app = await buildApp();
-// The engine's admin API, which a site without admin pages does not mount.
-if (!ADMIN) registerAdmin(app);
-after(async () => { await app.close(); await stopBoss(); await closeDb(); });
+after(async () => { await stopBoss(); await closeDb(); });
 
 async function article() {
   return (await upsertMaterial({ sourceId, url: `https://example.com/${tag()}`, title: "审查材料", bodyText: "正文", bodyStatus: "ok", via: "fetch", publishedAt: new Date(Date.now() - 60_000) })).articleId;
@@ -141,19 +133,11 @@ test("a rejected SEO correction leaves both the decision and public indexing unc
   assert.equal(excluded!.indexable, false);
 });
 
-test("bad admin input is a client error and never starts processing", async () => {
-  const token = `admin-session-${T}`;
-  const [user] = await sql`INSERT INTO admin_users (display_name) VALUES ('Review') RETURNING id`;
-  config.adminPassword = "admin-corrections-test-password";
-  const binding = createHmac("sha256", process.env.SESSION_SECRET!).update(JSON.stringify(["admin-session-v1", "password", config.adminPassword])).digest("hex");
-  await sql`INSERT INTO admin_sessions (id_hash, user_id, csrf_token, expires_at, auth_method, auth_binding) VALUES (${sha256(token)}, ${user!.id}, 'review-csrf', now() + interval '1 hour', 'password', ${binding})`;
-  const headers = { cookie: `aihot_admin=${token}`, "x-csrf-token": "review-csrf", "idempotency-key": `invalid-${T}` };
-  const source = await app.inject({ method: "POST", url: "/api/admin/sources", headers, payload: { id: "bad" } });
-  assert.equal(source.statusCode, 400);
+test("bad admin input is rejected before changing state or starting processing", async () => {
+  await assert.rejects(createSource({ id: "bad" }, "test"), ZodError);
   const id = await article();
   await sql`UPDATE articles SET processing_state = 'analyzed' WHERE id = ${id}`;
-  const response = await app.inject({ method: "POST", url: `/api/admin/content/${id}/rerun`, headers, payload: { step: "typo" } });
-  assert.equal(response.statusCode, 400);
+  await assert.rejects(rerun(id, "typo" as never, `invalid-${T}`, "test"), ZodError);
   const [state] = await sql`SELECT processing_state FROM articles WHERE id = ${id}`;
   assert.equal(state!.processing_state, "analyzed");
 });

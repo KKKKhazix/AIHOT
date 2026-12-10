@@ -107,7 +107,7 @@ export async function pruneDerivedCache(
   return removed;
 }
 
-export async function pruneOperationalData(now: Date) {
+export async function dailyRetention(now = new Date()) {
   // The modules' periods first (their aggregates before their deletions, as the engine's).
   const modules: Record<string, unknown> = {};
   for (const m of serverModules()) if (m.retention) Object.assign(modules, await m.retention(now));

@@ -134,7 +134,7 @@ test("backend directories keep decoupled boundaries and shutdownSignal has one s
 
 // Public routes read through the public read faces; the rest are the reader's own writes (feedback) and
 // the image proxy. Admin and ingest routes may call any backend use case.
-const PRIVATE_ROUTES = new Set(["admin.ts", "admin-auth.ts", "ingest.ts"]);
+const PRIVATE_ROUTES = new Set(["admin-auth.ts", "ingest.ts"]);
 const PUBLIC_READS = [
   /^publication\//, /^site\//, /^lib\//, /^config\.ts$/, /^operations\/feedback\.ts$/, /^media\//, /^jobs\/queue\.ts$/, /^modules\.ts$/,
 ];
@@ -274,8 +274,11 @@ test("every table and column is used by the code that reads and writes the datab
   const files = [...["packages/backend/src", "apps/api/src", "apps/worker/src"].flatMap((dir) => sources(dir)), ...modules()].map(({ text }) => words(text));
   const columns = await sql<{ table_name: string; column_name: string }[]>`
     SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name <> 'schema_migrations'`;
+  // Engine web admin sessions are retired; a following release drops these tables after old processes stop.
+  const pendingRemovalTables = new Set(["admin_users", "admin_sessions"]);
   const unused = new Set<string>();
   for (const { table_name: table, column_name: column } of columns) {
+    if (pendingRemovalTables.has(table)) continue;
     const users = files.filter((names) => names.has(table));
     if (users.length === 0) unused.add(`table ${table}`);
     // created_at is the row's own timestamp, kept on every table for operations (service_prices uses updated_at instead).
@@ -552,7 +555,6 @@ test("public web loaders use loadOr404, meta titles use titled/pageMeta, and tou
     "apps/web/app/lib/api.server.ts", // definition itself
     "apps/web/app/features/item/page.server.ts", // optional followups probe (.catch(() => null))
     "apps/web/app/routes/about.tsx", // optional contact/stats probes
-    "apps/web/app/routes/admin-login.tsx", // login options probe
     "apps/web/app/routes/agent.tsx", // optional health badge probe
   ]);
   const bareApiGet = [...sources("apps/web/app", /\.tsx?$/), ...moduleWeb(/\.tsx?$/)]
@@ -585,7 +587,7 @@ test("public web loaders use loadOr404, meta titles use titled/pageMeta, and tou
     MODULES.flatMap((m) => (m.pages ?? []).flatMap((p) => ("layout" in p ? p.pages : [p])).filter((p) => p.admin).map((p) => `modules/${m.name}/${p.file}`)),
   );
   const nonAdminRoutes = [...sources("apps/web/app/routes", /\.tsx$/), ...moduleWeb(/\.tsx$/)]
-    .filter(({ file }) => !file.startsWith("apps/web/app/routes/admin/") && file !== "apps/web/app/routes/admin-login.tsx" && !adminModuleFiles.has(file));
+    .filter(({ file }) => file !== "apps/web/app/routes/admin/module-layout.tsx" && !adminModuleFiles.has(file));
   const manualMeta = nonAdminRoutes
     .filter(({ text }) => {
       const clean = stripComments(text);

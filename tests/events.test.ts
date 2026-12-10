@@ -17,8 +17,11 @@ import { survivingStory } from "@aihot/backend/events/identity";
 import { groupArticle } from "@aihot/backend/events/group";
 import { activeEditorialIndex } from "@aihot/backend/events/index";
 import { mergeFactInto, mergeStoryInto } from "@aihot/backend/events/merge";
-import { candidateViews } from "@aihot/backend/events/recall";
+import { candidateViews, recallSelectedBackground } from "@aihot/backend/events/recall";
+import { publishDelayedUngrouped, sweepUngrouped } from "@aihot/backend/jobs/events";
 import { stopBoss } from "@aihot/backend/jobs/queue";
+import { installModules } from "@aihot/backend/modules";
+import { waitingSelectedNews } from "@aihot/backend/operations/grouping";
 import { publishArticle } from "@aihot/backend/publication/publish";
 import { loadHot, loadStoryDetail, resolveStory } from "@aihot/backend/publication/stories";
 
@@ -32,6 +35,7 @@ type Rel = "SAME_OCCURRENCE" | "SAME_STORY" | "UNRELATED" | "ROUNDUP";
 let relation: Rel = "SAME_OCCURRENCE";
 let pairRelation: Rel | null = null;
 let answerAll = false;
+let selectionValueFn: ((user: string) => boolean) | null = null;
 
 const provider = await stub(async (_hit, req) => {
   asked.open();
@@ -49,7 +53,8 @@ const provider = await stub(async (_hit, req) => {
       }),
     };
   } else if (user.includes("已公开精选参考 R")) {
-    answer = { addsValue: true, reason: "fixture news" };
+    const addsValue = selectionValueFn ? selectionValueFn(user) : true;
+    answer = { addsValue, reason: addsValue ? "fixture news" : "duplicate coverage" };
   } else if (user.includes("报道 A")) {
     answer = { a: "发布", b: "发布", relation: pairRelation ?? relation, difference: "", confidence: 0.95 };
   } else {
@@ -736,12 +741,249 @@ test("concurrent editorial reports of the same new occurrence serialize without 
   const secondId = await report("conc-second", `${sharedTopic} 官方正式开源公告`, `${sharedTopic} 完整参数与开源协议细节`);
 
   const beforeHits = provider.hits();
+  const beforeEmbedHits = embeddings.hits();
   const [r1, r2] = await Promise.all([groupArticle(firstId), groupArticle(secondId)]);
-  assert.equal(r1.verdict, "new-story");
-  assert.equal(r2.verdict, "same-fact");
+  assert.deepEqual([r1.verdict, r2.verdict].sort(), ["new-story", "same-fact"]);
   assert.equal(r1.storyId, r2.storyId);
   assert.equal(r1.factId, r2.factId);
   assert.equal(provider.hits(), beforeHits, "deterministic CG-UF merges identical concurrent launch reports at ¥0 LLM cost");
+  assert.equal(embeddings.hits() - beforeEmbedHits, 1, "single-flight embedding dedup purchases identical concurrent text once");
+});
+
+test("unrelated editorial reports execute remote I/O concurrently while another report waits on LLM HTTP, and land at revision 1 via single publish", async () => {
+  const grayText = randomText();
+  await storyWithRoot(grayText, "par-gray-root", { ageHours: 80 });
+  const grayQuery = await report("par-gray-q", grayText, grayText);
+
+  const makeUnpublished = async (suffix: string, title: string, summary: string) => {
+    const { articleId } = await upsertMaterial({
+      sourceId: SOURCE, url: `https://example.com/events-${T}-${suffix}`, title, bodyText: summary, bodyStatus: "ok", via: "fetch", publishedAt: new Date(Date.now() - 60_000),
+    });
+    await sql`INSERT INTO analyses (article_id, input_revision, origin, relevance, category, title_zh, summary_zh, score, selected, output)
+              VALUES (${articleId}, 1, 'rule', 'pass', 'ai-models', ${title}, ${summary}, 80, false, ${sql.json({ fact: { title, subject: "测试", action: "发布", object: "模型" } })})`;
+    return articleId;
+  };
+  const a = await makeUnpublished("par-a", `${randomText()} 量子芯片低温封装工艺突破`, "独立硬件研究团队公布新型量子芯片封装技术");
+  const b = await makeUnpublished("par-b", `${randomText()} 农业无人机自主避障导航系统`, "农田植保无人机发布新一代多光谱自主避障算法");
+
+  assert.equal((await sql`SELECT 1 FROM publications WHERE article_id IN (${a}, ${b})`).length, 0);
+
+  // Hold the gray-zone LLM call open for `grayQuery`, then prove `a` and `b` run and commit concurrently
+  // without ever blocking behind `grayQuery`'s remote HTTP call.
+  hold = gate();
+  asked = gate();
+  const grayPending = groupArticle(grayQuery);
+  await Promise.race([asked.promise, grayPending.then(() => assert.fail("expected gray LLM call"))]);
+  let rGray: Awaited<ReturnType<typeof groupArticle>>;
+  try {
+    const [ra, rb] = await Promise.all([groupArticle(a), groupArticle(b)]);
+    assert.equal(ra.verdict, "new-story");
+    assert.equal(rb.verdict, "new-story");
+    assert.notEqual(ra.factId, rb.factId);
+    assert.notEqual(ra.storyId, rb.storyId);
+    const pubs = await sql<{ article_id: string; revision: number; fact_id: number }[]>`
+      SELECT article_id, revision, fact_id FROM publications WHERE article_id IN (${a}, ${b}) ORDER BY article_id`;
+    assert.equal(pubs.length, 2);
+    for (const p of pubs) {
+      assert.equal(p.revision, 1, "brand-new grouped report lands at revision 1 via single publish");
+      assert.ok(p.fact_id !== null);
+    }
+  } finally {
+    hold.open();
+  }
+  rGray = await grayPending;
+  assert.ok(rGray.factId !== undefined && rGray.storyId !== undefined);
+});
+
+test("recallSelectedBackground serves 60d selected coverage via ActiveEditorialIndex and evicts withdrawals", async () => {
+  hold = gate();
+  hold.open();
+  const topic = `${randomText()} 内存精选池召回验证`;
+  const { articleId: selId } = await upsertMaterial({
+    sourceId: SOURCE, url: `https://example.com/events-${T}-sel-mem`, title: `${topic} 官方发布`, bodyText: "详细技术报告正文内容", bodyStatus: "ok", via: "fetch", publishedAt: new Date(Date.now() - 60_000),
+  });
+  await sql`INSERT INTO analyses (article_id, input_revision, origin, relevance, category, title_zh, summary_zh, score, selected, output)
+            VALUES (${selId}, 1, 'rule', 'pass', 'ai-models', ${`${topic} 官方发布`}, ${`${topic} 关键进展`}, 92, true, ${sql.json({ fact: { title: `${topic} 官方发布`, subject: "机构", action: "发布", object: "方案" } })})`;
+  const grouped = await groupArticle(selId);
+  assert.equal(grouped.verdict, "new-story");
+  assert.ok(activeEditorialIndex.getSelectedEntry(selId), "newly committed selected report is cached in RAM immediately");
+
+  const hits = await recallSelectedBackground(`${T}-probe`, `${topic} 官方发布\n${topic} 关键进展`, 0.72);
+  assert.ok(hits.some((h) => h.articleId === selId), "recallSelectedBackground hits the in-memory selected entry");
+
+  await sql`UPDATE publications SET visibility = 'withdrawn', updated_at = now() WHERE article_id = ${selId}`;
+  const afterWithdraw = await recallSelectedBackground(`${T}-probe`, `${topic} 官方发布\n${topic} 关键进展`, 0.72);
+  assert.ok(!afterWithdraw.some((h) => h.articleId === selId), "withdrawn report leaves recallSelectedBackground immediately");
+});
+
+test("recallSelectedBackground treats visible_after IS NULL as unreleased and never permanently evicts future-scheduled cards", async () => {
+  hold = gate();
+  hold.open();
+  const baseMs = Date.now();
+  const futureRelease = new Date(baseMs + 10 * 60_000);
+  const nullTopic = `${randomText()} 空释放时间精选卡`;
+  const futureTopic = `${randomText()} 未来定时释放精选卡`;
+
+  const makeSelected = async (suffix: string, topic: string, visibleAfter: Date | null) => {
+    const { articleId } = await upsertMaterial({
+      sourceId: SOURCE, url: `https://example.com/events-${T}-${suffix}`, title: `${topic} 公告`, bodyText: `${topic} 正文`, bodyStatus: "ok", via: "fetch", publishedAt: new Date(baseMs - 60_000),
+    });
+    await sql`INSERT INTO analyses (article_id, input_revision, origin, relevance, category, title_zh, summary_zh, score, selected, output)
+              VALUES (${articleId}, 1, 'rule', 'pass', 'ai-models', ${`${topic} 公告`}, ${`${topic} 摘要`}, 92, true, ${sql.json({ fact: { title: `${topic} 公告` } })})`;
+    await sql`INSERT INTO publications (article_id, source_id, channel, url, title, summary, discovered_at, timeline_at, sort_at, visible_after, selected, seat, eligible, visibility)
+              VALUES (${articleId}, ${SOURCE}, 'news', ${`https://example.com/events-${T}-${suffix}`}, ${`${topic} 公告`}, ${`${topic} 摘要`},
+                      ${new Date(baseMs - 60_000)}, ${new Date(baseMs - 60_000)}, ${new Date(baseMs - 60_000)}, ${visibleAfter}, true, true, true, 'public')`;
+    return articleId;
+  };
+
+  const nullId = await makeSelected("sel-null-va", nullTopic, null);
+  const futureId = await makeSelected("sel-future-va", futureTopic, futureRelease);
+  activeEditorialIndex.clear();
+  await activeEditorialIndex.ensureLoaded(new Date(baseMs));
+
+  assert.equal(activeEditorialIndex.getSelectedEntry(nullId)?.visibleAfterMs, Number.POSITIVE_INFINITY, "NULL visible_after maps to Infinity (unreleased)");
+  assert.equal(activeEditorialIndex.getSelectedEntry(futureId)?.visibleAfterMs, futureRelease.getTime());
+
+  // Neither NULL nor future visible_after may be recalled at baseMs.
+  const beforeNull = await recallSelectedBackground(`${T}-null-q`, `${nullTopic} 公告\n${nullTopic} 摘要`, 0.72, [], 3, null, [], new Date(baseMs));
+  assert.ok(!beforeNull.some((h) => h.articleId === nullId), "NULL visible_after is never recalled");
+  const beforeFuture = await recallSelectedBackground(`${T}-fut-q`, `${futureTopic} 公告\n${futureTopic} 摘要`, 0.72, [], 3, null, [], new Date(baseMs));
+  assert.ok(!beforeFuture.some((h) => h.articleId === futureId), "future visible_after is withheld prior to release");
+
+  // Even if cached visibleAfterMs were momentarily stale, hydration must refresh it instead of evicting the card.
+  activeEditorialIndex.getSelectedEntry(futureId)!.visibleAfterMs = baseMs - 1_000;
+  const staleCheck = await recallSelectedBackground(`${T}-fut-q2`, `${futureTopic} 公告\n${futureTopic} 摘要`, 0.72, [], 3, null, [], new Date(baseMs));
+  assert.ok(!staleCheck.some((h) => h.articleId === futureId), "future card stays withheld on stale cache");
+  assert.equal(activeEditorialIndex.getSelectedEntry(futureId)?.visibleAfterMs, futureRelease.getTime(), "future card is refreshed, not evicted");
+
+  // Once wall-clock passes visible_after (with ZERO updates to publications.updated_at!), recall hits it immediately.
+  const afterRelease = await recallSelectedBackground(`${T}-fut-q3`, `${futureTopic} 公告\n${futureTopic} 摘要`, 0.72, [], 3, null, [], new Date(futureRelease.getTime() + 60_000));
+  assert.ok(afterRelease.some((h) => h.articleId === futureId), "future card activates automatically at release time without updated_at bump");
+});
+
+test("syncIfStale catches out-of-order cross-process analyses.id and facts.id commits without watermark skips", async () => {
+  hold = gate();
+  hold.open();
+  const topicA = `${randomText()} 乱序提交分析验证`;
+  const a1 = await report("ooo-an-1", `${topicA} 报道`, `${topicA} 详情`);
+  const a2 = await report("ooo-an-2", `${randomText()} 并发更高序列报道`, "无关报道");
+  const g1 = await groupArticle(a1);
+  assert.ok(activeEditorialIndex.getFact(g1.factId!));
+
+  // Simulate an out-of-order analyses.id commit: txEarly allocates a lower id, txLate commits a higher id first,
+  // syncIfStale runs and advances lastAnalysisId, THEN txEarly commits a composite analysis for a1.
+  const txEarly = await sql.reserve();
+  let committedEarlyAn = false;
+  try {
+    await txEarly`BEGIN`;
+    const [earlyAn] = await txEarly<{ id: number }[]>`
+      INSERT INTO analyses (article_id, input_revision, origin, relevance, category, title_zh, summary_zh, score, selected, output)
+      VALUES (${a1}, 2, 'rule', 'pass', 'ai-models', ${`${topicA} 汇总`}, '多主题汇总', 80, false, ${sql.json({ scope: "composite" })})
+      RETURNING id`;
+    const [lateAn] = await sql<{ id: number }[]>`
+      INSERT INTO analyses (article_id, input_revision, origin, relevance, category, title_zh, summary_zh, score, selected, output)
+      VALUES (${a2}, 2, 'rule', 'pass', 'ai-models', '另一篇', '摘要', 80, false, ${sql.json({ scope: "single" })})
+      RETURNING id`;
+    assert.ok(Number(earlyAn!.id) < Number(lateAn!.id), "early transaction holds smaller analyses.id");
+
+    // First sync advances past lateAn.id while earlyAn is still uncommitted.
+    await activeEditorialIndex.syncIfStale(true);
+    assert.ok(activeEditorialIndex.getFact(g1.factId!), "uncommitted composite analysis has not evicted fact yet");
+
+    await txEarly`COMMIT`;
+    committedEarlyAn = true;
+  } finally {
+    if (!committedEarlyAn) await txEarly`ROLLBACK`.catch(() => {});
+    txEarly.release();
+  }
+
+  // Next sync must catch the lower-ID out-of-order composite analysis and evict g1.factId!
+  await activeEditorialIndex.syncIfStale(true);
+  assert.equal(activeEditorialIndex.getFact(g1.factId!), undefined, "out-of-order lower analyses.id commit is synced via ID lookback");
+
+  // Same out-of-order proof for facts.id: txEarlyFact allocates a lower fact id, a higher fact id commits first,
+  // syncIfStale runs, THEN txEarlyFact commits — next sync must load the lower-ID fact!
+  const aEarly = await report("ooo-fact-early", `${randomText()} 低序号后提交事实`, "详情");
+  const aLate = await report("ooo-fact-late", `${randomText()} 高序号先提交事实`, "详情");
+  const txEarlyFact = await sql.reserve();
+  let committedEarlyFact = false;
+  let earlyFactId = 0;
+  try {
+    await txEarlyFact`BEGIN`;
+    const [sEarly] = await txEarlyFact<{ id: number }[]>`
+      INSERT INTO stories (public_id, title, first_report_at, latest_at, origin)
+      VALUES (${randomUUID()}, '低序号事件', now(), now(), 'model') RETURNING id`;
+    const [fEarly] = await txEarlyFact<{ id: number }[]>`
+      INSERT INTO facts (public_id, story_id, title) VALUES (${`foe-${randomUUID().slice(0, 8)}`}, ${sEarly!.id}, '低序号事实') RETURNING id`;
+    earlyFactId = Number(fEarly!.id);
+    await txEarlyFact`INSERT INTO fact_articles (fact_id, article_id, role) VALUES (${earlyFactId}, ${aEarly}, 'primary')`;
+
+    const [sLate] = await sql<{ id: number }[]>`
+      INSERT INTO stories (public_id, title, first_report_at, latest_at, origin)
+      VALUES (${randomUUID()}, '高序号事件', now(), now(), 'model') RETURNING id`;
+    const [fLate] = await sql<{ id: number }[]>`
+      INSERT INTO facts (public_id, story_id, title) VALUES (${`fol-${randomUUID().slice(0, 8)}`}, ${sLate!.id}, '高序号事实') RETURNING id`;
+    await sql`INSERT INTO fact_articles (fact_id, article_id, role) VALUES (${fLate!.id}, ${aLate}, 'primary')`;
+    assert.ok(earlyFactId < Number(fLate!.id), "early transaction holds smaller facts.id");
+
+    await activeEditorialIndex.syncIfStale(true);
+    assert.ok(activeEditorialIndex.getFact(Number(fLate!.id)), "higher committed fact is loaded");
+    assert.equal(activeEditorialIndex.getFact(earlyFactId), undefined, "uncommitted lower fact not visible yet");
+
+    await txEarlyFact`COMMIT`;
+    committedEarlyFact = true;
+  } finally {
+    if (!committedEarlyFact) await txEarlyFact`ROLLBACK`.catch(() => {});
+    txEarlyFact.release();
+  }
+
+  await activeEditorialIndex.syncIfStale(true);
+  assert.ok(activeEditorialIndex.getFact(earlyFactId), "out-of-order lower facts.id commit is loaded via ID lookback");
+});
+
+test("sweepUngrouped and publishDelayedUngrouped fallback-publish waiting editorial reports preserving analysis.created_at", async () => {
+  const title = `${randomText()} 积压兜底发布验证`;
+  const analysisCreatedAt = new Date(Date.now() - 8 * 60_000);
+  const { articleId } = await upsertMaterial({
+    sourceId: SOURCE, url: `https://example.com/events-${T}-fallback-pub`, title, bodyText: "积压文章正文", bodyStatus: "ok", via: "fetch", publishedAt: new Date(Date.now() - 10 * 60_000),
+  });
+  await sql`UPDATE articles SET processing_state = 'analyzed', created_at = now() - interval '10 minutes', updated_at = now() - interval '10 minutes' WHERE id = ${articleId}`;
+  await sql`UPDATE article_revisions SET created_at = now() - interval '10 minutes' WHERE article_id = ${articleId}`;
+  await sql`INSERT INTO analyses (article_id, input_revision, origin, relevance, category, title_zh, summary_zh, score, selected, output, created_at)
+            VALUES (${articleId}, 1, 'rule', 'pass', 'ai-models', ${title}, '摘要', 90, true, ${sql.json({ fact: { title } })}, ${analysisCreatedAt})`;
+  assert.equal((await sql`SELECT 1 FROM publications WHERE article_id = ${articleId}`).length, 0);
+  // Even BEFORE fallback publish creates a publications row, waitingSelectedNews() must see the candidate with analysis.created_at!
+  const waitingBefore = await waitingSelectedNews();
+  const pendingItem = waitingBefore.find((w) => w.articleId === articleId);
+  assert.ok(pendingItem, "waitingSelectedNews sees analyzed unpublished selection candidate immediately");
+  assert.equal(pendingItem!.since.getTime(), analysisCreatedAt.getTime(), "waitingSelectedNews uses analysis.created_at prior to fallback publish");
+  const published = await publishDelayedUngrouped(2);
+  assert.ok(published >= 1);
+  const [pub] = await sql<{ selected: boolean; selection_candidate: boolean; eligible: boolean; selected_ready_at: Date | null }[]>`
+    SELECT selected, selection_candidate, eligible, selected_ready_at FROM publications WHERE article_id = ${articleId}`;
+  assert.deepEqual({ selected: pub!.selected, selection_candidate: pub!.selection_candidate, eligible: pub!.eligible }, { selected: false, selection_candidate: true, eligible: true });
+  assert.ok(pub!.selected_ready_at, "fallback publish stamps selected_ready_at");
+  assert.equal(pub!.selected_ready_at!.getTime(), analysisCreatedAt.getTime(), "selected_ready_at preserves original analysis.created_at instead of resetting alert clock");
+
+  // Also ensure sweepUngrouped invokes the 2-minute fallback publish.
+  const title2 = `${randomText()} 巡检兜底发布验证`;
+  const { articleId: id2 } = await upsertMaterial({
+    sourceId: SOURCE, url: `https://example.com/events-${T}-fallback-pub-2`, title: title2, bodyText: "积压文章正文二", bodyStatus: "ok", via: "fetch", publishedAt: new Date(Date.now() - 5 * 60_000),
+  });
+  await sql`UPDATE articles SET processing_state = 'analyzed', created_at = now() - interval '3 minutes', updated_at = now() - interval '3 minutes' WHERE id = ${id2}`;
+  await sql`INSERT INTO analyses (article_id, input_revision, origin, relevance, category, title_zh, summary_zh, score, selected, output)
+            VALUES (${id2}, 1, 'rule', 'pass', 'ai-models', ${title2}, '摘要', 85, false, ${sql.json({ fact: { title: title2 } })})`;
+  const swept = await sweepUngrouped();
+  assert.ok(swept.published >= 1);
+});
+
+test("publications table keeps at most 8 total indexes after redundant index cleanup", async () => {
+  const indexes = await sql<{ indexname: string }[]>`
+    SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND tablename = 'publications' ORDER BY indexname`;
+  assert.ok(
+    indexes.length <= 8,
+    `expected <= 8 indexes on publications, got ${indexes.length}: ${indexes.map((i) => i.indexname).join(", ")}`,
+  );
 });
 
 test("loadHot falls back to representative publication summary when a single-source hot story has no digest", async () => {
@@ -823,4 +1065,273 @@ test("cross-process partial detach from a multi-report fact is evicted from Acti
   assert.ok(refreshed, "surviving report keeps the fact alive");
   assert.deepEqual(refreshed.repSigs.map((s) => s.id), [a], "detached report must be evicted from cached repSigs");
   assert.ok(refreshed.evidenceVersion >= prevVersion, "full fact reload must never regress evidenceVersion");
+});
+
+test("concurrent similar selection candidates serialize Plane 4 so selection_value LLM is never billed twice per article", async () => {
+  hold = gate();
+  hold.open();
+  const baseTopic = `${randomText()} 并发精选防重计费验证`;
+  const makeSel = async (suffix: string, title: string, summary: string, publishedAt: Date) => {
+    const { articleId } = await upsertMaterial({
+      sourceId: SOURCE, url: `https://example.com/events-${T}-${suffix}`, title, bodyText: `${title} 详细正文`, bodyStatus: "ok", via: "fetch", publishedAt,
+    });
+    await sql`INSERT INTO analyses (article_id, input_revision, origin, relevance, category, title_zh, summary_zh, score, selected, output)
+              VALUES (${articleId}, 1, 'rule', 'pass', 'ai-models', ${title}, ${summary}, 92, true, ${sql.json({ scope: "single", fact: { title, subject: "实验室", action: "发布", object: title } })})`;
+    return articleId;
+  };
+
+  // Seed an existing selected card, then age it 80h so both incoming candidates hit selection_value LLM without auto-merging into seed.
+  const seedId = await makeSel("p4-seed", `${baseTopic} 首批技术发布`, `${baseTopic} 开源架构细节`, new Date(Date.now() - 60_000));
+  const seedRes = await groupArticle(seedId);
+  assert.equal(seedRes.verdict, "new-story");
+  await ageRoot(seedId, 80);
+
+  const candA = await makeSel("p4-a", `${baseTopic} 模型 v1.0 正式上线`, `${baseTopic} 首批开源权重与评测`, new Date(Date.now() - 120_000));
+  const candB = await makeSel("p4-b", `${baseTopic} 模型 v2.0 正式上线`, `${baseTopic} 首批开源权重与评测`, new Date(Date.now() - 60_000));
+
+  const prevRel = relation;
+  relation = "UNRELATED";
+  try {
+    await Promise.all([groupArticle(candA), groupArticle(candB)]);
+    const receipts = await sql<{ subject: string; n: number }[]>`
+      SELECT subject, count(*)::int AS n FROM receipts
+      WHERE purpose = 'selection_value' AND subject IN (${`article:${candA}`}, ${`article:${candB}`})
+      GROUP BY subject`;
+    for (const row of receipts) {
+      assert.equal(row.n, 1, `${row.subject} must pay selection_value at most once (got ${row.n})`);
+    }
+    assert.equal(receipts.length, 2, "both distinct candidates evaluated selection_value once each");
+  } finally {
+    relation = prevRel;
+  }
+});
+
+test("rejected ordinary selection candidate is never overturned by a concurrent independent selected source on the same fact", async () => {
+  hold = gate();
+  hold.open();
+  const indepSource = `test-indep-${T}`;
+  await sql`INSERT INTO sources (id, name, kind, tier, participation_mode, next_fetch_at)
+            VALUES (${indepSource}, 'Indep Column', 'mp_account', 'T1_5', 'editorial', '2100-01-01')
+            ON CONFLICT (id) DO NOTHING`;
+  installModules([{ name: "test-indep-plane4", independentSelectedSources: [indepSource] }]);
+  const prevSel = selectionValueFn;
+  const prevRel = relation;
+  try {
+    const topic = `${randomText()} 独立信源不改判普通重复候选`;
+    const makeSel = async (sourceId: string, suffix: string, title: string, summary: string, publishedAt: Date) => {
+      const { articleId } = await upsertMaterial({
+        sourceId, url: `https://example.com/events-${T}-${suffix}`, title, bodyText: `${title} 完整正文`, bodyStatus: "ok", via: "fetch", publishedAt,
+      });
+      await sql`INSERT INTO analyses (article_id, input_revision, origin, relevance, category, title_zh, summary_zh, score, selected, output)
+                VALUES (${articleId}, 1, 'rule', 'pass', 'ai-models', ${title}, ${summary}, 92, true, ${sql.json({ scope: "single", fact: { title, subject: "团队", action: "发布", object: title } })})`;
+      return articleId;
+    };
+
+    // An earlier ordinary selected card covers the same topic (different fact / 80h older) so selection_value rejects ordinary duplicate.
+    const earlierOrd = await makeSel(SOURCE, "indep-earlier", `${topic} 首发官方报道`, `${topic} 关键信息`, new Date(Date.now() - 80 * 3_600_000));
+    await groupArticle(earlierOrd);
+    await ageRoot(earlierOrd, 80);
+
+    // Now an independent source article AND an ordinary duplicate report arrive concurrently for the same fresh occurrence.
+    const indepId = await makeSel(indepSource, "indep-col", `${topic} 独立专栏深度解读`, `${topic} 关键信息与完整解读`, new Date(Date.now() - 60_000));
+    const ordDupId = await makeSel(SOURCE, "indep-ord-dup", `${topic} 独立专栏深度解读`, `${topic} 关键信息与完整解读`, new Date(Date.now() - 60_000));
+
+    relation = "UNRELATED";
+    selectionValueFn = (user) => user.includes("Indep Column");
+    const [rIndep, rOrd] = await Promise.all([groupArticle(indepId), groupArticle(ordDupId)]);
+    assert.equal(rIndep.factId, rOrd.factId, "both land on the same fact");
+    const [pubIndep] = await sql<{ selected: boolean }[]>`SELECT selected FROM publications WHERE article_id = ${indepId}`;
+    const [pubOrd] = await sql<{ selected: boolean }[]>`SELECT selected FROM publications WHERE article_id = ${ordDupId}`;
+    assert.equal(pubIndep!.selected, true, "independent source enters 精选");
+    assert.equal(pubOrd!.selected, false, "ordinary duplicate rejected by selection_value must NEVER be overturned by concurrent independent source");
+
+    // Ordinary duplicate arriving AFTER independent source holds the only selected card on that fact also stays rejected.
+    const ordDup2 = await makeSel(SOURCE, "indep-ord-dup2", `${topic} 独立专栏深度解读`, `${topic} 关键信息与完整解读`, new Date(Date.now() - 50_000));
+    const rOrd2 = await groupArticle(ordDup2);
+    assert.equal(rOrd2.factId, rIndep.factId);
+    const [pub2] = await sql<{ selected: boolean }[]>`SELECT selected FROM publications WHERE article_id = ${ordDup2}`;
+    assert.equal(pub2!.selected, false, "independent selected card on fact must NEVER trigger ordinary factHasCard bypass");
+  } finally {
+    selectionValueFn = prevSel;
+    relation = prevRel;
+    installModules([]);
+  }
+});
+
+test("concurrent reports with conflicting model versions targeting a versionless seed fact never merge into the same fact", async () => {
+  hold = gate();
+  hold.open();
+  const anchor = randomText();
+  const seedTitle = `${anchor} 实验室正式发布 Nova 模型`;
+  const seedId = await report("ver-seed", seedTitle, `${anchor} 新一代推理模型正式发布`, new Date(Date.now() - 60_000));
+  const seedRes = await groupArticle(seedId);
+  assert.equal(seedRes.verdict, "new-story");
+  await ageRoot(seedId, 80); // put seed in 72h..96h gray window so both concurrent queries enter GRAY_FACT concurrently
+
+  const repV1 = await report("ver-v1", `${anchor} 实验室正式发布 Nova 1.0 模型`, `${anchor} 新一代推理模型正式发布`, new Date(Date.now() - 60_000));
+  const repV2 = await report("ver-v2", `${anchor} 实验室正式发布 Nova 2.0 模型`, `${anchor} 新一代推理模型正式发布`, new Date(Date.now() - 60_000));
+
+  // Pause gray LLM until BOTH concurrent reports have queried against the still-versionless seed fact.
+  const beforeHits = provider.hits();
+  hold = gate();
+  const prevRel = relation;
+  relation = "SAME_OCCURRENCE";
+  const p1 = groupArticle(repV1);
+  const p2 = groupArticle(repV2);
+  try {
+    await pollFor(() => provider.hits() >= beforeHits + 2, "both concurrent versioned reports enter gray LLM against versionless seed");
+  } finally {
+    hold.open();
+  }
+  try {
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.notEqual(r1.factId, r2.factId, "complete-link recheck under commit lock must prevent Nova 1.0 and Nova 2.0 from merging into the same fact");
+    assert.ok(r1.factId === seedRes.factId || r2.factId === seedRes.factId, "first-committing report joins the seed fact");
+  } finally {
+    relation = prevRel;
+  }
+});
+
+test("revising a selected publication's copy invalidates stale vectors on syncSelectedDelta and on overridden commit", async () => {
+  hold = gate();
+  hold.open();
+  const oldTopic = randomText() + randomText();
+  const newTopic = randomText() + randomText();
+  const { articleId } = await upsertMaterial({
+    sourceId: SOURCE, url: `https://example.com/events-${T}-rev-vec`, title: "EN headline", bodyText: "正文", bodyStatus: "ok", via: "fetch", publishedAt: new Date(Date.now() - 60_000),
+  });
+  await sql`INSERT INTO analyses (article_id, input_revision, origin, relevance, category, title_zh, summary_zh, score, selected, output)
+            VALUES (${articleId}, 1, 'rule', 'pass', 'ai-models', ${oldTopic}, ${oldTopic}, 92, true, ${sql.json({ fact: { title: oldTopic } })})`;
+  await groupArticle(articleId);
+  assert.ok(activeEditorialIndex.getSelectedEntry(articleId)?.vec !== null, "initial commit caches matching vector");
+
+  // Simulate an operator editing title/summary in publications without regenerating embeddings.
+  await sql`UPDATE publications SET title = ${newTopic}, summary = ${newTopic}, updated_at = now() + interval '1 second' WHERE article_id = ${articleId}`;
+  await activeEditorialIndex.syncSelectedDelta();
+  const afterSync = activeEditorialIndex.getSelectedEntry(articleId);
+  assert.ok(afterSync, "revised selected card stays in memory");
+  assert.ok(afterSync!.text.includes(newTopic), "cached text updates to revised copy");
+  assert.equal(afterSync!.vec, null, "stale vector with old text_hash must be invalidated");
+
+  // Recall on the revised topic recomputes the fresh vector and hits the revised card; old topic misses it.
+  const hitNew = await recallSelectedBackground(`${T}-rev-q-new`, `${newTopic}。${newTopic}`, 0.72);
+  assert.ok(hitNew.some((h) => h.articleId === articleId), "recall recomputes vector for revised copy and hits it");
+  const hitOld = await recallSelectedBackground(`${T}-rev-q-old`, `${oldTopic}。${oldTopic}`, 0.72);
+  assert.ok(!hitOld.some((h) => h.articleId === articleId), "old stale topic no longer matches revised card");
+
+  // Editorial override present BEFORE grouping must not pair pre-override queryVec with overridden public copy.
+  const preTopic = `${randomText()} 覆盖前分析文案`;
+  const ovrTopic = `${randomText()} 覆盖后公开文案`;
+  const { articleId: ovrId } = await upsertMaterial({
+    sourceId: SOURCE, url: `https://example.com/events-${T}-ovr-vec`, title: `${preTopic} 原文`, bodyText: "正文", bodyStatus: "ok", via: "fetch", publishedAt: new Date(Date.now() - 60_000),
+  });
+  await sql`INSERT INTO analyses (article_id, input_revision, origin, relevance, category, title_zh, summary_zh, score, selected, output)
+            VALUES (${ovrId}, 1, 'rule', 'pass', 'ai-models', ${`${preTopic} 原文`}, ${`${preTopic} 摘要`}, 92, true, ${sql.json({ fact: { title: `${preTopic} 原文` } })})`;
+  await sql`INSERT INTO editorial_overrides (article_id, fields, updated_by)
+            VALUES (${ovrId}, ${sql.json({ title: `${ovrTopic} 覆盖标题` })}, 'test')`;
+  await groupArticle(ovrId);
+  const ovrEntry = activeEditorialIndex.getSelectedEntry(ovrId);
+  assert.ok(ovrEntry?.text.includes(ovrTopic), "in-memory selected entry stores final overridden public title");
+  assert.equal(ovrEntry?.vec, null, "pre-override queryVec is not paired with overridden public copy");
+});
+
+test("GRAY_FACT LLM-approved DIFF_OCC (teaser vs launch) still merges into same-fact within fact span", async () => {
+  hold = gate();
+  hold.open();
+  const sharedStem = `${randomText()}${randomText()}${randomText()} 全新多模态推理大模型核心架构与基准评测指标`;
+  const teaserTitle = `${sharedStem} 预告`;
+  const launchTitle = `${sharedStem} 正式发布`;
+  const sharedSummary = `${sharedStem} 完整技术细节与开源说明`;
+  const teaserId = await report("diffocc-teaser", teaserTitle, sharedSummary, new Date(Date.now() - 2 * 3_600_000));
+  await setScope(teaserId, "single", { title: teaserTitle, subject: "实验室", action: "预告", object: "多模态模型" });
+  const rTeaser = await groupArticle(teaserId);
+  assert.equal(rTeaser.verdict, "new-story");
+
+  const launchId = await report("diffocc-launch", launchTitle, sharedSummary, new Date(Date.now() - 60_000));
+  await setScope(launchId, "single", { title: launchTitle, subject: "实验室", action: "发布", object: "多模态模型" });
+  const prevRel = relation;
+  relation = "SAME_OCCURRENCE";
+  try {
+    const rLaunch = await groupArticle(launchId);
+    assert.equal(rLaunch.verdict, "same-fact", "Guardrail #3b: GRAY_FACT LLM-approved DIFF_OCC merges into same-fact");
+    assert.equal(rLaunch.factId, rTeaser.factId);
+  } finally {
+    relation = prevRel;
+  }
+});
+
+test("DB reloadDirty reset adding a conflicting version to a targeted fact is caught under commit lock", async () => {
+  hold = gate();
+  hold.open();
+  const anchor = randomText();
+  const seedId = await report("reset-seed", `${anchor} 实验室正式发布 Orion 模型`, `${anchor} 推理模型架构细节`, new Date(Date.now() - 60_000));
+  const seedRes = await groupArticle(seedId);
+  await ageRoot(seedId, 80);
+
+  // Incoming report with Orion 2.0 enters GRAY_FACT against the still-versionless seed fact.
+  const queryV2 = await report("reset-v2", `${anchor} 实验室正式发布 Orion 2.0 模型`, `${anchor} 推理模型架构细节`, new Date(Date.now() - 60_000));
+  const externalV1 = await report("reset-ext-v1", `${anchor} 实验室正式发布 Orion 1.0 模型`, `${anchor} 推理模型架构细节`, new Date(Date.now() - 60_000));
+
+  hold = gate();
+  asked = gate();
+  const prevRel = relation;
+  relation = "SAME_OCCURRENCE";
+  const pending = groupArticle(queryV2);
+  try {
+    await asked.promise;
+    // Simulate an out-of-band DB update + reloadDirty reset placing Orion 1.0 into seedRes.factId mid-flight.
+    await sql`INSERT INTO fact_articles (fact_id, article_id, role) VALUES (${seedRes.factId!}, ${externalV1}, 'report')`;
+    activeEditorialIndex.invalidateFact(seedRes.factId!);
+    await activeEditorialIndex.ensureLoaded();
+  } finally {
+    hold.open();
+  }
+  try {
+    const rV2 = await pending;
+    assert.notEqual(rV2.factId, seedRes.factId, "hadReset reloadDirty introducing Orion 1.0 must block Orion 2.0 from merging into seed fact");
+  } finally {
+    relation = prevRel;
+  }
+});
+
+test("author echo account suppressed by its independent source is never re-selected via factHasCard after retry", async () => {
+  hold = gate();
+  hold.open();
+  const indepSource = `test-echo-indep-${T}`;
+  const echoSource = `test-echo-x-${T}`;
+  await sql`INSERT INTO sources (id, name, kind, tier, participation_mode, next_fetch_at) VALUES
+    (${indepSource}, 'Author Column', 'mp_account', 'T1_5', 'editorial', '2100-01-01'),
+    (${echoSource}, 'Author X', 'x_search', 'T1_5', 'editorial', '2100-01-01')
+    ON CONFLICT (id) DO NOTHING`;
+  installModules([{ name: "test-echo-guard", independentSelectedSources: [indepSource], independentSelectedEchoes: { [echoSource]: indepSource } }]);
+  const prevRel = relation;
+  try {
+    const topic = `${randomText()} 作者公众号覆盖同题X帖不可被同事实普卡推翻`;
+    const makeSel = async (sourceId: string, suffix: string, title: string, summary: string, publishedAt: Date) => {
+      const { articleId } = await upsertMaterial({
+        sourceId, url: `https://example.com/events-${T}-${suffix}`, title, bodyText: `${title} 正文`, bodyStatus: "ok", via: "fetch", publishedAt,
+      });
+      await sql`INSERT INTO analyses (article_id, input_revision, origin, relevance, category, title_zh, summary_zh, score, selected, output)
+                VALUES (${articleId}, 1, 'rule', 'pass', 'ai-models', ${title}, ${summary}, 92, true, ${sql.json({ scope: "single", fact: { title, subject: "作者", action: "发布", object: title } })})`;
+      return articleId;
+    };
+
+    // Ordinary selected card holds the fact AND author's independent WeChat article covers the same news.
+    const ordId = await makeSel(SOURCE, "echo-ord", `${topic} 官方新闻`, `${topic} 详情`, new Date(Date.now() - 120_000));
+    const indepId = await makeSel(indepSource, "echo-mp", `${topic} 公众号长文`, `${topic} 详情`, new Date(Date.now() - 90_000));
+    const rOrd = await groupArticle(ordId);
+    await groupArticle(indepId);
+
+    // Author's echo X post arrives for the same fact (where ordinary card exists -> factHasCard === true!).
+    // Independent echo suppression MUST win over factHasCard!
+    relation = "SAME_OCCURRENCE";
+    const echoId = await makeSel(echoSource, "echo-x", `${topic} 微博转发`, `${topic} 详情`, new Date(Date.now() - 60_000));
+    const rEcho = await groupArticle(echoId);
+    assert.equal(rEcho.factId, rOrd.factId);
+    const [pubEcho] = await sql<{ selected: boolean }[]>`SELECT selected FROM publications WHERE article_id = ${echoId}`;
+    assert.equal(pubEcho!.selected, false, "echo post suppressed by independent source stays unselected even on a fact with an ordinary card");
+  } finally {
+    relation = prevRel;
+    installModules([]);
+  }
 });

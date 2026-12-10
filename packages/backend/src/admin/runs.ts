@@ -32,9 +32,12 @@ export async function runsOverview(): Promise<Runs> {
     listHeartbeats(),
     sql<Runs["jobs"]>`
       WITH current_jobs AS (
-        -- Start with live schedules, so each indexed lookup reads one task rather than all history; a task
-        -- scheduled under several keys is still one task.
-        SELECT DISTINCT substring(name FROM 6) AS job FROM pgboss.schedule WHERE name LIKE 'cron.%'
+        -- Start with live schedules (in-process worker registry plus legacy pg-boss rows during blue-green deploy),
+        -- so each indexed lookup reads one task rather than all history.
+        SELECT j.job FROM settings s, jsonb_object_keys(s.value) AS j(job)
+        WHERE s.key = 'worker.schedules'
+        UNION
+        SELECT substring(name FROM 6) AS job FROM pgboss.schedule WHERE name LIKE 'cron.%'
       )
       SELECT current_jobs.job, latest.*, counts.failed_24h, counts.runs_24h
       FROM current_jobs

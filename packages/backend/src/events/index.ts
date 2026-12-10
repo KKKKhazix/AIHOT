@@ -6,9 +6,10 @@ import {
 } from "@aihot/contracts/grouping";
 import { sql } from "../db.ts";
 import { quotedTweetId } from "../content/posts.ts";
+import { sha256 } from "../lib/ids.ts";
 import { EMBEDDING_DIMS, EMBEDDING_MODEL, embeddingsAvailable, ensureInt8Embeddings } from "../providers/embeddings.ts";
 import { failureKind } from "../providers/receipts.ts";
-import { latestCompositeCondition } from "../publication/scope.ts";
+import { isCompositeAnalysis } from "../publication/scope.ts";
 import { reportText } from "./relate.ts";
 import { bilingualSim, extractSignature, idfPrior, type CanonicalSignature } from "./signature.ts";
 import { factCosine, pickStoryCore, THRESHOLDS, type IndexedFact } from "./graph.ts";
@@ -33,6 +34,46 @@ const SYNC_INTERVAL_MS = 60_000;
 const SLOT_DF_CAP = 80;
 const MAX_REP_SIGS = 8;
 const MAX_REP_VECS = 5;
+const MAX_MUTATION_LOG = 256;
+/** PK ID lookback window for incremental sync so concurrent out-of-order sequence commits are never skipped. */
+const ID_LOOKBACK = 200;
+/** Timestamp overlap (> 60s idle_in_transaction_session_timeout) so slow committing transactions are never missed. */
+const CURSOR_OVERLAP_MS = 65_000;
+
+export interface SelectedBackgroundEntry {
+  articleId: string;
+  factId: number | null;
+  sourceId: string;
+  discoveredAtMs: number;
+  visibleAfterMs: number;
+  text: string;
+  vec: Int8Vector | null;
+}
+
+export interface IndexMutation {
+  version: number;
+  kind: "fact" | "selected" | "reset";
+  factId?: number;
+  storyId?: number;
+  articleId?: string;
+}
+
+interface SelectedDbRow {
+  article_id: string;
+  visibility?: string;
+  selected?: boolean;
+  fact_id: number | null;
+  source_id: string;
+  discovered_at: Date;
+  visible_after: Date | null;
+  title: string;
+  summary: string | null;
+  orig_title: string;
+  updated_at: Date;
+  text_hash: string | null;
+  vec_i8: Buffer | null;
+  legacy_vec: Buffer | null;
+}
 
 // For zero-cost cold start on existing 1024d text-embedding-v4 rows:
 // Matryoshka prefix slicing reuses the first EMBEDDING_DIMS floats when EMBEDDING_MODEL is
@@ -100,8 +141,12 @@ export class ActiveEditorialIndex {
   private readonly facts = new Map<number, IndexedFact>();
   private readonly factSources = new Map<number, Set<string>>();
   private readonly factMembers = new Map<number, Set<string>>();
+  /** Raw fact_articles (primary/report) row counts per cached fact: detects cross-process SQL detaches without touching analyses. */
+  private readonly factRawCounts = new Map<number, number>();
   /** Representative embedding texts for facts that entered the DB without precomputed embeddings. */
   private readonly missingVecCandidates = new Map<number, { articleId: string; text: string }>();
+  /** Compact 60d selected publications pool (~1.5k rows, <1 MiB) serving recallSelectedBackground in RAM. */
+  private readonly selectedEntries = new Map<string, SelectedBackgroundEntry>();
   private readonly storyFacts = new Map<number, Set<number>>();
   private readonly storyCores = new Map<number, IndexedFact>();
   private readonly slotInv = new Map<string, Set<number>>();
@@ -123,6 +168,14 @@ export class ActiveEditorialIndex {
   private reloadingDirty: Promise<void> | null = null;
   private lastSyncWallMs = 0;
   private lastCursor: Date = new Date(0);
+  private lastSelectedCursor: Date = new Date(0);
+  private lastFactId = 0;
+  private lastAnalysisId = 0;
+  /** Bounded IDs/timestamps already processed within lookback windows to avoid redundant reloads. */
+  private readonly seenAnalysisIds = new Set<number>();
+  private readonly seenPubUpdates = new Map<string, number>();
+  private _mutationVersion = 0;
+  private readonly mutationLog: IndexMutation[] = [];
 
   get size(): number {
     return this.facts.size;
@@ -130,6 +183,127 @@ export class ActiveEditorialIndex {
 
   get storyCount(): number {
     return this.storyCores.size;
+  }
+
+  get selectedCount(): number {
+    return this.selectedEntries.size;
+  }
+
+  get mutationVersion(): number {
+    return this._mutationVersion;
+  }
+
+  private recordMutation(entry: Omit<IndexMutation, "version">): void {
+    this._mutationVersion += 1;
+    this.mutationLog.push({ version: this._mutationVersion, ...entry });
+    if (this.mutationLog.length > MAX_MUTATION_LOG) {
+      this.mutationLog.splice(0, this.mutationLog.length - MAX_MUTATION_LOG);
+    }
+  }
+
+  /** Summarizes in-memory fact/story/selected changes strictly after `sinceVersion` for concurrent commit verification. */
+  mutationsSince(sinceVersion: number): {
+    overflow: boolean;
+    hadReset: boolean;
+    factIds: Set<number>;
+    storyIds: Set<number>;
+    selectedArticleIds: Set<string>;
+  } {
+    const factIds = new Set<number>();
+    const storyIds = new Set<number>();
+    const selectedArticleIds = new Set<string>();
+    if (sinceVersion >= this._mutationVersion) {
+      return { overflow: false, hadReset: false, factIds, storyIds, selectedArticleIds };
+    }
+    if (this.mutationLog.length === 0 || sinceVersion < this.mutationLog[0]!.version - 1) {
+      return { overflow: true, hadReset: true, factIds, storyIds, selectedArticleIds };
+    }
+    let hadReset = false;
+    for (const m of this.mutationLog) {
+      if (m.version <= sinceVersion) continue;
+      if (m.kind === "reset") {
+        hadReset = true;
+      } else if (m.kind === "fact") {
+        if (m.factId !== undefined) factIds.add(m.factId);
+        if (m.storyId !== undefined) storyIds.add(m.storyId);
+      } else if (m.kind === "selected" && m.articleId !== undefined) {
+        selectedArticleIds.add(m.articleId);
+      }
+    }
+    return { overflow: false, hadReset, factIds, storyIds, selectedArticleIds };
+  }
+
+  getSelectedEntries(): IterableIterator<SelectedBackgroundEntry> {
+    return this.selectedEntries.values();
+  }
+
+  getSelectedEntry(articleId: string): SelectedBackgroundEntry | undefined {
+    return this.selectedEntries.get(articleId);
+  }
+
+  upsertSelectedEntry(entry: SelectedBackgroundEntry, trackMutation = true): void {
+    this.selectedEntries.set(entry.articleId, entry);
+    if (trackMutation) this.recordMutation({ kind: "selected", articleId: entry.articleId });
+  }
+
+  removeSelectedEntry(articleId: string, trackMutation = true): void {
+    if (this.selectedEntries.delete(articleId) && trackMutation) {
+      this.recordMutation({ kind: "selected", articleId });
+    }
+  }
+
+  private ingestSelectedRow(row: SelectedDbRow, cutoffMs: number, trackMutation: boolean): void {
+    const discoveredAtMs = row.discovered_at.getTime();
+    if (row.visibility !== undefined && (row.visibility !== "public" || !row.selected || discoveredAtMs <= cutoffMs)) {
+      this.removeSelectedEntry(row.article_id, trackMutation);
+      return;
+    }
+    const existing = this.selectedEntries.get(row.article_id);
+    const text = reportText(row.title, row.summary, row.orig_title);
+    // Validate embedding text_hash against the current public title/summary (matching storedInt8Vectors),
+    // so an editorial revision never pairs stale vectors with revised public copy.
+    const decoded = row.text_hash === sha256(text) ? decodeRowVector(row.vec_i8, row.legacy_vec) : null;
+    const entry: SelectedBackgroundEntry = {
+      articleId: row.article_id,
+      factId: row.fact_id === null ? null : Number(row.fact_id),
+      sourceId: row.source_id,
+      discoveredAtMs,
+      // SQL `selectedCondition(now)` treats `visible_after IS NULL` as unreleased (`NULL <= now` is FALSE).
+      visibleAfterMs: row.visible_after ? row.visible_after.getTime() : Number.POSITIVE_INFINITY,
+      text,
+      vec: decoded ?? (existing && existing.text === text ? existing.vec : null),
+    };
+    this.upsertSelectedEntry(entry, trackMutation);
+  }
+
+  /**
+   * Incremental <0.2ms sync of the 60d in-memory selected pool via `publications_updated_idx`.
+   * Captures DB clock BEFORE querying so concurrent commits are never skipped past `lastSelectedCursor`.
+   */
+  async syncSelectedDelta(now = new Date()): Promise<void> {
+    if (!this.loaded) return;
+    const cutoffMs = now.getTime() - INDEX_WINDOW_DAYS * 86_400_000;
+    const [clock] = await sql<{ db_now: Date }[]>`SELECT now() AS db_now`;
+    const nextCursor = clock?.db_now ?? now;
+    const since = new Date(this.lastSelectedCursor.getTime() - CURSOR_OVERLAP_MS);
+    const rows = await sql<SelectedDbRow[]>`
+      SELECT p.article_id, p.visibility, p.selected, p.fact_id, p.source_id, p.discovered_at, p.visible_after,
+             p.title, p.summary, a.title AS orig_title, p.updated_at, e.text_hash,
+             CASE WHEN cardinality(e.vector) = 0 THEN e.vec_i8 ELSE NULL END AS vec_i8,
+             CASE WHEN cardinality(e.vector) > 0 OR e.vec_i8 IS NULL THEN array_send(e.vector) ELSE NULL END AS legacy_vec
+      FROM publications p
+      JOIN articles a ON a.id = p.article_id
+      LEFT JOIN embeddings e ON e.kind = 'article' AND e.ref_id = p.article_id AND e.model = ${EMBEDDING_MODEL}
+      WHERE p.updated_at >= ${since}
+      ORDER BY p.updated_at, p.article_id`;
+    for (const row of rows) {
+      this.ingestSelectedRow(row, cutoffMs, false);
+    }
+    if (nextCursor > this.lastSelectedCursor) this.lastSelectedCursor = nextCursor;
+    // Evict entries that aged past the 60d reading window.
+    for (const [id, entry] of this.selectedEntries) {
+      if (entry.discoveredAtMs <= cutoffMs) this.selectedEntries.delete(id);
+    }
   }
 
   /**
@@ -157,41 +331,81 @@ export class ActiveEditorialIndex {
       this.dirtyStories.clear();
       const now = refNow ?? new Date();
       const cutoff = new Date(now.getTime() - INDEX_WINDOW_DAYS * 86_400_000);
-      const rows = await sql<IndexDbRow[]>`
-        SELECT fa.article_id, fa.fact_id, f.story_id, f.title AS fact_title,
-               a.title, coalesce(p.title, an.title_zh) AS title_zh, coalesce(p.summary, an.summary_zh) AS summary_zh,
-               a.url, a.source_id, s.name AS source_name, (s.tier = 'T1') AS first_party,
-               a.published_at, a.discovered_at, a.publication_time, a.x_post,
-               an.output->>'scope' AS scope, an.subjects, an.output->'fact' AS fact_frame,
-               coalesce(p.selected, false) AS selected,
-               CASE WHEN cardinality(e.vector) = 0 THEN e.vec_i8 ELSE NULL END AS vec_i8,
-               CASE WHEN cardinality(e.vector) > 0 OR e.vec_i8 IS NULL THEN array_send(e.vector) ELSE NULL END AS legacy_vec,
-               GREATEST(f.updated_at, a.updated_at) AS updated_at
-        FROM fact_articles fa
-        JOIN facts f ON f.id = fa.fact_id
-        JOIN stories st ON st.id = f.story_id AND st.merged_into IS NULL
-        JOIN articles a ON a.id = fa.article_id
-        JOIN sources s ON s.id = a.source_id
-        LEFT JOIN publications p ON p.article_id = a.id
-        LEFT JOIN LATERAL (
-          SELECT title_zh, summary_zh, subjects, output FROM analyses x
-          WHERE x.article_id = a.id ORDER BY input_revision DESC, id DESC LIMIT 1
-        ) an ON true
-        LEFT JOIN embeddings e ON e.kind = 'article' AND e.ref_id = a.id AND e.model = ${EMBEDDING_MODEL}
-        WHERE fa.role IN ('primary', 'report')
-          AND NOT ${latestCompositeCondition(sql`a.id`)}
-          AND p.visibility IS DISTINCT FROM 'withdrawn'
-          AND GREATEST(a.discovered_at, a.created_at) > ${cutoff}
-        ORDER BY fa.fact_id, fa.article_id`;
+      // Capture baseline watermarks BEFORE the cold-load queries so concurrent commits arriving
+      // after snapshot start are never skipped on the first incremental sync.
+      const [baseline] = await sql<{ max_an: number; max_fact: number; db_now: Date }[]>`
+        SELECT coalesce((SELECT max(id) FROM analyses), 0)::bigint AS max_an,
+               coalesce((SELECT max(id) FROM facts), 0)::bigint AS max_fact,
+               now() AS db_now`;
+      const [rows, selectedRows, recentAnRows] = await Promise.all([
+        sql<IndexDbRow[]>`
+          SELECT fa.article_id, fa.fact_id, f.story_id, f.title AS fact_title,
+                 a.title, coalesce(p.title, an.title_zh) AS title_zh, coalesce(p.summary, an.summary_zh) AS summary_zh,
+                 a.url, a.source_id, s.name AS source_name, (s.tier = 'T1') AS first_party,
+                 a.published_at, a.discovered_at, a.publication_time, a.x_post,
+                 an.output->>'scope' AS scope, an.subjects, an.output->'fact' AS fact_frame,
+                 coalesce(p.selected, false) AS selected,
+                 CASE WHEN cardinality(e.vector) = 0 THEN e.vec_i8 ELSE NULL END AS vec_i8,
+                 CASE WHEN cardinality(e.vector) > 0 OR e.vec_i8 IS NULL THEN array_send(e.vector) ELSE NULL END AS legacy_vec,
+                 GREATEST(f.updated_at, a.updated_at, coalesce(p.updated_at, a.updated_at)) AS updated_at
+          FROM fact_articles fa
+          JOIN facts f ON f.id = fa.fact_id
+          JOIN stories st ON st.id = f.story_id AND st.merged_into IS NULL
+          JOIN articles a ON a.id = fa.article_id
+          JOIN sources s ON s.id = a.source_id
+          LEFT JOIN publications p ON p.article_id = a.id
+          LEFT JOIN LATERAL (
+            SELECT title_zh, summary_zh, subjects, output FROM analyses x
+            WHERE x.article_id = a.id ORDER BY input_revision DESC, id DESC LIMIT 1
+          ) an ON true
+          LEFT JOIN embeddings e ON e.kind = 'article' AND e.ref_id = a.id AND e.model = ${EMBEDDING_MODEL}
+          WHERE fa.role IN ('primary', 'report')
+            AND NOT ${isCompositeAnalysis(sql`an`)}
+            AND p.visibility IS DISTINCT FROM 'withdrawn'
+            AND GREATEST(a.discovered_at, a.created_at) > ${cutoff}
+          ORDER BY fa.fact_id, fa.article_id`,
+        sql<SelectedDbRow[]>`
+          SELECT p.article_id, p.fact_id, p.source_id, p.discovered_at, p.visible_after,
+                 p.title, p.summary, a.title AS orig_title, p.updated_at, e.text_hash,
+                 CASE WHEN cardinality(e.vector) = 0 THEN e.vec_i8 ELSE NULL END AS vec_i8,
+                 CASE WHEN cardinality(e.vector) > 0 OR e.vec_i8 IS NULL THEN array_send(e.vector) ELSE NULL END AS legacy_vec
+          FROM publications p
+          JOIN articles a ON a.id = p.article_id
+          LEFT JOIN embeddings e ON e.kind = 'article' AND e.ref_id = p.article_id AND e.model = ${EMBEDDING_MODEL}
+          WHERE p.visibility = 'public' AND p.selected
+            AND p.discovered_at > ${cutoff}`,
+        sql<{ id: number }[]>`
+          SELECT id FROM analyses WHERE id > ${Math.max(0, Number(baseline?.max_an ?? 0) - ID_LOOKBACK)}`,
+      ]);
       this.resetMemory();
-      let maxUpdated = cutoff;
+      const dbNow = baseline?.db_now ?? now;
+      this.lastAnalysisId = Number(baseline?.max_an ?? 0);
+      this.lastFactId = Number(baseline?.max_fact ?? 0);
+      for (const r of recentAnRows) {
+        const aid = Number(r.id);
+        this.seenAnalysisIds.add(aid);
+        if (aid > this.lastAnalysisId) this.lastAnalysisId = aid;
+      }
       for (const row of rows) {
-        this.ingestDbRow(row);
-        if (row.updated_at > maxUpdated) maxUpdated = row.updated_at;
+        this.ingestDbRow(row, false);
+        const fid = Number(row.fact_id);
+        if (fid > this.lastFactId) this.lastFactId = fid;
+      }
+      if (this.facts.size > 0) {
+        const rawCounts = await sql<{ fact_id: number; n: number }[]>`
+          SELECT fact_id, count(*)::int AS n FROM fact_articles
+          WHERE fact_id = ANY(${[...this.facts.keys()]}::bigint[]) AND role IN ('primary', 'report')
+          GROUP BY fact_id`;
+        for (const r of rawCounts) this.factRawCounts.set(Number(r.fact_id), Number(r.n));
+      }
+      const cutoffMs = cutoff.getTime();
+      for (const row of selectedRows) {
+        this.ingestSelectedRow(row, cutoffMs, false);
       }
       this.loaded = true;
       this.lastSyncWallMs = Date.now();
-      this.lastCursor = maxUpdated;
+      this.lastCursor = dbNow;
+      this.lastSelectedCursor = dbNow;
       this.preFilterDirty = true;
       if (this.missingVecCandidates.size > 0 && embeddingsAvailable()) {
         await this.hydrateMissingVectorsBestEffort();
@@ -237,7 +451,7 @@ export class ActiveEditorialIndex {
         ) an ON true
         LEFT JOIN embeddings e ON e.kind = 'article' AND e.ref_id = a.id AND e.model = ${EMBEDDING_MODEL}
         WHERE fa.role IN ('primary', 'report')
-          AND NOT ${latestCompositeCondition(sql`a.id`)}
+          AND NOT ${isCompositeAnalysis(sql`an`)}
           AND p.visibility IS DISTINCT FROM 'withdrawn'
           AND (
             ${factIds.length > 0 ? sql`f.id = ANY(${factIds}::bigint[])` : sql`false`}
@@ -261,9 +475,20 @@ export class ActiveEditorialIndex {
       }
       for (const fid of factIds) this.removeFactFromMemory(fid);
       for (const sid of storyIds) this.removeStoryFromMemory(sid);
+      const reloadedFactIds = new Set<number>();
       for (const row of rows) {
-        this.ingestDbRow(row);
+        this.ingestDbRow(row, false);
+        const fid = Number(row.fact_id);
+        reloadedFactIds.add(fid);
+        if (fid > this.lastFactId) this.lastFactId = fid;
         if (row.updated_at > this.lastCursor) this.lastCursor = row.updated_at;
+      }
+      if (reloadedFactIds.size > 0) {
+        const rawCounts = await sql<{ fact_id: number; n: number }[]>`
+          SELECT fact_id, count(*)::int AS n FROM fact_articles
+          WHERE fact_id = ANY(${[...reloadedFactIds]}::bigint[]) AND role IN ('primary', 'report')
+          GROUP BY fact_id`;
+        for (const r of rawCounts) this.factRawCounts.set(Number(r.fact_id), Number(r.n));
       }
       for (const [fid, prevVer] of prevVersions) {
         const reloaded = this.facts.get(fid);
@@ -271,6 +496,7 @@ export class ActiveEditorialIndex {
           reloaded.evidenceVersion = prevVer;
         }
       }
+      this.recordMutation({ kind: "reset" });
       if (this.missingVecCandidates.size > 0 && embeddingsAvailable()) {
         await this.hydrateMissingVectorsBestEffort();
       }
@@ -324,44 +550,71 @@ export class ActiveEditorialIndex {
   }
 
   /**
-   * Lightweight 60s incremental sync by updated_at cursor (or immediate when `force=true`).
-   * Evicts cross-process withdrawn/composite/detached facts and merges, then hydrates any missing vectors.
+   * Lightweight 60s incremental sync using PK/updated_at watermarks (zero correlated `analyses` subqueries
+   * and zero unindexed `GREATEST(a.updated_at, p.updated_at)` scans). Captures the DB clock BEFORE querying
+   * and uses bounded ID/timestamp lookback windows with deduplication so concurrent or out-of-order commits
+   * across processes are never permanently skipped.
    */
   async syncIfStale(force = false): Promise<void> {
     if (!this.loaded) return;
     if (!force && Date.now() - this.lastSyncWallMs < SYNC_INTERVAL_MS) return;
     this.lastSyncWallMs = Date.now();
-    const since = new Date(this.lastCursor.getTime() - 2_000);
-    const merged = await sql<{ id: number; merged_into: number }[]>`
-      SELECT id, merged_into FROM stories WHERE merged_into IS NOT NULL AND updated_at > ${since}`;
+    // Capture next cursor strictly BEFORE the delta queries run so concurrent commits after the
+    // query snapshot are always covered on the next sync.
+    const [clock] = await sql<{ db_now: Date }[]>`SELECT now() AS db_now`;
+    const nextCursor = clock?.db_now ?? new Date();
+    const since = new Date(this.lastCursor.getTime() - CURSOR_OVERLAP_MS);
+    const factFloor = Math.max(0, this.lastFactId - ID_LOOKBACK);
+    const analysisFloor = Math.max(0, this.lastAnalysisId - ID_LOOKBACK);
+    const cachedStoryIds = [...this.storyFacts.keys()];
+    const cachedFactIds = [...this.facts.keys()];
+
+    const [merged, stateRows, recentFacts, updatedPubs, recentAnalyses] = await Promise.all([
+      cachedStoryIds.length > 0
+        ? sql<{ id: number; merged_into: number }[]>`
+            SELECT id, merged_into FROM stories
+            WHERE merged_into IS NOT NULL AND (id = ANY(${cachedStoryIds}::bigint[]) OR updated_at > ${since})`
+        : sql<{ id: number; merged_into: number }[]>`
+            SELECT id, merged_into FROM stories WHERE merged_into IS NOT NULL AND updated_at > ${since}`,
+      // Lightweight PK-indexed member count & story liveness check (no analyses subquery, no publications join).
+      cachedFactIds.length > 0
+        ? sql<{ id: number; raw_count: number; story_dead: boolean; fact_touched: boolean }[]>`
+            SELECT f.id,
+                   count(fa.article_id) FILTER (WHERE fa.role IN ('primary', 'report'))::int AS raw_count,
+                   (st.id IS NULL OR st.merged_into IS NOT NULL) AS story_dead,
+                   (f.updated_at > ${this.lastCursor}) AS fact_touched
+            FROM facts f
+            LEFT JOIN stories st ON st.id = f.story_id
+            LEFT JOIN fact_articles fa ON fa.fact_id = f.id
+            WHERE f.id = ANY(${cachedFactIds}::bigint[])
+            GROUP BY f.id, st.id, st.merged_into, f.updated_at`
+        : Promise.resolve([]),
+      // Cross-process new facts with ID lookback so out-of-order BIGSERIAL commits are never skipped.
+      sql<{ id: number; updated_at: Date }[]>`SELECT id, updated_at FROM facts WHERE id > ${factFloor}`,
+      // Cross-process publication updates / withdrawals (publications_updated_idx range scan + overlap).
+      sql<{ id: number; article_id: string; updated_at: Date }[]>`
+        SELECT DISTINCT fa.fact_id AS id, p.article_id, p.updated_at
+        FROM publications p
+        JOIN fact_articles fa ON fa.article_id = p.article_id
+        WHERE p.updated_at > ${since} AND fa.role IN ('primary', 'report')`,
+      // Cross-process new analyses / composite flips (analyses_pkey range scan + ID lookback).
+      sql<{ id: number; an_id: number }[]>`
+        SELECT DISTINCT fa.fact_id AS id, an.id AS an_id
+        FROM analyses an
+        JOIN fact_articles fa ON fa.article_id = an.article_id
+        WHERE an.id > ${analysisFloor} AND fa.role IN ('primary', 'report')`,
+    ]);
+
     for (const row of merged) this.mergeStory(Number(row.id), Number(row.merged_into));
 
-    // Reconcile cached facts against live DB member counts: evicts empty/merged facts and triggers full
-    // reloadDirty() on any fact whose live report count changed (covers cross-process detach/move/archive/withdraw
-    // without requiring callers to acquire locks on `facts`).
-    if (this.facts.size > 0) {
-      const cachedFactIds = [...this.facts.keys()];
-      const stateRows = await sql<{ id: number; live_count: number; story_dead: boolean }[]>`
-        SELECT f.id,
-               count(fa.article_id) FILTER (
-                 WHERE fa.role IN ('primary', 'report')
-                   AND NOT ${latestCompositeCondition(sql`fa.article_id`)}
-                   AND p.visibility IS DISTINCT FROM 'withdrawn'
-               )::int AS live_count,
-               (st.id IS NULL OR st.merged_into IS NOT NULL) AS story_dead
-        FROM facts f
-        LEFT JOIN stories st ON st.id = f.story_id
-        LEFT JOIN fact_articles fa ON fa.fact_id = f.id
-        LEFT JOIN publications p ON p.article_id = fa.article_id
-        WHERE f.id = ANY(${cachedFactIds}::bigint[])
-        GROUP BY f.id, st.id, st.merged_into`;
+    if (cachedFactIds.length > 0) {
       const seen = new Set<number>();
       for (const row of stateRows) {
         const fid = Number(row.id);
         seen.add(fid);
-        if (row.story_dead || row.live_count === 0) {
+        if (row.story_dead || row.raw_count === 0) {
           this.removeFactFromMemory(fid);
-        } else if (row.live_count !== (this.factMembers.get(fid)?.size ?? 0)) {
+        } else if (row.fact_touched || row.raw_count !== (this.factRawCounts.get(fid) ?? this.factMembers.get(fid)?.size ?? 0)) {
           this.dirtyFacts.add(fid);
         }
       }
@@ -370,30 +623,50 @@ export class ActiveEditorialIndex {
       }
     }
 
-    // Detect every fact touched across processes (report detach/move/withdraw/update) and reload its full
-    // surviving member set cleanly via reloadDirty() so detached members never linger in repSigs/repVecs.
-    const touchedFacts = await sql<{ id: number; updated_at: Date }[]>`
-      SELECT id, updated_at FROM facts WHERE updated_at > ${since}
-      UNION
-      SELECT fa.fact_id AS id, GREATEST(a.updated_at, coalesce(p.updated_at, a.updated_at)) AS updated_at
-      FROM fact_articles fa
-      JOIN articles a ON a.id = fa.article_id
-      LEFT JOIN publications p ON p.article_id = a.id
-      WHERE fa.role IN ('primary', 'report')
-        AND GREATEST(a.updated_at, coalesce(p.updated_at, a.updated_at)) > ${since}`;
-    for (const row of touchedFacts) {
-      this.dirtyFacts.add(Number(row.id));
-      if (row.updated_at > this.lastCursor) this.lastCursor = row.updated_at;
+    for (const row of recentFacts) {
+      const fid = Number(row.id);
+      if (!this.facts.has(fid) || row.updated_at > this.lastCursor) {
+        this.dirtyFacts.add(fid);
+      }
+      if (fid > this.lastFactId) this.lastFactId = fid;
     }
+    for (const row of updatedPubs) {
+      const ts = row.updated_at.getTime();
+      if (this.seenPubUpdates.get(row.article_id) !== ts) {
+        this.seenPubUpdates.set(row.article_id, ts);
+        this.dirtyFacts.add(Number(row.id));
+      }
+    }
+    const prunePubBefore = since.getTime();
+    for (const [aid, ts] of this.seenPubUpdates) {
+      if (ts < prunePubBefore) this.seenPubUpdates.delete(aid);
+    }
+    for (const row of recentAnalyses) {
+      const aid = Number(row.an_id);
+      if (!this.seenAnalysisIds.has(aid)) {
+        this.seenAnalysisIds.add(aid);
+        this.dirtyFacts.add(Number(row.id));
+      }
+      if (aid > this.lastAnalysisId) this.lastAnalysisId = aid;
+    }
+    const pruneAnFloor = Math.max(0, this.lastAnalysisId - ID_LOOKBACK);
+    for (const aid of this.seenAnalysisIds) {
+      if (aid <= pruneAnFloor) this.seenAnalysisIds.delete(aid);
+    }
+    if (nextCursor > this.lastCursor) this.lastCursor = nextCursor;
+
     if (this.dirtyFacts.size > 0 || this.dirtyStories.size > 0) {
       await this.reloadDirty();
+    }
+    if (force) {
+      await this.syncSelectedDelta();
     }
     if (this.missingVecCandidates.size > 0 && embeddingsAvailable()) {
       await this.hydrateMissingVectorsBestEffort();
     }
   }
 
-  private ingestDbRow(row: IndexDbRow): void {
+  private ingestDbRow(row: IndexDbRow, trackMutation = true): void {
     const sig = extractSignature({
       id: row.article_id,
       title: row.title,
@@ -416,7 +689,7 @@ export class ActiveEditorialIndex {
     this.upsertMember(factId, Number(row.story_id), sig, vec, {
       factTitle: row.fact_title,
       selected: row.selected,
-    });
+    }, trackMutation);
     if (!vec && !this.facts.get(factId)?.centroid && !this.missingVecCandidates.has(factId)) {
       this.missingVecCandidates.set(factId, {
         articleId: row.article_id,
@@ -433,6 +706,7 @@ export class ActiveEditorialIndex {
     sig: CanonicalSignature,
     vec: Int8Vector | null,
     meta: { factTitle: string; selected?: boolean },
+    trackMutation = true,
   ): void {
     let fact = this.facts.get(factId);
     let sources = this.factSources.get(factId);
@@ -472,7 +746,13 @@ export class ActiveEditorialIndex {
     const prevSourceCount = sources.size;
     let members = this.factMembers.get(factId);
     if (!members) { members = new Set(); this.factMembers.set(factId, members); }
+    const prevMemberSize = members.size;
     members.add(sig.id);
+    if (members.size > prevMemberSize) {
+      const prevRaw = this.factRawCounts.get(factId) ?? prevMemberSize;
+      this.factRawCounts.set(factId, prevRaw + 1);
+    }
+    if (factId > this.lastFactId) this.lastFactId = factId;
     if (sig.sourceId) sources.add(sig.sourceId);
     fact.sourceCount = Math.max(1, sources.size);
     if (sig.firstParty) fact.hasFirstParty = true;
@@ -509,6 +789,7 @@ export class ActiveEditorialIndex {
 
     this.indexSignature(factId, sig);
     this.recomputeStoryCore(storyId);
+    if (trackMutation) this.recordMutation({ kind: "fact", factId, storyId });
   }
 
   private indexSignature(factId: number, sig: CanonicalSignature): void {
@@ -696,6 +977,7 @@ export class ActiveEditorialIndex {
     this.facts.delete(factId);
     this.factSources.delete(factId);
     this.factMembers.delete(factId);
+    this.factRawCounts.delete(factId);
     this.missingVecCandidates.delete(factId);
     this.storyFacts.get(fact.storyId)?.delete(factId);
     this.recomputeStoryCore(fact.storyId);
@@ -717,6 +999,7 @@ export class ActiveEditorialIndex {
         this.facts.delete(fid);
         this.factSources.delete(fid);
         this.factMembers.delete(fid);
+        this.factRawCounts.delete(fid);
         this.missingVecCandidates.delete(fid);
       }
       this.storyFacts.delete(storyId);
@@ -728,11 +1011,13 @@ export class ActiveEditorialIndex {
   invalidateFact(factId: number): void {
     this.removeFactFromMemory(factId);
     this.dirtyFacts.add(factId);
+    this.recordMutation({ kind: "reset" });
   }
 
   invalidateStory(storyId: number): void {
     this.removeStoryFromMemory(storyId);
     this.dirtyStories.add(storyId);
+    this.recordMutation({ kind: "reset" });
   }
 
   mergeStory(fromStoryId: number, intoStoryId: number): void {
@@ -754,13 +1039,16 @@ export class ActiveEditorialIndex {
     this.storyFacts.delete(fromStoryId);
     this.storyCores.delete(fromStoryId);
     this.recomputeStoryCore(intoStoryId);
+    this.recordMutation({ kind: "reset" });
   }
 
   private resetMemory(): void {
     this.facts.clear();
     this.factSources.clear();
     this.factMembers.clear();
+    this.factRawCounts.clear();
     this.missingVecCandidates.clear();
+    this.selectedEntries.clear();
     this.storyFacts.clear();
     this.storyCores.clear();
     this.slotInv.clear();
@@ -778,6 +1066,12 @@ export class ActiveEditorialIndex {
     this.dirtyStories.clear();
     this.loaded = false;
     this.lastSyncWallMs = 0;
+    this.lastSelectedCursor = new Date(0);
+    this.lastFactId = 0;
+    this.lastAnalysisId = 0;
+    this.seenAnalysisIds.clear();
+    this.seenPubUpdates.clear();
+    this.recordMutation({ kind: "reset" });
   }
 }
 

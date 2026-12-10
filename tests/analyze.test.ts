@@ -13,6 +13,7 @@ import { upsertMaterial } from "@aihot/backend/content/materials";
 import { analyzeArticle, buildMaterial, loadAnalyzeInput, normalizeAnalysis, normalizeStructure, runAnalysis, SCORE_CRITICAL_BAND, selectionThreshold, StructureSchema, type AnalyzeInputArticle, UNDERSTAND_FLOOR } from "@aihot/backend/editorial/analyze";
 import { createSource, updateSource } from "@aihot/backend/admin/sources";
 import { processArticle, queueProcessing } from "@aihot/backend/jobs/content";
+import { publishArticle } from "@aihot/backend/publication/publish";
 import { isPoolEligible } from "@aihot/backend/publication/rules";
 import { getBoss, QUEUES, stopBoss } from "@aihot/backend/jobs/queue";
 import { buildShortTweetPrompt, compactAnswerFirstSummary, enforceIdentity, MAX_BODY_HEAD_CHARS, MAX_BODY_TAIL_CHARS, parseTranslateOutput, translateInputOf } from "@aihot/backend/editorial/writing";
@@ -556,6 +557,9 @@ test("SIGTERM during the final paid writing call still commits the complete anal
   assert.equal((await sql`SELECT processing_state FROM articles WHERE id=${articleId}`)[0]!.processing_state, "analyzed");
   const [analysis] = await sql`SELECT selected,score,receipt_ids FROM analyses WHERE article_id=${articleId}`;
   assert.equal(analysis!.selected, true); assert.equal(analysis!.score, SELECTING_SCORE); assert.equal(analysis!.receipt_ids.length, 5);
+  assert.equal((await sql`SELECT 1 FROM publications WHERE article_id=${articleId}`).length, 0, "brand-new editorial report defers initial publication to grouping (single publish)");
+  assert.equal((await sql`SELECT 1 FROM pgboss.job WHERE name=${QUEUES.group} AND data->>'articleId'=${articleId}`).length, 1, "grouping job is queued immediately after analysis");
+  await publishArticle(articleId);
   assert.deepEqual({ ...(await sql`SELECT selected, selection_candidate FROM publications WHERE article_id=${articleId}`)[0] },
     { selected: false, selection_candidate: true }, "saved analysis nominates a candidate while news identity is pending");
   assert.equal((await sql`SELECT 1 FROM receipts WHERE subject=${`article:${articleId}@1`} AND status='completed'`).length, 5);
@@ -725,6 +729,9 @@ test("a failed analysis commit rolls back its judgement and receipt completion; 
   const completed = await sql`SELECT id,status FROM receipts WHERE subject=${subject} ORDER BY id`;
   assert.deepEqual(completed.map(r => r.id), received.map(r => r.id));
   assert.ok(completed.every(r => r.status === "completed"));
+  assert.equal((await sql`SELECT 1 FROM publications WHERE article_id=${articleId}`).length, 0, "brand-new editorial report defers initial publication to grouping (single publish)");
+  assert.equal((await sql`SELECT 1 FROM pgboss.job WHERE name=${QUEUES.group} AND data->>'articleId'=${articleId}`).length, 1, "grouping job is queued immediately after analysis");
+  await publishArticle(articleId);
   assert.deepEqual({ ...(await sql`SELECT selected, selection_candidate FROM publications WHERE article_id=${articleId}`)[0] },
     { selected: false, selection_candidate: true }, "saved analysis nominates a candidate while news identity is pending");
 });

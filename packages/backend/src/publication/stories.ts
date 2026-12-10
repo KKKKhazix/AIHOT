@@ -245,7 +245,7 @@ async function queryHotCovers({ entries }: HotRanking) {
   const reps = entries.map((e) => e.representativeItemId).filter((id): id is string => !!id);
   const rows = await sql<{ story_id: number; m: { url: string; width?: number; height?: number } }[]>`
     SELECT DISTINCT ON (p.story_id) p.story_id, img.m
-    FROM publications p JOIN articles a ON a.id = p.article_id
+    FROM facts f JOIN publications p ON p.fact_id = f.id JOIN articles a ON a.id = p.article_id
     CROSS JOIN LATERAL (
       SELECT m FROM jsonb_array_elements(coalesce(a.media, '[]'::jsonb)) m
       WHERE m->>'kind' = 'image' AND coalesce((m->>'width')::numeric, 800) >= 480
@@ -253,7 +253,7 @@ async function queryHotCovers({ entries }: HotRanking) {
         AND NOT (btrim(m->>'url') = ANY(p.stripped_images))
       LIMIT 1
     ) img
-    WHERE p.story_id = ANY(${ids}::bigint[]) AND ${listedCondition(at)} AND p.body_mode <> 'summary'
+    WHERE f.story_id = ANY(${ids}::bigint[]) AND p.story_id = f.story_id AND ${listedCondition(at)} AND p.body_mode <> 'summary'
     ORDER BY p.story_id, (p.article_id::text = ANY(${reps}::text[])) DESC, p.first_party DESC, p.selected DESC, coalesce(p.score, 0) DESC, p.article_id`;
   const covers = new Map(rows.map((c) => [Number(c.story_id), { url: c.m.url, width: typeof c.m.width === "number" ? c.m.width : null, height: typeof c.m.height === "number" ? c.m.height : null }]));
   return covers;

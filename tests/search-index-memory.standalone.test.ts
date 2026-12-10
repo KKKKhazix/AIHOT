@@ -431,7 +431,7 @@ function accuracyTests() {
     const workerMain = readFileSync(new URL("../apps/worker/src/main.ts", import.meta.url), "utf8");
     const shutdown = workerMain.slice(workerMain.indexOf("const shutdown"));
     const stopIndexPos = shutdown.indexOf("stopSearchIndex()");
-    const stopBossPos = shutdown.indexOf("await stopBoss()");
+    const stopBossPos = shutdown.indexOf("stopBoss()");
     const awaitIndexPos = shutdown.indexOf("await searchIndexStopped");
     const closeDbPos = shutdown.indexOf("await closeDb()");
     assert.ok(stopIndexPos > 0 && stopBossPos > stopIndexPos && awaitIndexPos > stopBossPos && closeDbPos > awaitIndexPos,

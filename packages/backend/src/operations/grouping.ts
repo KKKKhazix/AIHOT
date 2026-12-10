@@ -17,7 +17,31 @@ export async function waitingSelectedNews(): Promise<WaitingNews[]> {
     FROM publications p JOIN articles a ON a.id = p.article_id LEFT JOIN receipts r ON r.id = a.grouping_receipt_id
     LEFT JOIN article_revisions revision ON revision.article_id = a.id AND revision.revision = a.revision
     WHERE p.selection_candidate AND p.eligible AND p.visibility = 'public' AND a.grouping_status <> 'complete'
-    ORDER BY since, p.article_id`;
+    UNION ALL
+    -- Brand-new analyzed editorial selection candidates awaiting single-publish grouping (before a publications row exists).
+    SELECT a.id AS "articleId", coalesce(nullif(trim(o.fields->>'title'), ''), nullif(trim(an.title_zh), ''), a.title) AS title,
+           greatest(coalesce(an.created_at, a.discovered_at), revision.created_at) AS since,
+           a.grouping_status = 'failed' AS failed, a.grouping_receipt_id AS "receiptId", a.grouping_error AS error,
+           r.status AS receipt_status,
+           ${alreadyAutoReleased} AS released
+    FROM articles a
+    JOIN sources s ON s.id = a.source_id
+    JOIN LATERAL (
+      SELECT relevance, selected, title_zh, created_at, output FROM analyses x
+      WHERE x.article_id = a.id ORDER BY input_revision DESC, id DESC LIMIT 1
+    ) an ON true
+    LEFT JOIN editorial_overrides o ON o.article_id = a.id
+    LEFT JOIN receipts r ON r.id = a.grouping_receipt_id
+    LEFT JOIN article_revisions revision ON revision.article_id = a.id AND revision.revision = a.revision
+    WHERE a.grouping_status <> 'complete' AND a.processing_state = 'analyzed'
+      AND s.participation_mode = 'editorial' AND s.tier <> 'EXCLUDE_MP'
+      AND an.relevance = 'pass' AND an.selected
+      AND (NOT a.backfill OR a.published_at IS NOT NULL)
+      AND coalesce(o.visibility, 'public') = 'public'
+      AND coalesce(o.fields->>'selected', 'true') <> 'false'
+      AND NOT coalesce((an.output->>'withdrawn')::boolean, false)
+      AND NOT EXISTS (SELECT 1 FROM publications p WHERE p.article_id = a.id)
+    ORDER BY since, "articleId"`;
   if (!rows.length) return [];
   const jobs = await sql<{ id: string; manual: Date | null; running: boolean }[]>`
     SELECT data->>'articleId' AS id, max(created_on) FILTER (WHERE singleton_key LIKE 'manual:group:%') AS manual,

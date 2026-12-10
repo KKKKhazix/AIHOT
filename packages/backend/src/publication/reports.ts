@@ -492,7 +492,7 @@ async function leadCover(itemId: string): Promise<{ url: string; srcSet?: string
         AND NOT (btrim(m->>'url') = ANY(p.stripped_images))
       LIMIT 1
     ) img
-    WHERE (p.article_id = ${itemId} OR p.story_id = (SELECT story_id FROM publications WHERE article_id = ${itemId}))
+    WHERE (p.article_id = ${itemId} OR p.fact_id IN (SELECT f.id FROM facts f WHERE f.story_id = (SELECT story_id FROM publications WHERE article_id = ${itemId})))
       AND ${listedCondition(new Date())} AND p.body_mode <> 'summary'
     ORDER BY (p.article_id = ${itemId}) DESC, p.first_party DESC, coalesce(p.score, 0) DESC, p.article_id
     LIMIT 1`;

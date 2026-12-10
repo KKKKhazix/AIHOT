@@ -9,6 +9,7 @@ import { embeddingsAvailable, ensureInt8Embeddings } from "../providers/embeddin
 import { pickRepresentative, REPRESENTATIVE_COLUMNS, type RepresentativeIdentity, type RepresentativeRow } from "../publication/representative.ts";
 import { groupingEvidenceCondition, latestCompositeCondition, ownFactEvidenceCondition, seatedCondition, selectedCondition } from "../publication/scope.ts";
 import { GROUP_BODY_CHARS, lexicalSimilarity, reportText, type CandidateView, type ReadingContext, type ReportView } from "./relate.ts";
+import { activeEditorialIndex, type SelectedBackgroundEntry } from "./index.ts";
 import { isRollingUrl } from "./signature.ts";
 
 /** Active editorial recall window (extended from 14d to 60d to eliminate the 14d cliff). */
@@ -144,9 +145,13 @@ export async function recallFacts(queryId: string, queryText: string, minScore: 
   return bestPerFact(scored, top);
 }
 
-type ReadingRow = ReportView & { article_id: string; revision: number; fact_id: number | null };
+type ReadingHydratedRow = ReportView & { article_id: string; fact_id: number | null; body_text: string | null };
 
-/** Recalls top-3 selected coverage reports from the last READING_DAYS for Plane 4 selection_value_check. */
+/**
+ * Recalls top-3 selected coverage reports from the last READING_DAYS for Plane 4 selection_value_check.
+ * Scores directly against the 60d in-memory selected pool in ActiveEditorialIndex (synced via <0.2ms
+ * publications_updated_idx delta) and hydrates only the final top <= 6 IDs in one PK lookup.
+ */
 export async function recallSelectedBackground(
   queryId: string,
   queryText: string,
@@ -155,42 +160,114 @@ export async function recallSelectedBackground(
   top = 3,
   queryVec?: Int8Vector | null,
   skipSources: string[] = [],
+  now: Date = new Date(),
 ): Promise<Array<ReadingContext & { score: number; factId: number | null }>> {
-  const pool = await sql<ReadingRow[]>`
-    SELECT p.article_id, p.revision, p.fact_id, p.title, p.summary, s.name AS source, (s.tier = 'T1') AS "firstParty",
+  const nowMs = now.getTime();
+  const cutoffMs = nowMs - READING_DAYS * 86_400_000;
+  await activeEditorialIndex.ensureLoaded(now);
+  await activeEditorialIndex.syncSelectedDelta(now);
+
+  const excludeSet = excludeFacts.length ? new Set(excludeFacts) : null;
+  const skipSet = skipSources.length ? new Set(skipSources) : null;
+  const candidates: SelectedBackgroundEntry[] = [];
+  for (const entry of activeEditorialIndex.getSelectedEntries()) {
+    if (entry.articleId === queryId) continue;
+    if (entry.discoveredAtMs <= cutoffMs) continue;
+    if (entry.visibleAfterMs > nowMs) continue;
+    if (excludeSet && entry.factId !== null && excludeSet.has(entry.factId)) continue;
+    if (skipSet && skipSet.has(entry.sourceId)) continue;
+    candidates.push(entry);
+  }
+  // Preserve the ¥0 empty-pool short-circuit before ever embedding queryId.
+  if (candidates.length === 0) return [];
+
+  const scores = new Map<string, number>();
+  if (!embeddingsAvailable()) {
+    for (const c of candidates) {
+      const s = lexicalSimilarity(queryText, c.text);
+      if (s >= LEXICAL_MIN) scores.set(c.articleId, s);
+    }
+  } else {
+    const missingItems: Array<{ id: string; text: string }> = [];
+    if (!queryVec) missingItems.push({ id: queryId, text: queryText });
+    for (const c of candidates) {
+      if (!c.vec && c.text) missingItems.push({ id: c.articleId, text: c.text });
+    }
+    const computed = missingItems.length > 0 ? await ensureInt8Embeddings(missingItems) : new Map<string, Int8Vector>();
+    const mine = queryVec ?? computed.get(queryId) ?? null;
+    if (!mine) return [];
+    for (const c of candidates) {
+      let vec = c.vec;
+      if (!vec) {
+        vec = computed.get(c.articleId) ?? null;
+        if (vec) c.vec = vec;
+      }
+      if (!vec) continue;
+      const s = dotInt8(mine, vec);
+      if (s >= minScore) scores.set(c.articleId, s);
+    }
+  }
+
+  if (scores.size === 0) return [];
+  const limit = Math.min(top, 3);
+  // Keep up to 2 entries per fact (and limit + 6 total) so duplicate-fact siblings or a stale
+  // withdrawn row never crowd out live distinct-fact candidates during PK hydration.
+  const entryById = new Map(candidates.map((c) => [c.articleId, c]));
+  const rankedIds: string[] = [];
+  const perFact = new Map<number, number>();
+  for (const [id] of [...scores.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))) {
+    if (rankedIds.length >= limit + 6) break;
+    const fid = entryById.get(id)?.factId ?? null;
+    if (fid !== null) {
+      const seen = perFact.get(fid) ?? 0;
+      if (seen >= 2) continue;
+      perFact.set(fid, seen + 1);
+    }
+    rankedIds.push(id);
+  }
+
+  const hydrated = await sql<Array<ReadingHydratedRow & { is_released: boolean; visibility: string; selected: boolean; visible_after: Date | null; discovered_at: Date }>>`
+    SELECT p.article_id, p.fact_id, (${selectedCondition(now)}) AS is_released,
+      p.visibility, p.selected, p.visible_after, p.discovered_at,
+      p.title, p.summary, s.name AS source, (s.tier = 'T1') AS "firstParty",
       p.published_at AS at, a.publication_time AS "publicationTime", an.output->>'scope' AS scope,
-      f.conditions
+      f.conditions, left(a.body_text, ${GROUP_BODY_CHARS}) AS body_text
     FROM publications p
     JOIN articles a ON a.id = p.article_id
     JOIN sources s ON s.id = p.source_id
     LEFT JOIN analyses an ON an.id = p.analysis_id
     LEFT JOIN facts f ON f.id = p.fact_id
-    WHERE ${selectedCondition(new Date())}
-      AND p.article_id <> ${queryId}
-      AND p.discovered_at > now() - make_interval(days => ${READING_DAYS})
-      AND (${excludeFacts.length === 0} OR p.fact_id IS NULL OR NOT p.fact_id = ANY(${excludeFacts}::bigint[]))
-      AND (${skipSources.length === 0} OR NOT p.source_id = ANY(${skipSources}::text[]))`;
-  const scores = await similarReports(queryId, queryText, pool, minScore, queryVec);
-  const picked: Array<ReadingRow & { score: number }> = [];
-  const facts = new Set<number>();
-  for (const r of pool.filter((row) => scores.has(row.article_id)).sort((a, b) => scores.get(b.article_id)! - scores.get(a.article_id)!)) {
-    if (picked.length === Math.min(top, 3)) break;
-    const fact = r.fact_id === null ? null : Number(r.fact_id);
-    if (fact !== null && facts.has(fact)) continue;
-    if (fact !== null) facts.add(fact);
-    picked.push({ ...r, score: scores.get(r.article_id)! });
+    WHERE p.article_id = ANY(${rankedIds}::text[])`;
+  const byId = new Map(hydrated.map((r) => [r.article_id, r]));
+  const picked: Array<ReadingContext & { score: number; factId: number | null }> = [];
+  const seenFacts = new Set<number>();
+  for (const id of rankedIds) {
+    const row = byId.get(id);
+    if (!row || row.visibility !== "public" || !row.selected || row.discovered_at.getTime() <= cutoffMs) {
+      activeEditorialIndex.removeSelectedEntry(id, false);
+      continue;
+    }
+    if (!row.is_released) {
+      // Unreleased or future-scheduled card: refresh its release timestamp in memory without evicting it,
+      // so it becomes eligible automatically once `visible_after` arrives even if `updated_at` stays fixed.
+      const cached = activeEditorialIndex.getSelectedEntry(id);
+      if (cached) cached.visibleAfterMs = row.visible_after ? row.visible_after.getTime() : Number.POSITIVE_INFINITY;
+      continue;
+    }
+    if (picked.length === limit) break;
+    const factId = row.fact_id === null ? null : Number(row.fact_id);
+    if (factId !== null && seenFacts.has(factId)) continue;
+    if (factId !== null) seenFacts.add(factId);
+    const { article_id, fact_id: _fid, is_released: _rel, visibility: _v, selected: _s, visible_after: _va, discovered_at: _da, body_text, ...report } = row;
+    picked.push({
+      articleId: article_id,
+      factId,
+      score: scores.get(article_id)!,
+      report,
+      sourceText: body_text ?? null,
+    });
   }
-  if (!picked.length) return [];
-  const bodies = new Map((await sql<{ id: string; text: string | null }[]>`
-    SELECT id, left(body_text, ${GROUP_BODY_CHARS}) AS text FROM articles WHERE id = ANY(${picked.map((r) => r.article_id)})`
-  ).map((r) => [r.id, r.text]));
-  return picked.map(({ article_id, revision: _rev, fact_id, score, ...report }) => ({
-    articleId: article_id,
-    factId: fact_id === null ? null : Number(fact_id),
-    score,
-    report,
-    sourceText: bodies.get(article_id) ?? null,
-  }));
+  return picked;
 }
 
 /** Hydrates candidate facts for gray-zone LLM judging or tests. */

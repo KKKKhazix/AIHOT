@@ -54,6 +54,7 @@ interface AnalysisRow {
   reason_zh: string | null;
   score: number | null;
   selected: boolean | null;
+  created_at: Date;
   output: { suppressOriginal?: boolean; summaryOnly?: boolean; strippedImages?: string[]; withdrawn?: boolean } | null;
 }
 
@@ -111,6 +112,11 @@ export interface PublishResult {
   changeKind: "detail" | "content";
   selected: boolean;
   visibility: string;
+  /** Real release timestamp written to `publications.visible_after` (null when unselected). */
+  visibleAfter: Date | null;
+  /** Final public copy written to `publications` (including any editorial override). */
+  publicTitle: string;
+  publicSummary: string | null;
   ledger: "upsert" | "remove" | null;
   /** Something that was public is now shown less (withdrawn, out of the pool or selection, full text revoked). */
   reduced: boolean;
@@ -299,7 +305,7 @@ async function writePublication(tx: Tx, articleId: string, options: PublishOptio
   // visibility, eligibility, and media retract cleanly.
   if (source.participation_mode !== "editorial" && !previous) return null;
   const [analysis] = await tx<AnalysisRow[]>`
-    SELECT id, input_revision, relevance, category, tags, subjects, title_zh, summary_zh, reason_zh, score, selected, output
+    SELECT id, input_revision, relevance, category, tags, subjects, title_zh, summary_zh, reason_zh, score, selected, created_at, output
     FROM analyses WHERE article_id = ${articleId} ORDER BY input_revision DESC, id DESC LIMIT 1`;
   const [override] = await tx<OverrideRow[]>`SELECT fields, visibility FROM editorial_overrides WHERE article_id = ${articleId}`;
   const [membership] = await tx<{ fact_id: number; story_id: number | null }[]>`
@@ -374,7 +380,8 @@ async function writePublication(tx: Tx, articleId: string, options: PublishOptio
   // A selected report revised and re-grouped keeps the release time readers first saw it, unless a
   // daily covering that earlier release already published without it (in which case stamping `now`
   // lets the next issue carry it instead of losing it between both issues).
-  const selectedReadyAt = previous?.selected_ready_at ?? (selectionCandidate ? options.releasedAt ?? now : null);
+  const selectedReadyAt = previous?.selected_ready_at
+    ?? (selectionCandidate ? options.releasedAt ?? (analysis?.selected ? analysis.created_at : now) : null);
   let visibleAfter: Date | null = null;
   if (selected) {
     if (previous?.selected && previous.visible_after) visibleAfter = previous.visible_after;
@@ -539,7 +546,7 @@ async function writePublication(tx: Tx, articleId: string, options: PublishOptio
       (!previous!.suppress_original && suppressOriginal) ||
       newlyStripped.length > 0);
   return {
-    result: { articleId, changed, changeKind, selected, visibility, ledger, reduced },
+    result: { articleId, changed, changeKind, selected, visibility, visibleAfter, publicTitle: next.title, publicSummary: summary, ledger, reduced },
     existed: !!previous,
     previousStoryId: previous?.story_id ?? null,
     sourceMode: source.participation_mode,

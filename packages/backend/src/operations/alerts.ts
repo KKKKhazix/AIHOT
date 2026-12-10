@@ -113,9 +113,13 @@ async function contentCollection(now: number, open: AlertState): Promise<Finding
     JOIN sources s ON s.id = a.source_id WHERE s.participation_mode = 'editorial' AND a.discovered_at > now() - interval '1 day'`;
   const quietFor = last?.at ? now - last.at.getTime() : Infinity;
   if (quietFor <= QUIET_MINUTES * 60_000) return [];
-  // Fetches still succeeding with nothing new is the sources being quiet, not collection stopping.
-  const [fetching] = quietFor <= QUIET_FETCHING_MINUTES * 60_000 ? await sql`SELECT 1 FROM fetch_runs f JOIN sources s ON s.id = f.source_id
-    WHERE s.participation_mode = 'editorial' AND f.status = 'ok' AND f.started_at > ${new Date(now - QUIET_MINUTES * 60_000)} LIMIT 1` : [];
+  // Fetches still succeeding with nothing new (including unchanged 304 heartbeats on sources.last_ok_at) is the sources being quiet, not collection stopping.
+  const quietSince = new Date(now - QUIET_MINUTES * 60_000);
+  const [fetching] = quietFor <= QUIET_FETCHING_MINUTES * 60_000 ? await sql`SELECT 1 WHERE
+    EXISTS (SELECT 1 FROM fetch_runs f JOIN sources s ON s.id = f.source_id
+      WHERE s.participation_mode = 'editorial' AND f.status = 'ok' AND f.started_at > ${quietSince})
+    OR EXISTS (SELECT 1 FROM sources s
+      WHERE s.enabled AND s.participation_mode = 'editorial' AND s.health = 'ok' AND s.last_ok_at > ${quietSince})` : [];
   if (fetching) return [];
   // A site without an enabled source has nothing to collect.
   const [anySource] = await sql`SELECT 1 FROM sources WHERE enabled AND participation_mode = 'editorial' LIMIT 1`;
@@ -462,7 +466,6 @@ const PROVIDERS: Record<string, { name: string; where: string; stops?: string }>
   mimo: { name: "小米 MiMo", where: "小米 MiMo 开放平台" },
   socialdata: { name: "SocialData", stops: "X（推特）上的新内容收不到", where: "SocialData 后台" },
   jina: { name: "Jina", stops: "部分文章取不到正文", where: "Jina 后台" },
-  dajiala: { name: "极致了（Dajiala）", stops: "公众号新文章收不到", where: "极致了后台" },
 };
 const provider = (service: string) => serverModules().find((module) => module.providers?.[service])?.providers?.[service] ?? PROVIDERS[service];
 export const providerName = (service: string) => provider(service)?.name ?? service;

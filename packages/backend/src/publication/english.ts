@@ -225,7 +225,19 @@ const topicLink = <L extends TopicLink>(t: L): L => ({ ...t, name: topicName(t.s
 const topicGroup = (g: TopicGroup): TopicGroup => ({ ...g, ...(TOPIC_GROUP_EN[g.key] ?? {}) });
 
 export function feedItem(it: FeedItemSummary, c: Copy): FeedItemSummary {
-  const [title, summary, reason] = c.all([["headline", it.title], ["text", it.summary], ["text", it.reason]], it.id);
+  let title: string;
+  let summary: string | null;
+  let reason: string | null;
+  if (it.selected) {
+    [title, summary, reason] = c.all([["headline", it.title], ["text", it.summary], ["text", it.reason]], it.id);
+  } else {
+    title = c.one("headline", it.title, it.id);
+    const rawSummary = c.one("text", it.summary, it.id);
+    // Unselected pool items pre-translate headlines in the background and defer long summaries to human
+    // detail visits; omit untranslated Chinese summaries on list cards (X cards render summary as text).
+    summary = !needsEnglish(title) && needsEnglish(rawSummary) ? (it.x ? title : null) : rawSummary;
+    reason = null;
+  }
   return {
     ...it, title, summary, reason,
     source: source(it.source, c),
@@ -489,7 +501,14 @@ const v1Entry = <E extends { title: string; summary?: string | null; source: { n
 
 /** v1 items and search results. */
 export const v1Items = (by: V1Reader) => <R extends { items: V1ItemPayload[] }>(r: R, c: Copy): R => ({
-  ...r, items: r.items.map((i) => ({ ...v1Entry(i, c, by), reason: c.one("text", i.reason) })),
+  ...r,
+  items: r.items.map((i) => {
+    const entry = v1Entry(i, c, by);
+    // Unselected pool items pre-translate headlines in the background; when an English title is present
+    // without an English summary yet, omit the Chinese summary rather than mixing languages on v1/Agent/MCP.
+    const summary = !i.selected && !needsEnglish(entry.title) && needsEnglish(entry.summary) ? null : entry.summary;
+    return { ...entry, summary, reason: c.one("text", i.reason) };
+  }),
 });
 
 type V1Hot = Awaited<ReturnType<typeof v1HotTopics>>;

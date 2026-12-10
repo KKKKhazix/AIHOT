@@ -1,12 +1,13 @@
 // Collection run for one source: fetch listing → filter → store material → enqueue processing.
 // A failed fetch never advances the success cursor; the source's health reflects consecutive failures.
+import { ALERTS } from "@aihot/site";
 import { forEachConcurrent, HttpStatusError } from "../lib/http-fetch.ts";
 import { sql, type Db } from "../db.ts";
 import { fillScheduledPublications, FUTURE_TOLERANCE_MS, resolveMaterialIdentity, reuseExternalMaterialIdentities, STALE_ON_DISCOVERY_MS, upsertMaterial } from "../content/materials.ts";
 import { PresentationMismatch } from "../content/presentation.ts";
 import { refreshShownMedia } from "../publication/publish.ts";
 import { identityKeyForUrl } from "../lib/url.ts";
-import { sha256 } from "../lib/ids.ts";
+import { sha256, stableJson } from "../lib/ids.ts";
 import { enqueue, QUEUES } from "../jobs/queue.ts";
 import { shutdownSignal } from "../lib/shutdown.ts";
 import { runOwner } from "../jobs/runs.ts";
@@ -37,7 +38,7 @@ export interface CollectResult {
 
 export async function loadSource(id: string): Promise<SourceRow | null> {
   const [s] = await sql<SourceRow[]>`
-    SELECT id, name, kind, config, tier, participation_mode, uses, interval_minutes, enabled, cursor, fail_count
+    SELECT id, name, kind, config, tier, participation_mode, uses, interval_minutes, enabled, cursor, fail_count, health, last_error, last_ok_at, next_fetch_at
     FROM sources WHERE id = ${id}`;
   return s ?? null;
 }
@@ -317,18 +318,80 @@ function failureCause(error: unknown): FailureCause {
   return socialdataServerError(error) ? "provider" : "source";
 }
 
+/** Strips volatile liveness timestamps so unchanged HTTP cursors compare equal. */
+function stableCursorState(cursor: Record<string, unknown> | null | undefined): string {
+  if (!cursor) return "{}";
+  const kept: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(cursor)) {
+    if (key === "lastOkAt" || key === "lastOkMature" || value === undefined) continue;
+    kept[key] = value;
+  }
+  return stableJson(kept);
+}
+
+const HEARTBEAT_JITTER_MS = 5 * 60_000;
+
+/**
+ * In-process count of unchanged HTTP 304/empty polls skipped since each source's last fetch_runs row.
+ * Flushed into `fetch_runs.detail.skippedOk` on the next heartbeat or settled run so 7-day sourceHealth()
+ * failure ratios keep the exact poll denominator without per-poll fetch_runs inserts.
+ */
+const skippedOkCounts = new Map<string, number>();
+
+function recordSkippedOk(sourceId: string): void {
+  skippedOkCounts.set(sourceId, (skippedOkCounts.get(sourceId) ?? 0) + 1);
+}
+
+function consumeSkippedOk(sourceId: string, flushed: number): void {
+  if (flushed <= 0) return;
+  const remaining = (skippedOkCounts.get(sourceId) ?? 0) - flushed;
+  if (remaining > 0) skippedOkCounts.set(sourceId, remaining);
+  else skippedOkCounts.delete(sourceId);
+}
+
+/**
+ * Maximum age of `sources.last_ok_at` before an unchanged HTTP poll refreshes it via a pure HOT
+ * update (still skipping `fetch_runs` inserts and `sources.cursor` JSONB rewrites).
+ * Leaves one full `interval_minutes` plus jitter margin inside both hot-ranking grace
+ * (`max(3 * interval, 90m)`) and, for editorial sources, the quiet-collection alert window
+ * (`ALERT_QUIET_MINUTES || ALERTS.quietMinutes`).
+ */
+function unchangedHeartbeatMs(source: Pick<SourceRow, "interval_minutes" | "participation_mode">): number {
+  const intervalMs = Math.max(1, source.interval_minutes) * 60_000;
+  const hotGraceMs = Math.max(intervalMs * 3, 90 * 60_000);
+  const hotLimitMs = Math.min(6 * HOUR_MS, Math.max(0, hotGraceMs - intervalMs - HEARTBEAT_JITTER_MS));
+  if (source.participation_mode !== "editorial") return hotLimitMs;
+  const quietMin = Math.min(Number(process.env.ALERT_QUIET_MINUTES || ALERTS.quietMinutes), 1440);
+  const quietMs = (Number.isFinite(quietMin) && quietMin > 0 ? quietMin : ALERTS.quietMinutes) * 60_000;
+  const editorialLimitMs = Math.max(0, quietMs - intervalMs - HEARTBEAT_JITTER_MS);
+  return Math.min(hotLimitMs, editorialLimitMs);
+}
+
 /**
  * The end of a fetch run, on the run and on its source. Success marks the source healthy and due again
  * one interval later. A failure counts toward "failing" (5 in a row); the source's own failure waits longer
  * after each one, up to six hours, the provider's waits one interval; a full budget waits 15 minutes and
- * counts nothing.
+ * counts nothing. When `runId` is null (a deferred HTTP run), the settled row is inserted once directly.
  */
-async function recordFetch(db: Db, sourceId: string, runId: number, run: { found: number; created: number; detail: object | null } & ({ cursor: Record<string, unknown> } | { error: string; cause: FailureCause })): Promise<void> {
+async function recordFetch(
+  db: Db,
+  sourceId: string,
+  runId: number | null,
+  run: { found: number; created: number; detail: object | null; startedAt?: Date; owner?: unknown }
+    & ({ cursor: Record<string, unknown> } | { error: string; cause: FailureCause }),
+): Promise<void> {
   const detail = run.detail ? db.json(run.detail as never) : null;
   if ("cursor" in run) {
-    const changed = await db`UPDATE fetch_runs SET status = 'ok', finished_at = now(), found_count = ${run.found}, new_count = ${run.created},
-      detail = nullif(coalesce(detail,'{}'::jsonb) || coalesce(${detail}::jsonb,'{}'::jsonb),'{}'::jsonb) WHERE id = ${runId} AND status = 'running'`;
-    if (!changed.count) return;
+    if (runId === null) {
+      const fullDetail = run.owner ? { ...(run.detail ?? {}), owner: run.owner } : run.detail;
+      await db`INSERT INTO fetch_runs (source_id, started_at, finished_at, status, found_count, new_count, detail)
+        VALUES (${sourceId}, ${run.startedAt ?? new Date()}, now(), 'ok', ${run.found}, ${run.created},
+          ${fullDetail ? db.json(fullDetail as never) : null})`;
+    } else {
+      const changed = await db`UPDATE fetch_runs SET status = 'ok', finished_at = now(), found_count = ${run.found}, new_count = ${run.created},
+        detail = nullif(coalesce(detail,'{}'::jsonb) || coalesce(${detail}::jsonb,'{}'::jsonb),'{}'::jsonb) WHERE id = ${runId} AND status = 'running'`;
+      if (!changed.count) return;
+    }
     await db`
       UPDATE sources SET last_fetch_at = now(), last_ok_at = now(), fail_count = 0, last_error = NULL,
         health = CASE WHEN enabled THEN 'ok' ELSE 'paused' END, cursor = ${db.json(run.cursor as never)}, updated_at = now(),
@@ -336,9 +399,16 @@ async function recordFetch(db: Db, sourceId: string, runId: number, run: { found
       WHERE id = ${sourceId}`;
     return;
   }
-  const changed = await db`UPDATE fetch_runs SET status = 'failed', finished_at = now(), found_count = ${run.found}, new_count = ${run.created},
-    error = ${run.error}, detail = nullif(coalesce(detail,'{}'::jsonb) || coalesce(${detail}::jsonb,'{}'::jsonb),'{}'::jsonb) WHERE id = ${runId} AND status = 'running'`;
-  if (!changed.count) return;
+  if (runId === null) {
+    const fullDetail = run.owner ? { ...(run.detail ?? {}), owner: run.owner } : run.detail;
+    await db`INSERT INTO fetch_runs (source_id, started_at, finished_at, status, found_count, new_count, error, detail)
+      VALUES (${sourceId}, ${run.startedAt ?? new Date()}, now(), 'failed', ${run.found}, ${run.created}, ${run.error},
+        ${fullDetail ? db.json(fullDetail as never) : null})`;
+  } else {
+    const changed = await db`UPDATE fetch_runs SET status = 'failed', finished_at = now(), found_count = ${run.found}, new_count = ${run.created},
+      error = ${run.error}, detail = nullif(coalesce(detail,'{}'::jsonb) || coalesce(${detail}::jsonb,'{}'::jsonb),'{}'::jsonb) WHERE id = ${runId} AND status = 'running'`;
+    if (!changed.count) return;
+  }
   const budget = run.cause === "budget";
   await db`
     UPDATE sources SET last_fetch_at = now(),
@@ -357,15 +427,28 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; x
   if (!source) return { sourceId, status: "skipped", found: 0, created: 0, revised: 0, error: "missing" };
   if (!source.enabled && !opts.force) return { sourceId, status: "skipped", found: 0, created: 0, revised: 0, error: "paused" };
   if (source.kind === "mp_account" || source.kind === "external") {
-    // WeChat accounts are reconciled by the mp job; external sources only receive reports.
+    // WeChat accounts and external sources are reported rather than polled here.
     return { sourceId, status: "skipped", found: 0, created: 0, revised: 0 };
   }
 
-  const [run] = await sql<{ id: number }[]>`INSERT INTO fetch_runs (source_id, detail) VALUES (${sourceId}, ${sql.json({ owner: await runOwner() })}) RETURNING id`;
+  const startedAt = new Date();
+  const isHttp = source.kind === "rss" || source.kind === "web_list" || source.kind === "json_list";
   const firstImport = !source.cursor?.initializedAt;
+  // Already-healthy recurring HTTP polls defer writing fetch_runs until we know whether anything changed or failed,
+  // avoiding per-poll INSERT+UPDATE churn and cursor rewrites on HTTP 304 / empty checks.
+  // Sources carrying a prior last_error (including spent-budget errors that keep health='ok' and fail_count=0)
+  // always record an ok run to clear last_error and supersede the failed fetch_runs row.
+  const deferRun = isHttp && !firstImport && !opts.force
+    && source.health === "ok" && source.fail_count === 0 && source.last_error == null && source.last_ok_at != null;
+  let runId: number | null = null;
+  if (!deferRun) {
+    const [run] = await sql<{ id: number }[]>`INSERT INTO fetch_runs (source_id, detail) VALUES (${sourceId}, ${sql.json({ owner: await runOwner() })}) RETURNING id`;
+    runId = run!.id;
+  }
   let created = 0;
   let revised = 0;
   let found = 0;
+  let notModified = false;
   try {
     // A config entry this kind does not implement fails the run, visibly, instead of being ignored.
     const unsupported = unsupportedConfig(source.kind, source.config);
@@ -378,7 +461,7 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; x
     const d = source.config.detail;
     const rules = detailRulesOf(source);
     const vKey = source.kind === "rss" ? "rss" : "listing";
-    if (source.kind === "rss" || source.kind === "web_list" || source.kind === "json_list") {
+    if (isHttp) {
       // Changed detail rules require the listing again even when its bytes did not change.
       const expiredDates = Object.values(source.cursor?.detailDatedOut ?? {}).some(read => !currentDateRead(read as DatedOut[string]));
       const force = Boolean(opts.force || expiredDates || !!rules && source.cursor?.detailRules !== rules);
@@ -390,7 +473,10 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; x
       // accepting 304s, for the recent entries the import left out. Persist validators only after store succeeds.
       if (!firstImport && read.validator) nextCursor[vKey] = read.validator;
       else delete nextCursor[vKey];
-      if (read.notModified) detail = { notModified: true, httpStatus: 304 };
+      if (read.notModified) {
+        notModified = true;
+        detail = { notModified: true, httpStatus: 304 };
+      }
     }
     else {
       const x = await fetchXSearch(source, opts.xSince);
@@ -449,27 +535,75 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; x
     if (!d || !Object.keys(nextCursor.detailRetries ?? {}).length) delete nextCursor.detailRetries;
     const stored = await store(source, candidates, firstImport ? "first-import" : null);
     ({ created, revised } = stored);
-    for (const id of await fillScheduledPublications(sourceId)) await queueProcessing(id);
+    const scheduled = await fillScheduledPublications(sourceId);
+    for (const id of scheduled) await queueProcessing(id);
+
+    const cursorChanged = stableCursorState(nextCursor) !== stableCursorState(source.cursor);
+    const unchangedNoOp = deferRun && (notModified || found === 0) && created === 0 && revised === 0 && scheduled.length === 0
+      && reads.attempts === 0 && reads.failures.length === 0 && reads.pending === 0 && !cursorChanged;
+    if (unchangedNoOp) {
+      const nowMs = Date.now();
+      const intervalMs = Math.max(1, source.interval_minutes) * 60_000;
+      const marginMs = Math.min(60_000, intervalMs / 2);
+      const needsHeartbeat = nowMs - source.last_ok_at!.getTime() >= unchangedHeartbeatMs(source);
+      const needsNextFetch = !source.next_fetch_at
+        || source.next_fetch_at.getTime() < nowMs + intervalMs - marginMs
+        || source.next_fetch_at.getTime() > nowMs + intervalMs + marginMs;
+      if (needsHeartbeat) {
+        const flushedSkipped = skippedOkCounts.get(sourceId) ?? 0;
+        const heartbeatDetail = flushedSkipped > 0 ? { skippedOk: flushedSkipped } : null;
+        await sql.begin(async (tx) => {
+          await tx`INSERT INTO fetch_runs (source_id, started_at, finished_at, status, found_count, new_count, detail)
+            VALUES (${sourceId}, ${startedAt}, now(), 'ok', ${found}, 0, ${heartbeatDetail ? tx.json(heartbeatDetail as never) : null})`;
+          if (needsNextFetch) {
+            await tx`UPDATE sources SET last_fetch_at = now(), last_ok_at = now(),
+              next_fetch_at = now() + make_interval(mins => interval_minutes) WHERE id = ${sourceId}`;
+          } else {
+            // Pure HOT update: leaves both indexed next_fetch_at and cursor JSONB untouched.
+            await tx`UPDATE sources SET last_fetch_at = now(), last_ok_at = now() WHERE id = ${sourceId}`;
+          }
+        });
+        consumeSkippedOk(sourceId, flushedSkipped);
+      } else {
+        if (needsNextFetch) {
+          await sql`UPDATE sources SET next_fetch_at = now() + make_interval(mins => interval_minutes) WHERE id = ${sourceId}`;
+        }
+        recordSkippedOk(sourceId);
+      }
+      return { sourceId, status: "ok", found, created, revised };
+    }
 
     if (firstImport) nextCursor.initializedAt = new Date().toISOString();
     nextCursor.lastOkAt = new Date().toISOString();
     delete nextCursor.lastOkMature;
+    const owner = runId === null ? await runOwner() : undefined;
+    const flushedSkipped = skippedOkCounts.get(sourceId) ?? 0;
+    const runDetail = flushedSkipped > 0 ? { ...(detail ?? {}), skippedOk: flushedSkipped } : detail;
     await sql.begin(async (tx) => {
-      await recordFetch(tx, sourceId, run!.id, { found, created, detail, cursor: nextCursor });
+      await recordFetch(tx, sourceId, runId, { found, created, detail: runDetail, cursor: nextCursor, startedAt, owner });
       if (learnedXUserId) {
         await tx`UPDATE sources SET config = jsonb_set(config, '{xUserId}', to_jsonb(${learnedXUserId}::text)) WHERE id = ${sourceId} AND config->>'xUserId' IS NULL`;
       }
       for (const receiptId of paidReceiptIds) await completeReceipt(tx, receiptId);
     });
+    consumeSkippedOk(sourceId, flushedSkipped);
     return { sourceId, status: "ok", found, created, revised };
   } catch (error) {
     if (shutdownSignal.signal.aborted) {
-      await sql`UPDATE fetch_runs SET status = 'skipped', finished_at = now(), found_count = ${found}, new_count = ${created},
-        error = 'worker stopped before collection completed' WHERE id = ${run!.id} AND status = 'running'`;
+      if (runId !== null) {
+        await sql`UPDATE fetch_runs SET status = 'skipped', finished_at = now(), found_count = ${found}, new_count = ${created},
+          error = 'worker stopped before collection completed' WHERE id = ${runId} AND status = 'running'`;
+      }
+      // Pull next_fetch_at back so the next worker retries promptly (fetchSource has retryLimit: 0).
+      await sql`UPDATE sources SET next_fetch_at = least(coalesce(next_fetch_at, now()), now() + interval '2 minutes') WHERE id = ${sourceId}`;
       throw error;
     }
     const message = String(error instanceof Error ? error.message : error).slice(0, 1000);
-    await sql.begin(tx => recordFetch(tx, sourceId, run!.id, { found, created, detail: null, error: message, cause: failureCause(error) }));
+    const owner = runId === null ? await runOwner() : undefined;
+    const flushedSkipped = skippedOkCounts.get(sourceId) ?? 0;
+    const failDetail = flushedSkipped > 0 ? { skippedOk: flushedSkipped } : null;
+    await sql.begin(tx => recordFetch(tx, sourceId, runId, { found, created, detail: failDetail, error: message, cause: failureCause(error), startedAt, owner }));
+    consumeSkippedOk(sourceId, flushedSkipped);
     return { sourceId, status: "failed", found, created, revised, error: message };
   }
 }
@@ -634,7 +768,8 @@ export async function scheduleDueSources(): Promise<{ enqueued: number; shards: 
     for (const r of rows) {
       if (await enqueue(QUEUES.fetchSource, { sourceId: r.id }, { singletonKey: r.id }, tx)) enqueued += 1;
     }
-    if (rows.length) await tx`UPDATE sources SET next_fetch_at = now() + interval '10 minutes' WHERE id = ANY(${rows.map(r => r.id)}::text[])`;
+    // Lease at most 10 minutes so a hard crash (SIGKILL/OOM) recovers promptly while <=10m sources keep exact cadence with zero follow-up writes on 304.
+    if (rows.length) await tx`UPDATE sources SET next_fetch_at = now() + make_interval(mins => least(greatest(interval_minutes, 1), 10)) WHERE id = ANY(${rows.map(r => r.id)}::text[])`;
     return enqueued;
   });
   return { enqueued, shards: await scheduleXShards() };

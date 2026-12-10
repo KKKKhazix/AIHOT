@@ -161,3 +161,13 @@ test("a push with no DingTalk form records a skip at an enabled DingTalk target"
   assert.deepEqual(out, [{ target: key, status: "skipped" }]);
   config.dingtalkContentPushEnabled = false;
 });
+
+test("retired service budgets are hidden from listBudgets and rejected on updateBudget", async () => {
+  const { listBudgets, updateBudget } = await import("@aihot/backend/admin/settings");
+  const budgets = await listBudgets();
+  assert.equal(budgets.some((b) => b.service === "dajiala"), false, "retired dajiala budget must not appear in live settings");
+  await assert.rejects(
+    updateBudget("dajiala", { perMinute: 1, perHour: 10, perDay: 100, reason: "test" }, "test"),
+    /retired service budget/,
+  );
+});

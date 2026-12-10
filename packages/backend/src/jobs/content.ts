@@ -119,12 +119,15 @@ export function needsGrouping(m: { participationMode: string; historical: boolea
  * never reaches public surfaces). Returns whether it is discussion evidence to group.
  */
 export async function settleNonEditorial(articleId: string): Promise<{ group: boolean }> {
-  const [row] = await sql<{ participation_mode: string; backfill: boolean; published_at: Date | null; discovered_at: Date }[]>`
+  const [row] = await sql<{ participation_mode: string; backfill: boolean; published_at: Date | null; discovered_at: Date; has_pub: boolean }[]>`
     UPDATE articles a SET processing_state = 'skipped', processing_attempts = 0, processing_retry_at = NULL, processing_queued_at = NULL
     FROM sources s WHERE s.id = a.source_id AND a.id = ${articleId} AND s.participation_mode <> 'editorial'
-    RETURNING s.participation_mode, a.backfill, a.published_at, a.discovered_at`;
+    RETURNING s.participation_mode, a.backfill, a.published_at, a.discovered_at,
+      EXISTS (SELECT 1 FROM publications p WHERE p.article_id = a.id) AS has_pub`;
   if (!row) return { group: false };
-  await publishArticle(articleId);
+  // Non-editorial material (hot_signal / isolated) never creates new publication rows; only an
+  // existing row (from an editorial source later downgraded) is updated so old visibility retracts.
+  if (row.has_pub) await publishArticle(articleId);
   return { group: needsGrouping({ participationMode: row.participation_mode, historical: isHistorical(row) }) };
 }
 

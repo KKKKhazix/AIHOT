@@ -57,15 +57,19 @@ export async function setTargetEnabled(key: string, enabled: boolean, reason: st
   return { ...after, pushEnabledHere: pushEnabled(after.kind) };
 }
 
+/** Paid services retired from active collection stay in historical receipts/budgets without exposing live budget knobs. */
+const RETIRED_BUDGET_SERVICES = ["dajiala"];
+
 export async function listBudgets(): Promise<BeforeJson<AdminBudget>[]> {
   return sql<BeforeJson<AdminBudget>[]>`
     SELECT b.service, b.per_minute, b.per_hour, b.per_day, b.note, b.updated_at,
            (SELECT count(*)::int FROM receipt_attempts a WHERE a.service = b.service AND a.origin = 'live' AND a.started_at > now() - interval '1 day') AS used_day,
            (SELECT count(*)::int FROM receipt_attempts a WHERE a.service = b.service AND a.origin = 'live' AND a.started_at > now() - interval '1 hour') AS used_hour
-    FROM budgets b ORDER BY b.service`;
+    FROM budgets b WHERE b.service <> ALL(${RETIRED_BUDGET_SERVICES}::text[]) ORDER BY b.service`;
 }
 
 export async function updateBudget(service: string, input: { perMinute: number; perHour: number; perDay: number; reason: string }, actor: string) {
+  if (RETIRED_BUDGET_SERVICES.includes(service)) throw new Error(`retired service budget cannot be modified: ${service}`);
   if (!input.reason?.trim()) throw new Error("reason is required");
   for (const v of [input.perMinute, input.perHour, input.perDay]) if (!Number.isInteger(v) || v < 0) throw new Error("budgets are non-negative integers (0 stops the service)");
   const [before] = await sql`SELECT per_minute, per_hour, per_day FROM budgets WHERE service = ${service}`;

@@ -15,7 +15,8 @@ after(async () => { await stopBoss(); await closeDb(); });
 test("retired schedules leave the current overview and execution queues while live jobs and history remain", async () => {
   const boss = await getBoss({ supervise: true });
   const retired = ["cron.retired.scheduled", "cron.retired.unscheduled", "cron.paused", "cron.renamed.old"];
-  for (const name of [...retired, "cron.kept", "cron.renamed.new", "business.kept"]) {
+  const retiredBusiness = ["sources.mp"];
+  for (const name of [...retired, ...retiredBusiness, "cron.kept", "cron.renamed.new", "business.kept"]) {
     await boss.createQueue(name);
     await boss.send(name, { fixture: true }, { startAfter: "2099-01-01" });
   }
@@ -56,7 +57,7 @@ test("retired schedules leave the current overview and execution queues while li
   // Multiple schedule keys must still yield one latest result per task.
   await boss.schedule("cron.kept", "0 0 1 1 *", {}, { key: "extra" });
   const schedules = await boss.getSchedules();
-  for (const name of retired) {
+  for (const name of [...retired, ...retiredBusiness]) {
     assert.ok(!schedules.some((s) => s.name === name));
     assert.equal(await boss.getQueue(name), null, `${name} leaves no execution queue`);
     assert.equal((await sql`SELECT id FROM pgboss.job WHERE name = ${name}`).length, 0);

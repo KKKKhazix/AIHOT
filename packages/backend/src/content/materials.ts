@@ -5,6 +5,7 @@ import { newArticleId, sha256, stableJson } from "../lib/ids.ts";
 import { identityKeyForUrl, isWechatArticleAddress, normalizeUrl, wechatPostUrl } from "../lib/url.ts";
 import { collapseWhitespace, decodeEntities } from "../lib/text.ts";
 import { publishArticleTx, refreshShownMedia } from "../publication/publish.ts";
+import { hasItemPage } from "../publication/rules.ts";
 import { extractArticleRawMediaUrls } from "../media/revocations.ts";
 import { groupingReset, reconcileMaterialSource } from "./provenance.ts";
 import { editorialPolicy, emit } from "../modules.ts";
@@ -485,7 +486,12 @@ export async function updatePresentation(
       ELSE x_article END
     WHERE id=${articleId}`;
   await refreshShownMedia(db, articleId);
-  await emit("articleChanged", { id: articleId, kind: "body", reason: "body presentation" }, db);
+  if (a.participation_mode === "editorial") {
+    const [pub] = await db<{ visibility: string }[]>`SELECT visibility FROM publications WHERE article_id = ${articleId}`;
+    if (pub && hasItemPage({ visibility: pub.visibility, sourceMode: a.participation_mode })) {
+      await emit("articleChanged", { id: articleId, kind: "body", reason: "body presentation" }, db);
+    }
+  }
   return "updated";
 }
 
@@ -495,9 +501,19 @@ export async function updatePresentation(
  * grouping, the "adds value" check). The caller holds the row lock and has found the content changed.
  */
 export async function reviseMaterial(db: Db, articleId: string, revision: { set: ReturnType<typeof sql>; hash: string; title: string; bodyText: string | null }): Promise<void> {
-  const hasPub = (await db`SELECT 1 FROM publications WHERE article_id = ${articleId}`).length > 0;
+  const [pub] = await db<{ participation_mode: string; visibility: string; eligible: boolean }[]>`
+    SELECT s.participation_mode, p.visibility, p.eligible
+    FROM publications p JOIN sources s ON s.id = p.source_id
+    WHERE p.article_id = ${articleId}`;
+  // Non-editorial rows already off every public surface (including legacy hot_signal rows in
+  // publications) have no public pages or media to withdraw and must not emit CDN purges.
+  const needsRepublish = !!pub && (
+    pub.participation_mode === "editorial"
+    || pub.eligible
+    || (pub.participation_mode === "isolated" && pub.visibility !== "withdrawn")
+  );
   let previousMediaUrls: string[] = [];
-  if (hasPub) {
+  if (needsRepublish) {
     const [oldMedia] = await db<{
       body_html: string | null;
       cover: { url?: string } | null;
@@ -519,8 +535,8 @@ export async function reviseMaterial(db: Db, articleId: string, revision: { set:
     RETURNING revision`;
   await db`INSERT INTO article_revisions (article_id, revision, content_hash, title, body_text)
            VALUES (${articleId}, ${row!.revision}, ${revision.hash}, ${revision.title}, ${revision.bodyText})`;
-  // Only withdraw an existing projection; the first publication still belongs to completed analysis.
-  if (hasPub) {
+  // Only withdraw an existing public/editorial projection; the first publication still belongs to completed analysis.
+  if (needsRepublish) {
     const published = await publishArticleTx(db as Tx, articleId);
     await emit("articleChanged", {
       id: articleId, kind: "content", reduced: published?.reduced, reason: "material revision",

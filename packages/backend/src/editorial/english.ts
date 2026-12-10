@@ -2,11 +2,13 @@
 // surfaces show in Chinese and have no English for yet, translated from that Chinese (as editors and the
 // compliance review left it), never from the originals, whose titles only lend names their spelling.
 // Background pre-translation focuses on what readers and search engines reach most: source names, selected
-// and indexable reports, the last days of 全部动态 (what /en/all, the English all-feed, v1 and MCP list), multi-source
-// indexable events (plus events carrying a selected report), the hot ranking and its leading events, recent/latest
-// issues, topics, changelog and site modules; historical selected/indexable items, high-value events and older
-// issues advance once via cursors. Older unselected items and isolated single-source stories are translated on
-// demand (translateEnglishDemand) with strict daily caps when an English reader opens them.
+// and indexable reports (full title + summary + reason), headlines only for the last 7 days of unselected
+// 全部动态 (so /en/all, /en/feed/all.xml, v1 and MCP never leak Chinese titles without wasting tokens on unread
+// long summaries), multi-source indexable events (plus events carrying a selected report), the hot ranking and
+// its leading events, recent/latest issues, topics, changelog and site modules; historical selected/indexable
+// items, high-value events and older issues advance once via cursors. Unselected long summaries, older
+// unselected items and isolated single-source stories are translated on demand (translateEnglishDemand) with
+// strict daily caps when an English reader opens them.
 // Every source reads what readers see now, as they see it, so nothing hidden or withdrawn is sent.
 // A text is its own key, so an edited one is translated again and an unchanged one never. A text the model leaves
 // out or answers unusably goes alone the next time a source still shows it; one whose request may have been billed
@@ -102,33 +104,36 @@ const shownFact = () => sql`EXISTS (
   WHERE fa.fact_id = f.id AND fa.role <> 'mention' AND ${storyReportCondition(new Date())})`;
 
 /**
- * Recent reports: selected and editor-indexed items of the last 7 days, and what 全部动态 lists from the last 3 days
- * (every list, feed, v1 and MCP exit shows them, and none asks for English on demand), queried strictly via partial
- * timeline indexes (no full-table scan or SQL SHA-256).
+ * Recent reports: selected and editor-indexed items of the last 7 days (full title + summary + reason),
+ * plus headline-only for unselected 全部动态 of the last 7 days (so /en/all, /en/feed/all.xml, v1 and MCP
+ * never show Chinese titles while deferring long cold summaries to human `english-demand` visits),
+ * queried strictly via partial timeline indexes (no full-table scan or SQL SHA-256).
  */
 async function recentTimelineItems(): Promise<Text[]> {
-  const rows = await sql<{ id: string; title: string; summary: string | null; reason: string | null }[]>`
-    SELECT p.article_id AS id, p.title, p.summary, ${SHOWN_REASON} AS reason
+  const rows = await sql<{ id: string; title: string; summary: string | null; reason: string | null; full: boolean }[]>`
+    SELECT p.article_id AS id, p.title, p.summary, ${SHOWN_REASON} AS reason,
+      (p.selected OR p.indexable) AS full
     FROM publications p JOIN sources s ON s.id = p.source_id
     WHERE s.participation_mode = 'editorial'
       AND (
         (p.visibility = 'public' AND p.selected AND p.timeline_at > now() - make_interval(days => ${RECENT_ITEM_DAYS}))
         OR (p.visibility = 'public' AND p.indexable AND p.timeline_at > now() - make_interval(days => ${RECENT_ITEM_DAYS}))
-        OR (${browsedCondition(new Date())} AND p.timeline_at > now() - make_interval(days => ${RECENT_DAYS}))
+        OR (${browsedCondition(new Date())} AND p.timeline_at > now() - make_interval(days => ${RECENT_ITEM_DAYS}))
       )
     ORDER BY p.selected DESC, p.timeline_at DESC
-    LIMIT 1200`;
-  return rows.flatMap(itemTexts);
+    LIMIT 2000`;
+  return rows.flatMap((r) => (r.full ? itemTexts(r) : [{ zh: r.title, kind: "headline" as const, item: r.id }]));
 }
 
 const ITEMS_UPDATED_CURSOR = "english.items_updated";
 
 /**
- * One ascending page of updated reports (selected / indexable, including summary-only, and 全部动态 of the last 30 days) starting from
- * the persisted `english.items_updated` watermark via `publications_updated_idx`. Because rows are ordered by
- * `(updated_at ASC, article_id ASC)`, edits to historical items are never evicted behind recent items and survive
- * arbitrarily long worker downtime. When paginating across >200 rows sharing a timestamp, keyset resumption
- * (`cursor.id !== ""`) uses strict `>` so pagination always terminates.
+ * One ascending page of updated reports (selected / indexable in full, including summary-only; unselected
+ * 全部动态 of the last 30 days headline-only) starting from the persisted `english.items_updated` watermark via
+ * `publications_updated_idx`. Because rows are ordered by `(updated_at ASC, article_id ASC)`, edits to
+ * historical items are never evicted behind recent items and survive arbitrarily long worker downtime. When
+ * paginating across >200 rows sharing a timestamp, keyset resumption (`cursor.id !== ""`) uses strict `>` so
+ * pagination always terminates.
  */
 async function nextUpdatedItemsPage(fallbackSince: Date): Promise<{
   texts: Text[];
@@ -142,8 +147,9 @@ async function nextUpdatedItemsPage(fallbackSince: Date): Promise<{
   const hasSaved = Number.isFinite(savedAt);
   const resumeId = hasSaved && typeof cursor?.value?.id === "string" && cursor.value.id.length > 0 ? cursor.value.id : null;
   const since = new Date(hasSaved ? savedAt - UPDATED_OVERLAP_MS : fallbackSince.getTime());
-  const rows = await sql<{ id: string; title: string; summary: string | null; reason: string | null; updated_at: Date }[]>`
-    SELECT p.article_id AS id, p.title, p.summary, ${SHOWN_REASON} AS reason, p.updated_at
+  const rows = await sql<{ id: string; title: string; summary: string | null; reason: string | null; full: boolean; updated_at: Date }[]>`
+    SELECT p.article_id AS id, p.title, p.summary, ${SHOWN_REASON} AS reason,
+      (p.selected OR p.indexable) AS full, p.updated_at
     FROM publications p JOIN sources s ON s.id = p.source_id
     WHERE s.participation_mode = 'editorial'
       AND p.visibility IN ('public', 'summary-only')
@@ -158,7 +164,12 @@ async function nextUpdatedItemsPage(fallbackSince: Date): Promise<{
   const nextCursor = hasMore && last
     ? { at: last.updated_at.toISOString(), id: last.id }
     : { at: queryStarted.toISOString(), id: "" };
-  return { texts: rows.flatMap(itemTexts), hasMore, nextCursor, sawRows: rows.length > 0 };
+  return {
+    texts: rows.flatMap((r) => (r.full ? itemTexts(r) : [{ zh: r.title, kind: "headline" as const, item: r.id }])),
+    hasMore,
+    nextCursor,
+    sawRows: rows.length > 0,
+  };
 }
 
 /** The hot ranking, the hot strip and search suggestions, and the leading events' pages. */

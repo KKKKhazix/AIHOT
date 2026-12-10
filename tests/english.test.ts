@@ -715,7 +715,7 @@ async function waitForCondition(check: () => Promise<boolean>, timeoutMs = 3_000
   assert.ok(await check(), "condition was not met before timeout");
 }
 
-test("value-tiered pre-translation covers recent 全部动态 but skips older unselected items and isolated single-source stories, while keeping multi-source indexable stories and historical selected items covered", { skip: ENGLISH === null }, async () => {
+test("value-tiered pre-translation translates headlines only for recent 7d 全部动态 without leaking Chinese across all 4 English exits, defers cold summaries to english-demand, and covers multi-source stories and historical selected items", { skip: ENGLISH === null }, async () => {
   const coldSrc = await source(`冷门来源${T}`);
   const multiSrcA = await source(`多源甲媒体${T}`);
   const multiSrcB = await source(`多源乙媒体${T}`);
@@ -728,10 +728,24 @@ test("value-tiered pre-translation covers recent 全部动态 but skips older un
   const coldPoolId = await unselectedReport(coldSrc, { title: `冷门未精选报道${T}`, summary: `冷门未精选摘要${T}。`, reason: `冷门隐藏理由${T}。`, score: 65 }, isolatedFact!.id);
   await sql`UPDATE publications SET timeline_at = now() - interval '10 days', updated_at = now() - interval '10 days' WHERE article_id = ${coldPoolId}`;
   const lowScoreId = await unselectedReport(coldSrc, { title: `低分池报道${T}`, summary: `低分池摘要${T}。`, score: 20 });
-  // A new unselected item 全部动态 lists (/en/all, the English all-feed, v1, MCP): translated in the background.
+  // Recent unselected 全部动态 items (both 2d and 5d old, inside the 7d window): headlines pre-translated in background,
+  // long summaries deferred to human english-demand visits.
   const browsedId = await unselectedReport(coldSrc, { title: `新近全部动态报道${T}`, summary: `新近全部动态摘要${T}。`, reason: `新近隐藏理由${T}。`, score: 55 });
   // Reached by the recent pass alone (its last update is older than any updated_at watermark).
   await sql`UPDATE publications SET timeline_at = now() - interval '2 days', updated_at = now() - interval '10 days' WHERE article_id = ${browsedId}`;
+  const fiveDayId = await unselectedReport(coldSrc, { title: `五天前全部动态报道${T}`, summary: `五天前全部动态摘要${T}。`, score: 55 });
+  await sql`UPDATE publications SET timeline_at = now() - interval '5 days', published_at = now() - interval '5 days', updated_at = now() - interval '10 days' WHERE article_id = ${fiveDayId}`;
+  // Unselected X post in 全部动态: headline-only English falls back card summary to English title (never blank or Chinese).
+  const xSeq = ++n;
+  const xUrl = `https://x.com/cold/status/${T}${xSeq}`;
+  const { articleId: browsedXId } = await upsertMaterial({
+    sourceId: coldSrc, url: xUrl, title: `冷门推文原文${T}`, language: "zh", bodyStatus: "ok", via: "fetch",
+    publishedAt: new Date(Date.now() - 2 * 3_600_000),
+    xPost: { tweetId: `cold-${T}-${xSeq}`, authorName: "ColdAuthor", handle: "coldauthor", text: `Cold tweet text ${T}` },
+  });
+  await sql`INSERT INTO analyses (article_id,input_revision,origin,relevance,category,tags,title_zh,summary_zh,reason_zh,score,selected)
+    VALUES (${browsedXId},1,'rule','pass','ai-models',ARRAY['模型发布'],${`新近推文动态${T}`},${`新近推文长摘要${T}。`},'内部理由',55,false)`;
+  await publishArticle(browsedXId, { releasedAt: new Date(Date.now() - 60_000) });
 
   // 2. Multi-source (>= 2) story whose reports are unselected and which has no digest/summary:
   // background must still translate its title, fact, and fallback origin excerpt so enIndexable & /en/stories stay green.
@@ -752,10 +766,74 @@ test("value-tiered pre-translation covers recent 全部动态 but skips older un
   await translateEnglish(RUN);
   const sent = requests.slice(before).flat();
 
-  // Recent 全部动态 is pre-translated (title and summary; an unselected report's reason is never shown, so never sent).
-  assert.ok(sent.includes(`新近全部动态报道${T}`) && sent.includes(`新近全部动态摘要${T}。`), "recent 全部动态 item is pre-translated");
+  // Recent 7d unselected 全部动态 pre-translates headline only; long summaries and hidden reasons skip background pre-translation.
+  assert.ok(sent.includes(`新近全部动态报道${T}`), "2-day-old 全部动态 headline is pre-translated");
+  assert.ok(sent.includes(`五天前全部动态报道${T}`), "5-day-old 全部动态 headline is pre-translated within 7d window");
+  assert.ok(!sent.includes(`新近全部动态摘要${T}。`), "unselected 全部动态 summary must skip wasteful background pre-translation");
+  assert.ok(!sent.includes(`五天前全部动态摘要${T}。`), "5-day-old unselected summary must skip background pre-translation");
   assert.ok(!sent.includes(`新近隐藏理由${T}。`), "an unselected report's hidden reason is never sent");
-  assert.ok(browsedId);
+
+  // Lock all 4 English exits (web /en/all, RSS /en/feed/all.xml, REST v1 + Agent Markdown, MCP get_latest):
+  // recent unselected items render clean English titles with zero leaked Chinese summaries.
+  const poolEn = await get("/api/site/en/pool?tab=all");
+  const poolCard = (poolEn.items as Array<Record<string, any>>).find((it) => it.id === browsedId);
+  assert.ok(poolCard, "recent unselected item appears in /api/site/en/pool");
+  assert.equal(poolCard.title, english(`新近全部动态报道${T}`));
+  assert.equal(poolCard.summary, null, "unselected news card omits untranslated Chinese summary");
+  assert.deepEqual(hanIn(poolCard.title), []);
+  const poolXCard = (poolEn.items as Array<Record<string, any>>).find((it) => it.id === browsedXId);
+  assert.ok(poolXCard, "recent unselected X item appears in /api/site/en/pool");
+  assert.equal(poolXCard.summary, english(`新近推文动态${T}`), "unselected X card falls back summary to English title");
+
+  const allFeedXml = await text("/en/feed/all.xml");
+  assert.ok(allFeedXml.includes(`/en/items/${browsedId}`), "/en/feed/all.xml carries headline-translated unselected item");
+  assert.ok(allFeedXml.includes(english(`新近全部动态报道${T}`)));
+  assert.deepEqual(allFeedXml.match(new RegExp(`${HAN.source}+`, "g")) ?? [], [], "/en/feed/all.xml must contain zero Han characters");
+
+  const v1All = await get("/api/v1/items?mode=all&window=7d&limit=100&lang=en");
+  const v1Card = (v1All.items as Array<Record<string, any>>).find((it) => it.id === browsedId);
+  assert.ok(v1Card, "/api/v1/items?mode=all&lang=en carries recent unselected item");
+  assert.equal(v1Card.title, english(`新近全部动态报道${T}`));
+  assert.equal(v1Card.summary, null, "v1 mode=all omits untranslated Chinese summary on unselected item");
+
+  const agentAll = await text("/api/v1/agent/latest?mode=all&window=7d&limit=30&lang=en");
+  assert.ok(agentAll.includes(english(`新近全部动态报道${T}`)), "/api/v1/agent/latest?mode=all&lang=en shows English headline");
+  assert.ok(!agentAll.includes(`新近全部动态摘要${T}`), "/api/v1/agent/latest?mode=all&lang=en leaks no Chinese summary");
+
+  const mcpAll = await tool(MCP_TOOL_NAMES.latest, { mode: "all", window: "7d", limit: 30, lang: "en" });
+  assert.ok(mcpAll.content[0]!.text.includes(english(`新近全部动态报道${T}`)), "MCP get_latest(mode=all, lang=en) shows English headline");
+  assert.ok(!mcpAll.content[0]!.text.includes(`新近全部动态摘要${T}`), "MCP get_latest(mode=all, lang=en) leaks no Chinese summary");
+  const mcpItem = (mcpAll.structuredContent.items as Array<Record<string, any>>).find((it) => it.id === browsedId);
+  assert.equal(mcpItem?.title, english(`新近全部动态报道${T}`));
+  assert.equal(mcpItem?.summary, null);
+
+  // Opening /en/items/:id in a human browser when title is ALREADY English and only summary is missing
+  // must return short waiting cache headers and enqueue QUEUES.englishDemand; running the demand job
+  // translates ONLY the deferred summary (skipping the already-translated title).
+  await ensureQueue(QUEUES.englishDemand);
+  const humanUa = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+  const detailTrigger = await app.inject({
+    method: "GET",
+    url: `/api/site/en/items/${browsedId}`,
+    headers: { "user-agent": humanUa, "x-real-ip": "203.0.113.41" },
+  });
+  assert.equal(detailTrigger.statusCode, 200);
+  assert.match(String(detailTrigger.headers["cache-control"]), /max-age=60,/, "headline-only item detail stays on short waiting TTL until summary arrives");
+  await waitForCondition(async () => {
+    const rows = await sql`SELECT id FROM pgboss.job WHERE name = ${QUEUES.englishDemand} AND data->>'id' = ${browsedId}`;
+    return rows.length > 0;
+  });
+  await sql`DELETE FROM settings WHERE key = 'english.demand_budget'`;
+  const beforeDemand = requests.length;
+  const demandTotals = await translateEnglishDemand({ kind: "item", id: browsedId });
+  const demandSent = requests.slice(beforeDemand).flat();
+  assert.ok(demandTotals.stored >= 1 && demandTotals.calls === 1);
+  assert.ok(demandSent.includes(`新近全部动态摘要${T}。`), "on-demand translates the deferred summary");
+  assert.ok(!demandSent.includes(`新近全部动态报道${T}`), "on-demand skips already-translated title");
+  const fullEnDetail = await get(`/api/site/en/items/${browsedId}`);
+  assert.equal(fullEnDetail.title, english(`新近全部动态报道${T}`));
+  assert.equal(fullEnDetail.summary, english(`新近全部动态摘要${T}。`));
+
   // Older unselected items, below-floor items and isolated single-source stories are NOT pre-translated in background.
   assert.ok(!sent.includes(`冷门未精选报道${T}`), "older unselected pool item must skip background pre-translation");
   assert.ok(!sent.includes(`冷门未精选摘要${T}。`), "older unselected pool summary must skip background pre-translation");
@@ -781,11 +859,13 @@ test("value-tiered pre-translation covers recent 全部动态 but skips older un
   await translateEnglish(RUN);
   assert.ok(requests.slice(beforeEdit).flat().includes(`历史精选改稿${T}`), "edited historical selected item (>24h ago) is caught via persisted english.items_updated watermark");
 
-  // An edit to an unselected item 全部动态 still lists (10 days old: past the recent pass, within 30 days) goes through the watermark.
+  // An edit to an unselected item 全部动态 still lists (10 days old: past the recent pass, within 30 days) goes through the watermark headline-only.
   await sql`UPDATE publications SET title = ${`冷门未精选改稿${T}`}, updated_at = now() WHERE article_id = ${coldPoolId}`;
   const beforeColdEdit = requests.length;
   await translateEnglish(RUN);
-  assert.ok(requests.slice(beforeColdEdit).flat().includes(`冷门未精选改稿${T}`), "an edit to a 10-day-old 全部动态 item is translated again");
+  const coldEditSent = requests.slice(beforeColdEdit).flat();
+  assert.ok(coldEditSent.includes(`冷门未精选改稿${T}`), "an edit to a 10-day-old 全部动态 item re-translates its title");
+  assert.ok(!coldEditSent.includes(`冷门未精选摘要${T}。`), "an edit to an unselected item still skips its long summary in background");
 
   // 4. Multi-source story reaching STORY_INDEX_MIN_SOURCES via a public mention report matches sitemap.ts / stories.ts.
   const mentionSrcA = await source(`提及归档甲${T}`);

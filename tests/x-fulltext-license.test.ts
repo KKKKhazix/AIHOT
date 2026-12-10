@@ -75,8 +75,12 @@ async function fixture(options: {
   await sql`INSERT INTO fact_articles (fact_id, article_id, role) VALUES (${savedFact!.id}, ${id}, 'report')`;
   await publishArticle(id, { releasedAt: minuteAgo });
   const [publication] = await sql`SELECT body_mode, eligible FROM publications WHERE article_id = ${id}`;
-  assert.equal(publication!.body_mode, options.full && (!options.bodyStatus || options.bodyStatus === "ok") ? "full" : "summary");
-  assert.equal(publication!.eligible, (!!summary || options.shape === "quote-only") && (!options.mode || options.mode === "editorial"));
+  if (!options.mode || options.mode === "editorial") {
+    assert.equal(publication!.body_mode, options.full && (!options.bodyStatus || options.bodyStatus === "ok") ? "full" : "summary");
+    assert.equal(publication!.eligible, !!summary || options.shape === "quote-only");
+  } else {
+    assert.equal(publication, undefined, `brand-new ${options.mode} articles never insert into publications`);
+  }
   return { id, source, key, fact, story, url, summary, main, zh, quoted, quotedZh, media, markers: [main, zh, quoted, quotedZh, media] };
 }
 
@@ -284,12 +288,24 @@ test("R10: summary-only and withdrawn visibility retain stricter detail and expo
   await get(`/items/${f.id}/markdown`, 404, /text\/plain/);
 });
 for (const mode of ["hot_signal", "isolated"] as const) {
-  test(`R10: ${mode} sources keep detail and Markdown unavailable`, async () => {
-    const f = await fixture({ full: true, mode });
+  test(`R10: ${mode} sources keep detail and Markdown unavailable (fresh 404 without publications row; downgraded editorial retracts)`, async () => {
+    const fresh = await fixture({ full: true, mode });
+    for (const path of [`/api/site/items/${fresh.id}`, `/api/site/items/${fresh.id}/original`]) {
+      await get(path, 404, /application\/problem\+json/);
+    }
+    await get(`/items/${fresh.id}/markdown`, 404, /text\/plain/);
+
+    // A previously published editorial source downgraded to isolated/hot_signal updates its existing row cleanly.
+    const downgraded = await fixture({ full: true, mode: "editorial" });
+    await sql`UPDATE sources SET participation_mode = ${mode} WHERE id = ${downgraded.source}`;
+    await publishArticle(downgraded.id);
+    const [pub] = await sql`SELECT eligible, visibility FROM publications WHERE article_id = ${downgraded.id}`;
+    assert.equal(pub!.eligible, false);
+    assert.equal(pub!.visibility, mode === "isolated" ? "withdrawn" : "public");
     const detailStatus = mode === "isolated" ? 410 : 404;
-    for (const path of [`/api/site/items/${f.id}`, `/api/site/items/${f.id}/original`]) {
+    for (const path of [`/api/site/items/${downgraded.id}`, `/api/site/items/${downgraded.id}/original`]) {
       await get(path, detailStatus, /application\/problem\+json/);
     }
-    await get(`/items/${f.id}/markdown`, 404, /text\/plain/);
+    await get(`/items/${downgraded.id}/markdown`, 404, /text\/plain/);
   });
 }

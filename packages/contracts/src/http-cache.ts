@@ -132,11 +132,41 @@ export function rewriteCacheControl(lifetime: ParsedCacheLifetime, nowMs: number
 
 const LIST_AND_STORY_PATH = /^\/(?:en(?:\.data)?$|_\.data$|(?:en\/)?(?:$|all(?:\/|\.data|$)|hot(?:\/|\.data|$)|stories(?:\/|\.data|$)|story\/|topics(?:\/|\.data|$)|feed|sitemap))/;
 const LIST_AND_STORY_API = /^\/api\/(?:v1|site)\/(?:en\/)?(?:items|timeline|pool|hot(?:-topics)?|stories|groups|topics|selected|search[-/]suggestions|stats|agent\/(?:latest|search|hot|stories))(?:\/|$)/;
+const HOT_PATH = /^\/(?:en\/)?hot(?:\/|\.data|$)/;
+const HOT_API = /^\/api\/(?:v1|site)\/(?:en\/)?(?:hot(?:-topics)?|search[-/]suggestions|agent\/hot)(?:\/|$)/;
 const REPORT_PATH = /^\/(?:en\/)?(?:daily|weekly|monthly|feed\/(?:daily|weekly|monthly)|sitemap)(?:\/|\.data|\.xml|$)/;
 const REPORT_API = /^\/api\/(?:v1|site)\/(?:en\/)?(?:dailies|weeklies|monthlies|reports|agent\/(?:daily|weekly|monthly))(?:\/|$)/;
 const STORY_OR_FULL_FEED = /^\/(?:en\/)?(?:stories(?:\/|\.data|$)|story\/|feed\/full|sitemap)|^\/api\/(?:v1|site)\/(?:en\/)?(?:agent\/)?stories(?:\/|$)/;
 const STORIES_ONLY = /^\/(?:en\/)?(?:stories(?:\/|\.data|$)|story\/|sitemap)|^\/api\/(?:v1|site)\/(?:en\/)?(?:agent\/)?stories(?:\/|$)/;
 const TOPIC_PATH = /^\/(?:en\/)?topics(?:\/|\.data|$)|^\/api\/site\/(?:en\/)?topics(?:\/|$)/;
+
+/** Single source of truth for every static public-cache invalidation scope. */
+export const STATIC_CACHE_SCOPES = [
+  "all",
+  "lists",
+  "hot",
+  "stories",
+  "reports",
+  "leaderboard",
+  "free-tokens",
+  "media-revocations",
+] as const;
+
+/** Single source of truth for every parameterized public-cache invalidation scope prefix. */
+export const PREFIXED_CACHE_SCOPES = [
+  "article:",
+  "content-wide:",
+  "reset:",
+  "lb-hide-article:",
+  "lb-unhide-article:",
+  "lb-hide-source:",
+  "lb-unhide-source:",
+] as const;
+
+export type StaticCacheScope = (typeof STATIC_CACHE_SCOPES)[number];
+export type PrefixedCacheScopePrefix = (typeof PREFIXED_CACHE_SCOPES)[number];
+export type PrefixedCacheScope = `${PrefixedCacheScopePrefix}${string}`;
+export type PublicCacheScope = StaticCacheScope | PrefixedCacheScope;
 
 /** The model leaderboard's own hide/unhide scopes for a withdrawn article or source: leaderboard exits only. */
 export const LEADERBOARD_NEWS_SCOPE = /^lb-(?:un)?hide-(?:article|source):/;
@@ -151,6 +181,9 @@ export function shouldEvictPath(pathname: string, scope: string): boolean {
   const path = canonicalCachePath(pathname);
   if (scope === "lists") {
     return LIST_AND_STORY_PATH.test(path) || LIST_AND_STORY_API.test(path);
+  }
+  if (scope === "hot") {
+    return HOT_PATH.test(path) || HOT_API.test(path);
   }
   if (scope === "stories") {
     return STORIES_ONLY.test(path);

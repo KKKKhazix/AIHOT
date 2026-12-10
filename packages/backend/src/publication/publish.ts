@@ -246,13 +246,22 @@ export async function publishArticle(articleId: string, options: PublishOptions 
 export async function republishTx(tx: Tx, articleId: string, options: PublishOptions = {}): Promise<PublishResult | null> {
   const published = await writePublication(tx, articleId, options);
   if (!published) return null;
-  const { result, existed, previousStoryId } = published;
+  const { result, existed, previousStoryId, sourceMode, entersPublicLists, previousEligible, previousVisibility } = published;
   // Body and translation writes announce their own changes; an unchanged projection needs no purge.
   if (existed && result.changed) {
-    await emit("articleChanged", {
-      id: articleId, reason: "republication", kind: result.changeKind, reduced: result.reduced, previousStoryIds: previousStoryId === null ? [] : [previousStoryId],
-    }, tx);
-  } else if (!existed && result.changed) {
+    // Non-editorial rows already off every public surface (e.g. legacy hot_signal rows) must not
+    // broadcast articleChanged or queue CDN purges unless they just left a public surface.
+    const affectsPublic = sourceMode === "editorial"
+      || result.reduced
+      || result.ledger !== null
+      || previousEligible
+      || previousVisibility !== result.visibility;
+    if (affectsPublic) {
+      await emit("articleChanged", {
+        id: articleId, reason: "republication", kind: result.changeKind, reduced: result.reduced, previousStoryIds: previousStoryId === null ? [] : [previousStoryId],
+      }, tx);
+    }
+  } else if (!existed && result.changed && entersPublicLists) {
     await notifyPublicCache("lists", tx);
   }
   return result;
@@ -263,7 +272,13 @@ export async function publishArticleTx(tx: Tx, articleId: string, options: Publi
 }
 
 async function writePublication(tx: Tx, articleId: string, options: PublishOptions): Promise<{
-  result: PublishResult; existed: boolean; previousStoryId: number | null;
+  result: PublishResult;
+  existed: boolean;
+  previousStoryId: number | null;
+  sourceMode: string;
+  entersPublicLists: boolean;
+  previousEligible: boolean;
+  previousVisibility: string | null;
 } | null> {
   const [article] = await tx<ArticleRow[]>`
     SELECT id, revision, source_id, url, title, language, published_at, discovered_at, timeline_at, backfill, body_status,
@@ -278,6 +293,11 @@ async function writePublication(tx: Tx, articleId: string, options: PublishOptio
   const [source] = await tx<SourceFacts[]>`
     SELECT id, name, kind, tier, participation_mode, site_fulltext, syndicate_fulltext FROM sources WHERE id = ${article.source_id}`;
   if (!source) return null;
+  const [previous] = await tx<PublicationRow[]>`SELECT * FROM publications WHERE article_id = ${articleId}`;
+  // Non-editorial material (hot_signal / isolated) is never inserted into publications; only an
+  // existing row (e.g. an editorial source downgraded away from editorial) is updated so stale
+  // visibility, eligibility, and media retract cleanly.
+  if (source.participation_mode !== "editorial" && !previous) return null;
   const [analysis] = await tx<AnalysisRow[]>`
     SELECT id, input_revision, relevance, category, tags, subjects, title_zh, summary_zh, reason_zh, score, selected, output
     FROM analyses WHERE article_id = ${articleId} ORDER BY input_revision DESC, id DESC LIMIT 1`;
@@ -287,7 +307,6 @@ async function writePublication(tx: Tx, articleId: string, options: PublishOptio
     LEFT JOIN stories s ON s.id = f.story_id
     WHERE fa.article_id = ${articleId} AND NOT ${latestCompositeCondition(sql`${articleId}`)} AND fa.role IN ('primary', 'report') AND (s.id IS NULL OR s.merged_into IS NULL)
     ORDER BY (fa.role = 'primary') DESC, fa.created_at LIMIT 1`;
-  const [previous] = await tx<PublicationRow[]>`SELECT * FROM publications WHERE article_id = ${articleId}`;
   // The seats of this article's facts (before and after) are settled in this transaction: take the
   // facts' locks first, in a fixed order, so two reports of one fact never settle it at once.
   const seatFacts = [...new Set([previous?.fact_id, membership?.fact_id].filter((x): x is number => typeof x === "number"))].sort((a, b) => a - b);
@@ -523,6 +542,10 @@ async function writePublication(tx: Tx, articleId: string, options: PublishOptio
     result: { articleId, changed, changeKind, selected, visibility, ledger, reduced },
     existed: !!previous,
     previousStoryId: previous?.story_id ?? null,
+    sourceMode: source.participation_mode,
+    entersPublicLists: source.participation_mode === "editorial" && visibility === "public" && eligible,
+    previousEligible: previous?.eligible ?? false,
+    previousVisibility: previous?.visibility ?? null,
   };
 }
 

@@ -459,7 +459,7 @@ test("freshTokens clamps cached > prompt to zero and stopsBatchRun classifies ru
   assert.equal(stopsBatchRun(new ReceiptUnknownError(1, "lost")), false);
 });
 
-test("completeReceipt slims chat traces on write while pruneCompletedReceiptResponses compacts legacy chat and 3d collection feeds without paying twice", async () => {
+test("paidRequest slims chat responses before Tx 2 write while completeReceipt and pruneCompletedReceiptResponses compact legacy rows without paying twice", async () => {
   const service = `invariant-prune-${tag()}`;
   const chatCutoff = new Date("2026-10-01T00:00:00Z");
   const collectionCutoff = new Date("2026-10-28T00:00:00Z");
@@ -468,6 +468,7 @@ test("completeReceipt slims chat traces on write while pruneCompletedReceiptResp
   const freshAt = new Date("2026-10-29T00:00:00Z");
   const chatSubject = `prune-chat-${tag()}`;
   const immediateSubject = `slim-now-${tag()}`;
+  const reqPreSlim = { service, model: "m1", purpose: "analyze", subject: `preslim-${tag()}`, identity: { k: "preslim" } };
   const reqEval = { service, model: "m1", purpose: "eval_relation_pair", subject: "eval-item", identity: { k: "eval" }, requestSummary: { promptVersion: "v1" } };
   const reqReceived = { service, model: "m1", purpose: "analyze", subject: "received-item", identity: { k: "rec" } };
   const reqLegacyRecent = { service, model: "m1", purpose: "analyze", subject: "recent-item", identity: { k: "recent" } };
@@ -477,7 +478,28 @@ test("completeReceipt slims chat traces on write while pruneCompletedReceiptResp
   answer = () => '{"ok":true}';
   await sql`UPDATE budgets SET per_minute = 1000, per_hour = 1000, per_day = 1000 WHERE service = 'deepseek'`;
   try {
-    // 1. Write-time slimming: completeReceipt immediately strips reasoning/envelope while keeping chatJson zero-cost replay + ledger intact.
+    // 0. Pre-write in-memory slimming: Tx 2 persists the slimmed payload immediately (status='received', before completeReceipt),
+    // stripping reasoning_content and envelope metadata so large TOAST chunks are never written once only to be rewritten.
+    const preSlim = await paidRequest(reqPreSlim, async () => ({
+      response: {
+        id: "chatcmpl-preslim",
+        choices: [{ message: { content: '{"ok":true}', reasoning_content: "long-thought" }, finish_reason: "stop" }],
+        usage,
+        _latencyMs: 320,
+      },
+      usage,
+    }));
+    const [preSlimRow] = await sql<{ status: string; response: Record<string, any> }[]>`
+      SELECT status, response FROM receipts WHERE id = ${preSlim.receiptId}`;
+    assert.equal(preSlimRow!.status, "received");
+    assert.deepEqual(preSlimRow!.response, {
+      choices: [{ message: { content: '{"ok":true}' }, finish_reason: "stop" }],
+      usage,
+      _slimmed: true,
+    });
+    assert.deepEqual(preSlim.response, preSlimRow!.response);
+
+    // 1. Write-time slimming via chatJson + legacy completeReceipt fallback: keeps zero-cost replay and ledger intact.
     const immediateReq = {
       model: "deepseek-flash",
       purpose: "score_article",
@@ -488,7 +510,20 @@ test("completeReceipt slims chat traces on write while pruneCompletedReceiptResp
       schema: z.object({ ok: z.boolean() }),
     };
     const immediateChat = await chatJson(immediateReq);
-    await sql`UPDATE receipts SET response = jsonb_set(response, '{choices,0,message,reasoning_content}', '"long-thought"'::jsonb),
+    const [receivedRow] = await sql<{ status: string; response: Record<string, any> }[]>`
+      SELECT status, response FROM receipts WHERE id = ${immediateChat.receiptId}`;
+    assert.equal(receivedRow!.status, "received");
+    assert.deepEqual(receivedRow!.response, {
+      choices: [{ message: { content: '{"ok":true}' } }],
+      usage,
+      _slimmed: true,
+    });
+    // Simulate a legacy pre-deploy 'received' row carrying un-slimmed reasoning_content; completeReceipt still compacts it.
+    await sql`UPDATE receipts SET response = jsonb_build_object(
+          'id', 'chatcmpl-legacy-received',
+          'choices', jsonb_build_array(jsonb_build_object('message', jsonb_build_object('content', '{"ok":true}', 'reasoning_content', 'long-thought'))),
+          'usage', ${sql.json(usage)}
+        ),
         request_id = 'req-now', cost = 0.12, currency = 'CNY', cost_basis = 'estimated'
       WHERE id = ${immediateChat.receiptId}`;
     await completeReceipt(sql, immediateChat.receiptId);
@@ -551,11 +586,15 @@ test("completeReceipt slims chat traces on write while pruneCompletedReceiptResp
     await completeReceipt(sql, evalRes.receiptId);
     await sql`UPDATE receipts SET created_at = ${oldAt}, completed_at = ${oldAt} WHERE id = ${evalRes.receiptId}`;
 
-    const recRes = await paidRequest(reqReceived, async () => ({ response: { choices: [{ message: { content: '{"unapplied":true}', reasoning_content: "keep" } }] }, usage }));
-    await sql`UPDATE receipts SET created_at = ${oldAt} WHERE id = ${recRes.receiptId}`;
+    const recRes = await paidRequest(reqReceived, async () => ({ response: { choices: [{ message: { content: '{"unapplied":true}' } }] }, usage }));
+    await sql`UPDATE receipts SET created_at = ${oldAt},
+      response = ${sql.json({ choices: [{ message: { content: '{"unapplied":true}', reasoning_content: "keep" } }] })}
+      WHERE id = ${recRes.receiptId}`;
 
-    const recentLegacyRes = await paidRequest(reqLegacyRecent, async () => ({ response: { choices: [{ message: { content: '{"fresh":true}', reasoning_content: "keep" } }] }, usage }));
-    await sql`UPDATE receipts SET status = 'completed', created_at = ${midAt}, completed_at = ${midAt} WHERE id = ${recentLegacyRes.receiptId}`;
+    const recentLegacyRes = await paidRequest(reqLegacyRecent, async () => ({ response: { choices: [{ message: { content: '{"fresh":true}' } }] }, usage }));
+    await sql`UPDATE receipts SET status = 'completed', created_at = ${midAt}, completed_at = ${midAt},
+      response = ${sql.json({ choices: [{ message: { content: '{"fresh":true}', reasoning_content: "keep" } }] })}
+      WHERE id = ${recentLegacyRes.receiptId}`;
 
     const count = await pruneCompletedReceiptResponses(chatCutoff, { collectionBefore: collectionCutoff });
     assert.equal(count, 2, "only legacy >chatCutoff chat and >collectionCutoff windowed collection payloads are compacted");
@@ -604,6 +643,33 @@ test("completeReceipt slims chat traces on write while pruneCompletedReceiptResp
     assert.equal(recentRow!.response.choices[0].message.reasoning_content, "keep");
   } finally {
     await sql`DELETE FROM receipts WHERE service = ${service} OR subject IN (${immediateSubject}, ${chatSubject}, ${reqJinaMid.subject}, ${reqJinaFresh.subject}, ${reqTweet.subject})`;
+  }
+});
+
+test("paidRequest skips DELETE FROM settings when no stop row exists and clears an expired stop row on recovery", async () => {
+  const service = `stop-skip-${tag()}`;
+  const model = "m1";
+  const stopKey = providerStopKey(service, model);
+  const queries: string[] = [];
+  const origDebug = sql.options.debug;
+  sql.options.debug = ((_conn: number, query: string) => { queries.push(query); }) as typeof sql.options.debug;
+  try {
+    await paidRequest({ service, model, purpose: "test", identity: { k: "healthy" } }, async () => ({ response: { ok: true } }));
+    assert.equal(queries.some((q) => /DELETE\s+FROM\s+settings/i.test(q)), false, "healthy call with no stop row must not DELETE FROM settings");
+
+    // Seed an expired stop row; the next successful call must observe it in Tx 1 and clear it in Tx 2.
+    await sql`INSERT INTO settings (key, value, updated_by)
+      VALUES (${stopKey}, jsonb_build_object('until', ${new Date(Date.now() - 60_000).toISOString()}::text, 'refusedAt', now() - interval '20 minutes'), 'receipts')
+      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`;
+    queries.length = 0;
+    await paidRequest({ service, model, purpose: "test", identity: { k: "recover" } }, async () => ({ response: { ok: true } }));
+    assert.equal(queries.some((q) => /DELETE\s+FROM\s+settings/i.test(q)), true, "expired stop row must be cleared on next success");
+    const remaining = await sql`SELECT key FROM settings WHERE key = ${stopKey}`;
+    assert.equal(remaining.length, 0);
+  } finally {
+    sql.options.debug = origDebug;
+    await sql`DELETE FROM settings WHERE key = ${stopKey}`;
+    await sql`DELETE FROM receipts WHERE service = ${service}`;
   }
 });
 

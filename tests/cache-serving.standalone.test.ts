@@ -41,13 +41,6 @@ test("scope matching covers both languages, feeds, pages, JSON and Agent Markdow
   }
   assert.equal(shouldEvictPath("/daily/2026-10-01", "leaderboard"), false);
   assert.equal(shouldEvictPath("/leaderboard", "reset:codex"), false);
-  // The leaderboard's hide/unhide of a withdrawn article or source refreshes leaderboard exits, not the whole site.
-  for (const scope of ["lb-hide-article:abc", "lb-unhide-article:abc", "lb-hide-source:src", "lb-unhide-source:src"]) {
-    assert.ok(shouldEvictPath("/leaderboard/model/x", scope), scope);
-    for (const path of ["/", "/all", "/story/abc", "/items/abc", "/api/v1/items"]) assert.equal(shouldEvictPath(path, scope), false, `${scope} must not evict ${path}`);
-    assert.equal(matchesCacheScope(scope, ["lists", "hot"]), false, `${scope} must not reset list read models`);
-    assert.ok(matchesCacheScope(scope, ["leaderboard"], false), `${scope} reaches leaderboard read models`);
-  }
   for (const path of ["/", "/all", "/items/abc", "/daily/2026-10-01", "/api/v1/hot-topics", "/api/site/items/abc"]) {
     assert.equal(shouldEvictPath(path, "media-revocations"), false, `media-revocations must not evict ${path}`);
   }

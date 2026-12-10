@@ -72,3 +72,52 @@ test("outline keyboard scrolling stays inside its boundary in WebKit", async () 
     await web.stop();
   }
 });
+
+// Clicking back-to-top returned the article body to the top while leaving scrolled article rails
+// and the nested outline stuck partway down.
+test("back to top resets scrolled article rails and outline", async () => {
+  const outline = Array.from({ length: 40 }, (_, i) => ({ id: `section-${i}`, level: 2, text: `Section ${i}` }));
+  const item = itemDetail({
+    id: "back-to-top-rails", title: "回顶联动检查", reason: "固定推荐理由。".repeat(12), tags: ["标签甲", "标签乙", "标签丙", "标签丁"], outline,
+    body: { zh: outline.map((o) => `<h2 id="${o.id}">${o.text}</h2><p>${"固定正文。".repeat(100)}</p>`).join(""), original: null, zhKind: "original", complete: true },
+  });
+  const web = await startWebServer(fakeApi((url) => (url.pathname === "/api/site/items/back-to-top-rails" ? item : undefined)));
+  const cases = [
+    { name: "chromium side", engine: chromium, launch: { channel: "chromium" as const }, viewport: { width: 1280, height: 560 }, expectedRails: 1 },
+    { name: "chromium 2xl", engine: chromium, launch: { channel: "chromium" as const }, viewport: { width: 1600, height: 420 }, expectedRails: 2 },
+    { name: "webkit side", engine: webkit, launch: {}, viewport: { width: 1280, height: 560 }, expectedRails: 1 },
+  ];
+  try {
+    for (const c of cases) {
+      const browser = await c.engine.launch(c.launch);
+      try {
+        const page = await browser.newPage({ viewport: c.viewport });
+        await visit(page, web.origin + "/items/back-to-top-rails");
+        const nav = page.getByRole("navigation", { name: "本文目录" });
+        await expect(nav).toBeVisible();
+        const rails = page.locator("main aside > div:visible");
+        assert.equal(await rails.count(), c.expectedRails, `${c.name}: visible rail count`);
+
+        await page.evaluate(() => window.scrollTo(0, 2000));
+        await rails.evaluateAll((els) => { for (const el of els) el.scrollTop = 90; });
+        await nav.evaluate((n) => { n.scrollTop = 200; });
+
+        const beforeRails = await rails.evaluateAll((els) => els.map((el) => el.scrollTop));
+        assert.ok(beforeRails.every((top) => top > 0), `${c.name}: every visible rail scrolled before clicking back to top (${beforeRails.join(",")})`);
+        assert.ok((await nav.evaluate((n) => n.scrollTop)) > 0, `${c.name}: outline scrolled before clicking back to top`);
+
+        const backToTop = page.getByRole("button", { name: "回到顶部" });
+        await expect(backToTop).toHaveCSS("opacity", "1");
+        await backToTop.click();
+
+        await expect.poll(() => page.evaluate(() => window.scrollY), { message: `${c.name}: window returns to top` }).toBe(0);
+        await expect.poll(() => rails.evaluateAll((els) => els.map((el) => el.scrollTop)), { message: `${c.name}: rails return to top` }).toEqual(beforeRails.map(() => 0));
+        await expect.poll(() => nav.evaluate((n) => n.scrollTop), { message: `${c.name}: outline returns to top` }).toBe(0);
+      } finally {
+        await browser.close();
+      }
+    }
+  } finally {
+    await web.stop();
+  }
+});

@@ -122,7 +122,7 @@ node scripts/init-env.ts --llm-key <your model API key>
 docker compose up -d --build
 ```
 
-Open <http://localhost:3000>. The admin is at `/admin`, and the admin password is `ADMIN_PASSWORD` in `.env`. Content starts to appear after a minute or two, and the first import takes about half an hour to process.
+Open <http://localhost:3000>. Content starts to appear after a minute or two, and the first import takes about half an hour to process. Manage sources and operations via `industry/sources.json` and the backend ops functions in `packages/backend/src/admin/`.
 
 For machines without Node, servers in mainland China, domains and HTTPS, or running directly on Linux or macOS without Docker (WSL2 on Windows), see [Deployment](docs/deploy.md).
 

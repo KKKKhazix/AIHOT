@@ -122,7 +122,7 @@ node scripts/init-env.ts --llm-key <your model API key>
 docker compose up -d --build
 ```
 
-<http://localhost:3000> を開いてください。管理画面は `/admin` にあり、管理者パスワードは `.env` の `ADMIN_PASSWORD` です。1〜2 分でコンテンツが表示され始め、最初の取り込みの処理には 30 分ほどかかります。
+<http://localhost:3000> を開いてください。1〜2 分でコンテンツが表示され始め、最初の取り込みの処理には 30 分ほどかかります。ソース管理や日々の運用は `industry/sources.json` と `packages/backend/src/admin/` のバックエンド関数から行います。
 
 Node のないマシン、中国本土のサーバー、ドメインと HTTPS、Docker を使わずに Linux や macOS（Windows では WSL2）で直接動かす方法については、[デプロイ](docs/deploy.md)をご覧ください。
 

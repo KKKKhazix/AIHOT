@@ -46,6 +46,15 @@ export function NavigationProgress({ active, immediate = false }: { active: bool
   );
 }
 
+/** Scroll the page and any page-owned scrollable rails (article rails, outline) back to the top together. */
+function scrollPageToTop() {
+  const behavior = scrollBehavior();
+  window.scrollTo({ top: 0, behavior });
+  for (const el of document.querySelectorAll<HTMLElement>("[data-scroll-top]")) {
+    if (el.scrollTop > 0) el.scrollTo({ top: 0, behavior });
+  }
+}
+
 /** Round "back to top" button once the reader has scrolled a screen or so (desktop; on phones the tab bar does it). */
 export function BackToTop() {
   const t = useT();
@@ -71,7 +80,7 @@ export function BackToTop() {
     <button
       type="button"
       aria-label={t("回到顶部", "Back to top")}
-      onClick={() => window.scrollTo({ top: 0, behavior: scrollBehavior() })}
+      onClick={scrollPageToTop}
       className={`fixed bottom-[max(24px,env(safe-area-inset-bottom))] right-[max(24px,env(safe-area-inset-right))] z-30 hidden size-11 items-center justify-center rounded-full border border-line bg-surface text-ink-2 shadow-[var(--shadow-soft)] transition-[opacity,translate,scale,color] hover:text-ink active:scale-[0.97] lg:flex ${
         shown ? "translate-y-0 opacity-100 duration-(--dur-move)" : "pointer-events-none translate-y-2 opacity-0 duration-(--dur-leave)"
       }`}

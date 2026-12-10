@@ -243,7 +243,7 @@ export async function retryReleasedReceiptJobs(): Promise<number> {
 /** The worker's handler for one queue (jobs/*.ts), called with each job's data. */
 export async function work<Q extends QueueName>(boss: PgBoss, name: Q, options: WorkOptions, handler: (data: JobData[Q]) => Promise<unknown>): Promise<void> {
   await ensureQueue(name);
-  await boss.work<JobData[Q]>(name, options, async ([job]) => {
+  await boss.work<JobData[Q]>(name, { notifyPollingIntervalSeconds: 60, ...options }, async ([job]) => {
     if (!job) return undefined;
     const started = performance.now();
     try {
@@ -264,7 +264,7 @@ export async function work<Q extends QueueName>(boss: PgBoss, name: Q, options: 
 export async function workModuleQueues(boss: PgBoss): Promise<void> {
   for (const queue of serverModules().flatMap((m) => m.queues ?? [])) {
     await ensureQueue(queue.name, { notify: true, ...queue.options });
-    await boss.work(queue.name, { ...queue.worker, perJobResults: true }, async (jobs) => {
+    await boss.work(queue.name, { notifyPollingIntervalSeconds: 60, ...queue.worker, perJobResults: true }, async (jobs) => {
       const started = performance.now();
       try {
         const output = await queue.run(jobs.map(job => job.data) as never[]);

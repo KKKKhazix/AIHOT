@@ -8,7 +8,8 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { after, before, test } from "node:test";
 import { sql, closeDb } from "@aihot/backend/db";
-import { stopBoss } from "@aihot/backend/jobs/queue";
+import { QUEUES, stopBoss } from "@aihot/backend/jobs/queue";
+import { publishArticle } from "@aihot/backend/publication/publish";
 import { upsertMaterial } from "@aihot/backend/content/materials";
 import { markStalePendingReceipts } from "@aihot/backend/providers/receipts";
 import { autoReleaseUnknownReceipts } from "@aihot/backend/operations/recover";
@@ -192,6 +193,9 @@ test("SIGKILL after responses are saved but before the business commit reuses al
   assert.deepEqual(analysis!.receipt_ids.map(String).sort(), receivedIds.slice().sort());
   assert.equal((await sql`SELECT 1 FROM receipts WHERE subject=${subject} AND status='completed'`).length, 5);
   assert.equal((await sql`SELECT 1 FROM receipt_attempts a JOIN receipts r ON r.id=a.receipt_id WHERE r.subject=${subject}`).length, 5);
+  assert.equal((await sql`SELECT 1 FROM publications WHERE article_id=${articleId}`).length, 0, "brand-new editorial report defers initial publication to grouping (single publish)");
+  assert.equal((await sql`SELECT 1 FROM pgboss.job WHERE name=${QUEUES.group} AND data->>'articleId'=${articleId}`).length, 1, "grouping job is queued immediately after analysis");
+  await publishArticle(articleId);
   assert.deepEqual({ ...(await sql`SELECT selected, selection_candidate FROM publications WHERE article_id=${articleId}`)[0] },
     { selected: false, selection_candidate: true }, "saved analysis nominates a candidate while news identity is pending");
 });

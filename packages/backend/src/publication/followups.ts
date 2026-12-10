@@ -43,8 +43,8 @@ async function read(storyPublicId: string, now: Date): Promise<StoryFollowup[] |
   const members = await sql<Member[]>`
     SELECT p.fact_id, f.public_id AS fact_public_id, p.article_id AS id, p.title, s.id AS source_id, s.name AS source_name,
       p.body_mode, p.score, p.timeline_at, p.sort_at, ${REPRESENTATIVE_COLUMNS}
-    FROM stories st JOIN publications p ON p.story_id = st.id JOIN sources s ON s.id = p.source_id JOIN facts f ON f.id = p.fact_id
-    WHERE st.id = ${found.storyId} AND st.merged_into IS NULL AND ${selectedCondition(now)} AND ${ownFactEvidenceCondition()}`;
+    FROM stories st JOIN facts f ON f.story_id = st.id JOIN publications p ON p.fact_id = f.id JOIN sources s ON s.id = p.source_id
+    WHERE st.id = ${found.storyId} AND st.merged_into IS NULL AND p.story_id = st.id AND ${selectedCondition(now)} AND ${ownFactEvidenceCondition()}`;
   const byFact = new Map<number, Member[]>();
   for (const m of members) byFact.set(m.fact_id, [...(byFact.get(m.fact_id) ?? []), m]);
   if (byFact.size === 0) return null;

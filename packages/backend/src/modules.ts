@@ -22,8 +22,17 @@ export interface Scheduled {
   cron: string;
   run: () => Promise<unknown>;
   missed?: "skip" | "once";
-  /** Read when the worker starts, after the modules are installed: false removes the schedule and its execution queue; run history remains. */
+  /** Read when the worker starts, after the modules are installed: false removes the schedule; run history remains. */
   when?: () => boolean;
+  /**
+   * High-frequency schedules can omit idle `job_runs` rows between periodic heartbeats (ms).
+   * Runs that throw, report work (`hasWork`), report an anomaly (`isAnomaly`), or recover always persist.
+   */
+  quietHeartbeatMs?: number;
+  /** True when a successful run produced real work that should be logged immediately to `job_runs`. */
+  hasWork?: (result: unknown) => boolean;
+  /** True when a successful run observed an anomaly (e.g. probe failures); persists each anomalous tick and its recovery. */
+  isAnomaly?: (result: unknown) => boolean;
 }
 
 /** A model step (editorial/models.ts); its default model comes from site/models.ts, else `default`. */

@@ -6,6 +6,7 @@ import { setOriginConcurrencyLimit } from "@aihot/backend/lib/http-fetch";
 import { dispatchLocalCacheInvalidation, listenPublicCache } from "@aihot/backend/lib/cache-notify";
 import { closeDb, setDbSessionTimeouts } from "@aihot/backend/db";
 import { getBoss, stopBoss, workModuleQueues } from "@aihot/backend/jobs/queue";
+import { stopScheduler } from "@aihot/backend/jobs/scheduler";
 import { installModules, startModules, stopModules } from "@aihot/backend/modules";
 import { SERVER_MODULES } from "@aihot/site/modules/server";
 import { registerContentJobs } from "@aihot/backend/jobs/content";
@@ -54,7 +55,7 @@ const shutdown = async () => {
   console.log(JSON.stringify({ level: "info", svc: "worker", release, msg: "worker stopping" }));
   clearInterval(heartbeat);
   const searchIndexStopped = stopSearchIndex();
-  await stopBoss();
+  await Promise.all([stopScheduler(), stopBoss()]);
   await stopCacheListener();
   await searchIndexStopped;
   await stopModules();

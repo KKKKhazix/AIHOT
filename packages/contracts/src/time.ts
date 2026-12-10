@@ -20,6 +20,21 @@ export function beijingIso(instant: Date | string | number): string {
   return `${new Date(new Date(instant).getTime() + OFFSET_MS).toISOString().slice(0, 23)}+08:00`;
 }
 
+/** Calendar components of the instant in Beijing time (UTC+8, no DST). */
+export function beijingParts(instant: Date | string | number): {
+  year: number; month: number; day: number; hour: number; minute: number; weekday: number;
+} {
+  const d = new Date(new Date(instant).getTime() + OFFSET_MS);
+  return {
+    year: d.getUTCFullYear(),
+    month: d.getUTCMonth() + 1,
+    day: d.getUTCDate(),
+    hour: d.getUTCHours(),
+    minute: d.getUTCMinutes(),
+    weekday: d.getUTCDay(),
+  };
+}
+
 /**
  * "9月28日" of a calendar date (YYYY-MM-DD). Given `today` (YYYY-MM-DD, Beijing), a day of another year carries its
  * year, so an archived item is not read as this year's: "2019年2月19日".

@@ -4,10 +4,11 @@
 // daily archive counting 400 issues beside a masthead that numbers 405.
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
-import type { ReportDetail, ReportKind, ReportNavigationEntry } from "@aihot/contracts/reports";
+import type { ReportCitation, ReportDetail, ReportKind, ReportNavigationEntry } from "@aihot/contracts/reports";
 import { ENGLISH } from "@aihot/contracts/english";
 import { isoWeekLabel } from "@aihot/contracts/time";
-import { archiveGroups, dailyWindowLabel, neighbourLabel, periodGrid, recentIssues } from "../app/features/report/format.ts";
+import { linkMentions } from "@aihot/contracts/mentions";
+import { archiveGroups, dailyWindowLabel, neighbourLabel, periodGrid, recentIssues, trimReportForLoader } from "../app/features/report/format.ts";
 import { fakeApi, startWebServer, type WebServer } from "./web-server.ts";
 
 const kinds: ReportKind[] = ["daily", "weekly", "monthly"];
@@ -130,4 +131,80 @@ test("daily masthead displays the Beijing coverage window in Chinese and English
   const weeklyRes = await fetch(`${web.origin}/weekly/${keys.weekly[0]!}`);
   assert.equal(weeklyRes.status, 200, web.logs());
   assert.doesNotMatch(masthead(await weeklyRes.text()), /收录/);
+});
+
+test("trimReportForLoader preserves exact linkMentions output across deduplicated lead stories, perText caps, and holder spans", () => {
+  const cite = (itemId: string, summary: string): ReportCitation => ({
+    itemId,
+    title: `Title ${itemId}`,
+    summary,
+    sourceId: "src-1",
+    sourceName: "Source",
+    sourceUrl: `https://example.com/${itemId}`,
+    sourceIconUrl: null,
+    firstParty: false,
+    publishedAt: "2026-11-20T00:00:00Z",
+    available: true,
+  });
+  const mentions = [
+    { href: "/leaderboard/m1", names: ["AlphaOne"] },
+    { href: "/leaderboard/m2", names: ["BetaTwo"] },
+    { href: "/leaderboard/m3", names: ["GammaThree"] },
+    { href: "/leaderboard/m4", names: ["DeltaFour"] },
+    { href: "/leaderboard/gpt5", names: ["GPT-5"] },
+    { href: "/leaderboard/gpt5-pro", names: ["GPT-5 Pro"] },
+    { href: null, names: ["SharedBox"] },
+    { href: "/leaderboard/unused", names: ["NeverMentionedModel"] },
+  ];
+  const full: ReportDetail = {
+    kind: "daily",
+    key: "2026-11-20",
+    issueNumber: 1,
+    title: "Test",
+    generatedAt: "2026-11-20T08:00:00Z",
+    lead: { title: "Lead", leadParagraph: "Lead mentions SharedBox today." },
+    leadItemId: "lead-1",
+    overview: null,
+    highlights: [cite("s1", "Highlight summary should be dropped")],
+    sections: [{
+      key: "models",
+      label: "Models",
+      summary: null,
+      items: [
+        // Deduplicated lead story mentions AlphaOne, which must NOT steal AlphaOne's slot from s1.
+        cite("lead-1", "Hidden lead summary mentioning AlphaOne."),
+        // Visible story hits perText=3 (AlphaOne, BetaTwo, GammaThree), then mentions GPT-5 Pro (holder!) and DeltaFour.
+        cite("s1", "AlphaOne, BetaTwo, GammaThree, GPT-5 Pro and DeltaFour."),
+        // Duplicate of s1 must also be deduplicated.
+        cite("s1", "AlphaOne, BetaTwo, GammaThree, GPT-5 Pro and DeltaFour."),
+        // Second visible story mentions GPT-5 Pro again: GPT-5 must NEVER falsely link inside GPT-5 Pro!
+        cite("s2", "Benchmarking GPT-5 Pro against DeltaFour."),
+      ],
+    }],
+    flashes: [cite("f1", "Flash summary dropped")],
+    cover: null,
+    metrics: {},
+    readingMinutes: 1,
+    prev: null,
+    next: null,
+    mentions,
+  };
+
+  const trimmed = trimReportForLoader(full);
+  assert.equal(trimmed.mentions.some((m) => m.href === "/leaderboard/unused"), false, "unused mentions must be trimmed");
+  assert.equal(trimmed.highlights[0]?.summary, null, "highlight summary stripped");
+  assert.equal(trimmed.flashes[0]?.summary, null, "flash summary stripped");
+  assert.equal("sourceId" in trimmed.sections[0]!.items[0]!, false, "sourceId stripped from story citations");
+
+  // Exact same visible texts that ReportPaper passes to linkMentions():
+  const visibleTexts = [
+    full.lead!.leadParagraph,
+    full.sections[0]!.items[1]!.summary,
+    full.sections[0]!.items[3]!.summary,
+  ];
+  assert.deepEqual(
+    linkMentions(visibleTexts, trimmed.mentions),
+    linkMentions(visibleTexts, full.mentions),
+    "trimmed mentions must yield byte-for-byte identical linkMentions runs including holder spans",
+  );
 });

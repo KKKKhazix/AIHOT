@@ -9,7 +9,7 @@ import { breadcrumbLd, pageMeta, reportDescription, reportLd, reportTitle, title
 import { beijingDate } from "@aihot/contracts/time";
 import { ReportLayout } from "../features/report/ReportLayout";
 import { ReportPaper, reportOutline } from "../features/report/ReportPaper";
-import { KIND_PATH, archiveGroups, feedLink, kindFromPath } from "../features/report/format";
+import { KIND_PATH, archiveGroups, feedLink, kindFromPath, trimReportForLoader } from "../features/report/format";
 import type { Screen } from "../components/shell/screens";
 import { apiIn, L, localeOf, translator, useLocale } from "../lib/i18n";
 
@@ -33,7 +33,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   const sharedSeconds = Number.isFinite(generatedMs) && Date.now() - generatedMs >= 24 * 3600_000 ? 86_400 : 3600;
   const waitingEn = report.enIndexable === false;
   const ttl = waitingEn ? Math.min(sharedSeconds, WAITING_ENGLISH_SECONDS) : titleCacheSeconds(sharedSeconds, locale, title);
-  return cachedPage(ttl, { report, title, index, today: beijingDate(Date.now()) }, upstream);
+  return cachedPage(ttl, { report: trimReportForLoader(report), title, index, today: beijingDate(Date.now()) }, upstream);
 }
 
 export function meta({ loaderData, location }: Route.MetaArgs) {

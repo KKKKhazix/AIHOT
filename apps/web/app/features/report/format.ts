@@ -1,5 +1,6 @@
 // Names, dates and grouping for daily, weekly and monthly reports.
-import { REPORT_KINDS, REPORT_NAMES, REPORT_NAMES_EN, reportDateLabel, reportDateLabelEn, type ReportNavigationEntry, type ReportKind } from "@aihot/contracts/reports";
+import { REPORT_KINDS, REPORT_NAMES, REPORT_NAMES_EN, reportDateLabel, reportDateLabelEn, type ReportCitation, type ReportDetail, type ReportNavigationEntry, type ReportKind } from "@aihot/contracts/reports";
+import { prepareMentionLookup } from "@aihot/contracts/mentions";
 import { beijingDate, beijingTime, isoWeekLabel, isoWeekRange, longDateEn, monthDay as engineMonthDay, monthDayEn } from "@aihot/contracts/time";
 import { EDITION_WHEN, REPORTS, SITE, subjectAfter } from "@aihot/site";
 import { ENGLISH } from "@aihot/contracts/english";
@@ -152,6 +153,66 @@ export const EDITION: Record<ReportKind, Phrase> = {
   weekly: L("每周一出刊", "Published every Monday"),
   monthly: L("每月 1 日出刊", "Published on the 1st of each month"),
 };
+
+/**
+ * Trims report fields unused by SSR/client rendering before serializing into React Router loaderData:
+ * keeps only mention targets that actually match this issue's prose, drops internal sourceId, and
+ * strips unused citation fields on title-only highlights, flashes, and related items.
+ */
+export function trimReportForLoader(report: ReportDetail): ReportDetail {
+  const keyOf = (c: ReportCitation) => c.itemId ?? (c.sourceUrl || c.title);
+  const leadStory = report.leadItemId
+    ? report.sections.flatMap((s) => s.items).find((c) => c.itemId === report.leadItemId && c.available) ?? null
+    : null;
+  const dek = report.kind === "daily" || !leadStory
+    ? (report.lead?.leadParagraph ?? leadStory?.summary ?? report.overview)
+    : leadStory.summary;
+  // Mirror ReportPaper.pagesOf deduplication so hidden lead/duplicate stories never skew mention slots.
+  const seen = new Set<string>(leadStory ? [keyOf(leadStory)] : []);
+  const visibleSections = report.sections
+    .map((s) => ({
+      summary: s.summary,
+      items: s.items.filter((c) => {
+        const k = keyOf(c);
+        if (seen.has(k)) return false;
+        seen.add(k);
+        return true;
+      }),
+    }))
+    .filter((p) => p.items.length > 0);
+  const texts: Array<string | null> = [
+    ...(report.kind !== "daily" && leadStory ? [report.overview] : []),
+    dek,
+    ...visibleSections.flatMap((p) => [p.summary, ...p.items.map((c) => (c.available ? c.summary : null))]),
+  ];
+  const mentions = report.mentions.length > 0 ? prepareMentionLookup(report.mentions)(texts) : [];
+  const leanTitleCitation = (c: ReportCitation, keepFollowUp = false): ReportCitation => ({
+    itemId: c.itemId,
+    title: c.title,
+    summary: null,
+    sourceName: c.sourceName,
+    sourceUrl: c.itemId ? "" : c.sourceUrl,
+    sourceIconUrl: null,
+    firstParty: false,
+    publishedAt: null,
+    available: c.available,
+    ...(keepFollowUp && c.followUp ? { followUp: c.followUp } : {}),
+  });
+  const trimStory = (c: ReportCitation): ReportCitation => {
+    const { sourceId: _sid, related, ...rest } = c;
+    return {
+      ...rest,
+      ...(related?.length ? { related: related.map((r) => leanTitleCitation(r)) } : {}),
+    };
+  };
+  return {
+    ...report,
+    highlights: report.highlights.map((h) => leanTitleCitation(h)),
+    flashes: report.flashes.map((f) => leanTitleCitation(f, true)),
+    sections: report.sections.map((s) => ({ ...s, items: s.items.map(trimStory) })),
+    mentions,
+  };
+}
 
 /**
  * The masthead's figures, in the order a reader wants them, in the site's words (REPORTS, ENGLISH.reports). Releases

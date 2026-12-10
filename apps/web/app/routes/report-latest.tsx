@@ -10,7 +10,7 @@ import { beijingDate } from "@aihot/contracts/time";
 import { EmptyState } from "../components/ui/Page";
 import { ReportLayout } from "../features/report/ReportLayout";
 import { ReportPaper, reportOutline } from "../features/report/ReportPaper";
-import { KIND_PATH, archiveGroups, feedLink, kindFromPath } from "../features/report/format";
+import { KIND_PATH, archiveGroups, feedLink, kindFromPath, trimReportForLoader } from "../features/report/format";
 import type { Screen } from "../components/shell/screens";
 import { apiIn, L, localeOf, translator, useLocale, useT } from "../lib/i18n";
 
@@ -24,7 +24,7 @@ export async function loader({ request }: Route.LoaderArgs) {
   const kind = kindFromPath(pagePathname(request));
   const { index, report } = await loadOr404<ReportLatestPage>(apiIn(`/reports/${kind}/latest-page`, localeOf(pagePathname(request))), { responseHeaders: upstream, signal: request.signal });
   const ttl = report?.enIndexable === false ? Math.min(600, WAITING_ENGLISH_SECONDS) : 600;
-  return cachedPage(ttl, { kind, report, index, today: beijingDate(Date.now()) }, upstream);
+  return cachedPage(ttl, { kind, report: report ? trimReportForLoader(report) : null, index, today: beijingDate(Date.now()) }, upstream);
 }
 
 export function meta({ loaderData, location }: Route.MetaArgs) {

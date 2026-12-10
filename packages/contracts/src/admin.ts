@@ -1,29 +1,6 @@
-// Admin API (/api/admin/*): what each back-office endpoint returns, shared by the api's admin
-// functions and the admin pages. Only administrators reach it; it changes with the admin UI and is
-// never a public contract. Rows mirror their SQL columns (snake_case); timestamps are ISO strings.
-
-/** Where signing in leads when the visitor was not headed anywhere. Only a site with admin pages has a sign-in. */
-export const SIGN_IN_HOME = "/admin";
-
-/**
- * A path on this site to go to after signing in; anything else (other hosts, protocol-relative, schemes) is
- * SIGN_IN_HOME. So is a path too long for a Location header: a reverse proxy's default response header buffer
- * is a few kilobytes, and an overflowing response is an error page.
- */
-export function safeReturn(target: string): string {
-  try {
-    // A proxy's login redirect may pass the whole original URL; only its path and query count.
-    const path = /^https?:\/\//i.test(target) ? ((u) => `${u.pathname}${u.search}`)(new URL(target)) : target;
-    // The URL parser drops tabs and newlines and reads a backslash as a slash, as browsers do.
-    const u = new URL(path, "http://return.invalid");
-    const kept = `${u.pathname}${u.search}`;
-    // Check what is returned, not only what came in: resolved dot segments can leave "//" in front.
-    const here = (p: string) => new URL(p, "http://return.invalid").host === "return.invalid";
-    return path.startsWith("/") && here(path) && here(kept) && kept.length <= 2000 ? kept : SIGN_IN_HOME;
-  } catch {
-    return SIGN_IN_HOME;
-  }
-}
+// Shared operational types for backend admin/ops functions (sources, content, feedback, runs,
+// settings, models, selectbench) and JSON timestamp helpers. Never a public HTTP contract.
+// Rows mirror their SQL columns (snake_case); timestamps are ISO strings.
 
 declare const iso: unique symbol;
 
@@ -36,12 +13,6 @@ export type Timestamp = string & { readonly [iso]: true };
  * the pages read `AdminX`.
  */
 export type BeforeJson<T> = T extends Timestamp ? string | Date : T extends readonly (infer U)[] ? BeforeJson<U>[] : T extends object ? { [K in keyof T]: BeforeJson<T[K]> } : T;
-
-export interface AdminMe {
-  name: string;
-  csrf: string;
-  dev: boolean;
-}
 
 export interface AdminPresentationRefresh {
   revision: number;
@@ -60,9 +31,6 @@ export interface AdminRerun {
   preview?: boolean;
   version?: string;
 }
-
-/** Items waiting for the admin, shown on the navigation. */
-export type AdminNavCounts = Partial<Record<"feedback" | "sources" | "runs", number>>;
 
 /** One manual change (audit_log), as a history list shows it. */
 export interface AdminAuditEntry {
@@ -89,14 +57,6 @@ export interface AdminAudit {
 /** Ordinary collectors may replace one another while retaining a source's identity and history. */
 export const REPLACEABLE_SOURCE_KINDS = ["rss", "web_list", "json_list"] as const;
 export type ReplaceableSourceKind = typeof REPLACEABLE_SOURCE_KINDS[number];
-
-export interface AdminSourceUpdate {
-  patch: Partial<Pick<AdminSource, "name" | "enabled" | "interval_minutes" | "tier" | "selection_class" | "participation_mode" | "signal_group_id" | "owner_entity_id" | "site_fulltext" | "syndicate_fulltext" | "tags" | "uses">> & (
-    { kind?: never; config?: Record<string, unknown> } | { kind: ReplaceableSourceKind; config: Record<string, unknown> }
-  );
-  version: string;
-  reason?: string;
-}
 
 export interface AdminSourceRow {
   id: string;
@@ -195,10 +155,6 @@ export interface AdminContentRow {
   visibility: string | null;
   selected: boolean | null;
   score: number | null;
-}
-
-export interface AdminContentSearch {
-  rows: AdminContentRow[];
 }
 
 /** The publications row of an item, as the publish step wrote it. */

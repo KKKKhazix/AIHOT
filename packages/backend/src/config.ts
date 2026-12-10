@@ -71,8 +71,6 @@ export const config = {
   // Name of this deployment in alerts ("production" sends them without a prefix).
   environmentName: str("AIHOT_ENVIRONMENT", isProduction ? "production" : "development"),
   devAdmin: env.DEV_AUTH_ROLE === "admin" ? { displayName: env.DEV_AUTH_DISPLAY_NAME || "Dev Admin" } : null,
-  /** The admin password (at least 12 characters), for sites with admin pages. */
-  adminPassword: env.ADMIN_PASSWORD || null,
 };
 
 export type CredentialGroup = "models" | "collectors" | "integrations" | "auth";

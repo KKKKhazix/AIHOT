@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import Fastify from "fastify";
-import { ADMIN } from "@aihot/site";
 import { config } from "@aihot/backend/config";
 import { installModules, serverModules } from "@aihot/backend/modules";
 import { previewPrincipal } from "@aihot/backend/admin/preview";
@@ -15,7 +14,7 @@ afterEach(() => {
   config.environmentName = originalEnvironment;
 });
 
-test("preview identity accepts a module cookie and keeps password routes absent on a site without admin pages", async () => {
+test("preview identity accepts a module cookie and keeps retired engine admin/auth routes absent", async () => {
   config.devAdmin = null;
   const viewer = { name: "reader@example.test", actor: "reader:example" };
   installModules([{ name: "example", preview: async (cookie) => cookie === "reader=valid" ? viewer : null }]);
@@ -30,8 +29,8 @@ test("preview identity accepts a module cookie and keeps password routes absent 
     assert.deepEqual(accepted.json(), { name: viewer.name });
     assert.equal(accepted.headers["cache-control"], "private, no-store");
     assert.deepEqual(await previewPrincipal("reader=valid"), viewer);
-    if (!ADMIN) for (const [method, url] of [["GET", "/api/auth/login"], ["GET", "/api/auth/options"], ["GET", "/api/admin/me"], ["POST", "/api/auth/password"], ["POST", "/api/auth/logout"]] as const) {
-      assert.equal((await app.inject({ method, url })).statusCode, 404, url);
+    for (const [method, url] of [["GET", "/api/auth/login"], ["GET", "/api/auth/options"], ["GET", "/api/admin/me"], ["GET", "/api/admin/sources"], ["POST", "/api/admin/sources"], ["POST", "/api/auth/password"], ["POST", "/api/auth/logout"]] as const) {
+      assert.equal((await app.inject({ method, url })).statusCode, 404, `${method} ${url}`);
     }
   } finally { await app.close(); }
 });

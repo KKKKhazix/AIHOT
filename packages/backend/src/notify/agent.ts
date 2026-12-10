@@ -1,7 +1,6 @@
 // Publish durable, source-owned events to the shared hub. Its documented idempotency contract makes
 // uncertain HTTP results safe to retry with the same ID. Execution/claim/retry state belongs to the hub.
 import { createHash } from "node:crypto";
-import { ADMIN } from "@aihot/site";
 import { config, credential, feishuInternalEnabled } from "../config.ts";
 import { sql } from "../db.ts";
 import type { Finding } from "../lib/alerts.ts";
@@ -11,8 +10,8 @@ interface Receipt { event: Event; accepted: boolean; queuedAt: string; lastError
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
 const subject = (key: string) => /^[A-Za-z0-9#._:/@-]{1,100}$/.test(key) ? key : `finding:${hash(key)}`;
 const clip = (text: string, n: number) => text.slice(0, n);
-/** Where an alert points: the admin's runs page on a site that has admin pages, else the health check. */
-const runsLink = () => new URL(ADMIN ? "/admin/runs" : "/api/health", config.siteUrl).href;
+/** Where an alert points: the public health check. */
+const runsLink = () => new URL("/api/health", config.siteUrl).href;
 /** Whether an agent takes the alerts: events go to the hub, which wakes it. */
 export const agentConfigured = () => feishuInternalEnabled() && !!credential("integrations", "WEBHOOK_HUB_URL") && !!credential("integrations", "WEBHOOK_HUB_KEY");
 

@@ -28,7 +28,7 @@ docker compose up -d --build
 
 启动后打开 `http://服务器地址:3000`。第一次启动会导入示范信源，一两分钟后开始出现内容；第一次导入的一百多条资料大约半小时处理完（每条都要预筛、评分、结构化、写标题摘要，再归组）。
 
-`docker compose` 会起五个容器：`db`（PostgreSQL 17）、`setup`（每次启动先跑数据库迁移和种子数据，然后退出）、`api`、`worker`（抓取、模型处理、定时任务）、`web`（网页）。`web` 只接收网站地址、API 地址等网页配置，通过 HTTP 读取 API；数据库和模型密钥，以及数据卷，只交给后端容器。
+`docker compose` 会起四个容器：`db`（PostgreSQL 17）、`setup`（每次启动先跑数据库迁移和种子数据，然后退出）、`api`（单进程同时提供网页 SSR、API、RSS 与 MCP，监听 3000 端口）、`worker`（抓取、模型处理、定时任务）。
 
 ### 在中国大陆的服务器上
 
@@ -45,7 +45,6 @@ docker compose up -d --build
 SITE_URL=https://example.com
 SITE_DOMAIN=example.com
 PORT=127.0.0.1:3000        # 3000 端口只给本机的 Caddy 用，不直接对外
-TRUST_PROXY=true           # 访客地址从 Caddy 转来的请求头里读
 ```
 
 再用带 HTTPS 的方式启动，Caddy 会自动申请和续期证书：
@@ -54,7 +53,7 @@ TRUST_PROXY=true           # 访客地址从 Caddy 转来的请求头里读
 docker compose --profile https up -d --build
 ```
 
-已经有 Nginx 的话，不用 Caddy，把站点反向代理到 `http://127.0.0.1:3000`，带上 `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` 和 `proxy_set_header X-Forwarded-Proto $scheme;`（后台登录按它判断访问是不是 HTTPS，少了它登录 cookie 会丢掉 Secure），并在 `.env` 里设 `TRUST_PROXY=true`。`SITE_URL` 一定要写成读者实际访问的地址：生成的链接、RSS、分享图和 MCP 都用它。
+已经有 Nginx 的话，不用 Caddy，把站点反向代理到 `http://127.0.0.1:3000`，带上 `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` 和 `proxy_set_header X-Forwarded-Proto $scheme;`。`SITE_URL` 一定要写成读者实际访问的地址：生成的链接、RSS、分享图和 MCP 都用它。
 
 MCP 默认接受 `SITE_URL` 的主机以及 `localhost`、`127.0.0.1`、`[::1]`。额外主机用 `MCP_ALLOWED_HOSTS` 配置，以逗号分隔，例如 `extra.example:8443,[2001:db8::1]`。主机名不区分大小写，IPv6 必须加方括号；可带 0–65535 的十进制端口，匹配时忽略端口。包含路径、用户信息或非法端口的配置不会生效。`127.1` 等别名需要明确列入；此配置只影响 Host 校验，不扩大浏览器 Origin 许可。
 
@@ -90,15 +89,19 @@ MCP 默认接受 `SITE_URL` 的主机以及 `localhost`、`127.0.0.1`、`[::1]`�
 ```bash
 git pull
 docker compose build
-docker compose stop api worker web
+docker compose stop api worker
 docker compose run --rm setup && docker compose up -d
 ```
 
-迁移成功后再启动服务；迁移失败时先查看错误，不要继续启动。使用 HTTPS 配置的站点继续保留 `--profile https`。旧的 API 和 worker 要在迁移前停下：迁移可能删表删列，旧代码还在跑会出错；正常关闭 worker 会等进行中的付费调用收尾（最长三分多钟）。非 Docker 部署也按“备份、构建、停止 API/worker/web、迁移（`scripts/migrate.ts`）、种子数据（`scripts/seed.ts`）、启动”的顺序更新。
+迁移成功后再启动服务；迁移失败时先查看错误，不要继续启动。使用 HTTPS 配置的站点继续保留 `--profile https`。旧的 API 和 worker 要在迁移前停下：迁移可能删表删列，旧代码还在跑会出错；正常关闭 worker 会等进行中的付费调用收尾（最长三分多钟）。非 Docker 部署也按“备份、构建、停止 API/worker、迁移（`scripts/migrate.ts`）、种子数据（`scripts/seed.ts`）、启动”的顺序更新。
 
 新迁移遇到长期占锁会报出文件名和等待超时，先处理占锁事务，再重跑 setup，不要跳过迁移或改写迁移账本。并发索引创建中断可能留下无效索引：核实报错中的对象后，用 `DROP INDEX CONCURRENTLY <索引名>` 清理该失败索引再重跑；有效但定义不同的同名索引须先核对差异。这些保护不改变上述 Docker 更新顺序，跨旧版本升级仍可能执行历史上的破坏性迁移。
 
 下面按时间从新到旧列出每次更新要注意的事。
+
+#### 合并网页 SSR 与 API 为单进程（2026 年 12 月 11 日）
+
+没有迁移。网页服务端渲染已直接并入 `apps/api/src/main.ts`，不再需要单独启动 `web` 容器或 `apps/web/server.ts`，也不再需要 `API_FALLBACK_URL` 与 `TRUST_PROXY`。Docker 部署更新后直接由 `api` 容器在 3000 端口对外提供网页与全部接口（`docker compose up -d --build --remove-orphans` 会自动清理旧的 `web` 容器）；自定义 Nginx / Caddy 反向代理指向原 `web:3000` 的配置请改为 `api:3000`。
 
 #### 退场引擎网页后台与 `ADMIN_PASSWORD`（2026 年 12 月 11 日）
 
@@ -276,7 +279,7 @@ docker compose exec -T db pg_dump -U aihot aihot | gzip > myhot-$(date +%F).sql.
 ### 看日志
 
 ```bash
-docker compose logs -f --tail 100 api worker web
+docker compose logs -f --tail 100 api worker
 ```
 
 后台的“运行”页能看到每个定时任务最近的结果，“信源”页能看到每个信源的抓取状况。
@@ -316,7 +319,6 @@ createdb myhot
 
 ```bash
 DATABASE_URL=postgres://你的用户名@127.0.0.1:5432/myhot
-API_BASE_URL=http://127.0.0.1:3001
 ```
 
 然后：
@@ -326,17 +328,14 @@ node --env-file=.env scripts/migrate.ts
 node --env-file=.env scripts/seed.ts
 npm run build -w @aihot/web
 
-NODE_ENV=production node --env-file=.env apps/api/src/main.ts          # 接口，3001 端口
-NODE_ENV=production node --env-file=.env apps/worker/src/main.ts       # 后台任务
-cd apps/web && NODE_ENV=production node --env-file=../../.env server.ts   # 网页，3000 端口
+NODE_ENV=production API_PORT=3000 node --env-file=.env apps/api/src/main.ts   # 网页与接口，3000 端口
+NODE_ENV=production node --env-file=.env apps/worker/src/main.ts              # 后台任务
 ```
 
-三个进程都要带 `NODE_ENV=production`。api 和 worker 不带它就按开发环境运行：启动时不检查生产密钥和管理员密码，`DEV_AUTH_ROLE` 免登录也会生效。
-
-自行部署两个同版本的 API 实例时，可以给网页进程设置 `API_FALLBACK_URL`。主 API 连不上时，网页读取和实时订阅可以改用备用地址。单实例部署留空即可。
+两个进程都要带 `NODE_ENV=production`。api 和 worker 不带它就按开发环境运行：启动时不检查生产密钥，开发模式下若未预先构建网页会仅提供 API。
 
 图片缓存文件默认由 API 返回。自行部署时，只有 API 前方的同机 Nginx 已配置缓存文件的内部转发和代理请求头，才在 API 进程的环境中设置 `MEDIA_ACCEL_REDIRECT=1`。
 
-三个进程要一直运行，生产环境用 systemd 或 pm2 守护（守护配置里同样设 `NODE_ENV=production`）。停止 worker 时给它 515 秒（systemd 的 `TimeoutStopSec=515`、pm2 的 `kill_timeout: 515000` 和 `treekill: false`），覆盖队列的 470 秒排空和数据库清理；systemd 还需设 `KillMode=mixed`，只先通知主进程停止接任务，让正在备份的 `pg_dump`、`tar` 自然完成。被提前杀掉的调用结果不明，要等至少半小时自动放行后才会重试。
+两个进程要一直运行，生产环境用 systemd 或 pm2 守护（守护配置里同样设 `NODE_ENV=production`）。停止 worker 时给它 515 秒（systemd 的 `TimeoutStopSec=515`、pm2 的 `kill_timeout: 515000` 和 `treekill: false`），覆盖队列的 470 秒排空和数据库清理；systemd 还需设 `KillMode=mixed`，只先通知主进程停止接任务，让正在备份的 `pg_dump`、`tar` 自然完成。被提前杀掉的调用结果不明，要等至少半小时自动放行后才会重试。
 
-开发时用带热更新的方式：`npm run dev:api`、`npm run dev:worker`、`npm run dev:web`。开发时想免登录进后台，在 `.env` 里设 `DEV_AUTH_ROLE=admin`（生产环境会拒绝启动）。
+开发时用带热更新的方式：`npm run dev:api`、`npm run dev:worker`、`npm run dev:web`。

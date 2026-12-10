@@ -13,6 +13,8 @@ import { registerSourceJobs } from "@aihot/backend/jobs/sources";
 import { registerEventJobs } from "@aihot/backend/jobs/events";
 import { registerNotifyJobs } from "@aihot/backend/jobs/notify";
 import { registerPublicationJobs } from "@aihot/backend/jobs/publication";
+import { logError } from "@aihot/backend/lib/log-error";
+import { startSearchIndexMaintainer } from "@aihot/backend/publication/search-index";
 import { registerSchedules } from "./schedules.ts";
 import { ensureContentTargets } from "@aihot/backend/notify/deliver";
 import { startHeartbeat } from "@aihot/backend/operations/heartbeat";
@@ -39,6 +41,9 @@ await registerSchedules(boss);
 const heartbeat = startHeartbeat("worker");
 await startModules();
 const release = process.env.AIHOT_RELEASE ?? "dev";
+const stopSearchIndex = startSearchIndexMaintainer((err) => {
+  console.error(JSON.stringify({ level: "error", svc: "worker", release, msg: "search index refresh failed", err: logError(err) }));
+});
 console.log(JSON.stringify({ level: "info", svc: "worker", release, msg: "worker started", pid: process.pid }));
 
 let stopping = false;
@@ -48,8 +53,10 @@ const shutdown = async () => {
   const started = performance.now();
   console.log(JSON.stringify({ level: "info", svc: "worker", release, msg: "worker stopping" }));
   clearInterval(heartbeat);
+  const searchIndexStopped = stopSearchIndex();
   await stopBoss();
   await stopCacheListener();
+  await searchIndexStopped;
   await stopModules();
   const closing = performance.now();
   await closeDb();

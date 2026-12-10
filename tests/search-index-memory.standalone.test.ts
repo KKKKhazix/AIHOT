@@ -1,13 +1,17 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { setImmediate } from "node:timers/promises";
+import { setImmediate as nextImmediate } from "node:timers/promises";
 import { ENGLISH } from "@aihot/contracts/english";
 import { sql, type Db } from "@aihot/backend/db";
 import { dispatchLocalCacheInvalidation, setCacheNotifyConnectedForTest } from "@aihot/backend/lib/cache-notify";
 import { sha256 } from "@aihot/backend/lib/ids";
 import {
-  BitSlicedIndexForTest, createCorpusFromRowsForTest, isSearchIndexDirtyForTest, removeHashSlotForTest,
+  createCorpusFromRowsForTest, isSearchIndexDirtyForTest, openCorpusFromDiskForTest,
   resetSearchIndexForTest, searchListedBySubstrings, searchPoolIds, setFullXorMaxPubsForTest,
 } from "@aihot/backend/publication/search-index";
 
@@ -23,9 +27,9 @@ function pub(id: string, title: string, summary: string | null = null) {
     search_text: [title, summary].filter(Boolean).join(" "), updated_at: at, row_sig: "1" };
 }
 
-function fixtureDb(rowsFor: (query: TemplateStringsArray) => unknown[]) {
-  return ((query: TemplateStringsArray) => {
-    const rows = rowsFor(query);
+function fixtureDb(rowsFor: (query: TemplateStringsArray, params: unknown[]) => unknown[]) {
+  return ((query: TemplateStringsArray, ...params: unknown[]) => {
+    const rows = rowsFor(query, params);
     return Object.assign(Promise.resolve(rows), {
       async forEach(accept: (row: unknown) => void) {
         rows.forEach(accept);
@@ -36,26 +40,7 @@ function fixtureDb(rowsFor: (query: TemplateStringsArray) => unknown[]) {
 }
 
 function accuracyTests() {
-  test("removing an absent or already removed slot preserves the other publications sharing a hash", () => {
-    const slots = new Map<string, number | number[]>([["shared", [0, 3, 5]]]);
-    const remove = (slot: number) => removeHashSlotForTest(slots, "shared", slot);
-    remove(9);
-    assert.deepEqual(slots.get("shared"), [0, 3, 5]);
-    remove(3);
-    remove(3);
-    assert.deepEqual(slots.get("shared"), [0, 5]);
-    remove(5);
-    remove(5);
-    assert.equal(slots.get("shared"), 0);
-    remove(0);
-    remove(0);
-    assert.equal(slots.has("shared"), false);
-    slots.set("shared", [7]);
-    remove(7);
-    assert.equal(slots.has("shared"), false);
-  });
-
-  test("compact search preserves direct/body ordering, short Han matches, v1 boundaries and visibility", async () => {
+  test("disk search preserves direct/body ordering, short Han matches, v1 boundaries and visibility", async () => {
     const rows = [
       pub("a", "芯片 GPU"), pub("b", "新品", "GPU"), pub("c", "机房"), pub("d", "公告"),
       { ...pub("e", "芯片 GPU"), visibility: "withdrawn" },
@@ -65,14 +50,22 @@ function accuracyTests() {
     const bodies = ["", "gpu 规格", "superGPU 核心", "GPU acceleration", "gpu", "gpu", ""];
     const pool = rows.map((r, i) => ({ article_id: r.article_id, direct: r.search_text, body: bodies[i]!, row_sig: "2" }));
     const c = await createCorpusFromRowsForTest(rows.length, rows, pool);
-    for (const term of ["芯", "芯片"]) assert.deepEqual(c.pool({ ...browse, terms: [term] }), { ids: ["a"], total: 1 });
-    for (const term of ["g", "gp", "gpu"]) assert.deepEqual(c.pool({ ...browse, terms: [term] }), { ids: ["b", "a"], total: 2 });
-    assert.deepEqual(c.pool({ ...browse, tab: "relevance", terms: ["gpu"] }).ids, ["a", "b", "d", "c"]);
-    assert.deepEqual(c.v1({ ...api, terms: ["gpu"] }), ["d", "b", "a"]);
-    assert.deepEqual(c.v1({ ...api, terms: ["gpu", "accel"] }), ["d"]);
-    assert.deepEqual(c.pool({ ...browse, terms: ["absent"], entityTag: "entity:chip" }).ids, ["g"]);
+    try {
+      for (const term of ["芯", "芯片"]) assert.deepEqual(await c.pool({ ...browse, terms: [term] }), { ids: ["a"], total: 1 });
+      for (const term of ["g", "gp", "gpu"]) assert.deepEqual(await c.pool({ ...browse, terms: [term] }), { ids: ["b", "a"], total: 2 });
+      assert.deepEqual((await c.pool({ ...browse, tab: "relevance", terms: ["gpu"] })).ids, ["a", "b", "d", "c"]);
+      assert.deepEqual(await c.v1({ ...api, terms: ["gpu"] }), ["d", "b", "a"]);
+      assert.deepEqual(await c.v1({ ...api, terms: ["gpu", "accel"] }), ["d"]);
+      assert.deepEqual((await c.pool({ ...browse, terms: ["absent"], entityTag: "entity:chip" })).ids, ["g"]);
+    } finally {
+      c.close();
+    }
     const differing = await createCorpusFromRowsForTest(1, [rows[0]!], [{ ...pool[0]!, direct: "Other" }]);
-    assert.deepEqual(differing.pool({ ...browse, terms: ["gpu"] }), { ids: ["a"], total: 0 });
+    try {
+      assert.deepEqual(await differing.pool({ ...browse, terms: ["gpu"] }), { ids: ["a"], total: 0 });
+    } finally {
+      differing.close();
+    }
   });
 
   test("listed substrings intersect terms, verify the report text, then apply visibility, ordering and the limit", async t => {
@@ -112,9 +105,48 @@ function accuracyTests() {
     ];
     for (const [allowed, expected] of [[["original"], ["b", "a"]], [[], []]] as const) {
       const c = await createCorpusFromRowsForTest(2, rows, pool, copies, allowed);
-      assert.deepEqual(c.pool({ ...browse, terms: ["exclusive"] }).ids, ["a"]);
-      assert.deepEqual(c.v1({ ...api, terms: ["shared"] }), expected);
-      assert.deepEqual(c.pool({ ...browse, terms: ["shared"] }).ids, expected);
+      try {
+        assert.deepEqual((await c.pool({ ...browse, terms: ["exclusive"] })).ids, ["a"]);
+        assert.deepEqual(await c.v1({ ...api, terms: ["shared"] }), expected);
+        assert.deepEqual((await c.pool({ ...browse, terms: ["shared"] })).ids, expected);
+        // Verify idx_en_orig is indexed for UPDATE english SET allowed = 1 WHERE original_of = ?.
+        const ro = new DatabaseSync(c.filePath, { readOnly: true });
+        try {
+          const plan = ro.prepare("EXPLAIN QUERY PLAN UPDATE english SET allowed = 1 WHERE original_of = ?").all("original") as Array<{ detail: string }>;
+          assert.ok(plan.some(r => r.detail.includes("idx_en_orig")), `expected idx_en_orig index scan, got ${JSON.stringify(plan)}`);
+        } finally {
+          ro.close();
+        }
+      } finally {
+        c.close();
+      }
+    }
+  });
+
+  test("atomic disk swap lets an existing read-only reader finish safely while new readers see the updated snapshot", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "aihot-search-swap-"));
+    try {
+      const activePath = path.join(dir, "current.sqlite");
+      const nextPath = path.join(dir, ".build.next.sqlite");
+      const v1Rows = [pub("v1", "初始文章 alpha")];
+      const built1 = await createCorpusFromRowsForTest(1, v1Rows, v1Rows.map(r => ({ article_id: r.article_id, direct: r.search_text, body: "", row_sig: "1" })), [], [], { diskPath: activePath });
+      const v2Rows = [pub("v2", "更新文章 beta")];
+      const built2 = await createCorpusFromRowsForTest(1, v2Rows, v2Rows.map(r => ({ article_id: r.article_id, direct: r.search_text, body: "", row_sig: "2" })), [], [], { diskPath: nextPath });
+      built2.close();
+      renameSync(nextPath, activePath);
+      // The already-open read-only descriptor still serves v1 cleanly across POSIX rename.
+      assert.deepEqual((await built1.pool({ ...browse, terms: ["alpha"] })).ids, ["v1"]);
+      built1.close();
+      // A newly opened reader sees v2 immediately.
+      const reader2 = openCorpusFromDiskForTest(activePath);
+      try {
+        assert.deepEqual((await reader2.pool({ ...browse, terms: ["alpha"] })).ids, []);
+        assert.deepEqual((await reader2.pool({ ...browse, terms: ["beta"] })).ids, ["v2"]);
+      } finally {
+        reader2.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 
@@ -251,6 +283,160 @@ function accuracyTests() {
     t.mock.timers.tick(60_000);
     assert.deepEqual((await read()).ids, []);
   });
+
+  test("a large recent English window diffs signatures before checking delta overflow and fetches only changed translations", { skip: !ENGLISH }, async t => {
+    t.mock.timers.enable({ apis: ["Date"], now: +at });
+    resetSearchIndexForTest();
+    setFullXorMaxPubsForTest(0);
+    setCacheNotifyConnectedForTest(true);
+    t.after(() => {
+      resetSearchIndexForTest();
+      setFullXorMaxPubsForTest(5000);
+      setCacheNotifyConnectedForTest(null);
+    });
+    const row = { ...pub("p", "最新标题"), updated_at: new Date(+at - 86_400_000) };
+    const existingEn = Array.from({ length: 550 }, (_, i) => ({
+      zh_hash: sha256(`历史标题${i}`), en: `historical title ${i}`, original_of: null, updated_at: at, row_sig: String(i + 10),
+    }));
+    const addedEn = { zh_hash: sha256(row.title), en: "freshbatch", original_of: null, updated_at: new Date(+at + 1000), row_sig: "9999" };
+    let added = false;
+    let fullPubScans = 0;
+    const fetchedEnBatches: string[][] = [];
+    const xorOf = (list: ReadonlyArray<{ row_sig: string }>) => list.reduce((acc, r) => acc ^ BigInt(r.row_sig), 0n).toString();
+    const db = fixtureDb((query, params) => {
+      const text = query.join("?");
+      const allEn = added ? [...existingEn, addedEn] : existingEn;
+      if (text.includes("pg_current_snapshot")) return [{ snap: added ? "s2" : "s1", db_now: at }];
+      if (text.includes("AS rpub_n")) return [{
+        pub_max: row.updated_at, rpub_n: 0, rpub_xor: "0", blk_n: 0, blk_xor: "0", source_n: 0, source_xor: "0",
+        en_max: added ? addedEn.updated_at : at, ren_n: allEn.length, ren_xor: xorOf(allEn),
+      }];
+      if (text.includes("count(*)::int AS n")) return [{ n: allEn.length }];
+      if (text.includes("SELECT updated_at AS m")) return [{ m: row.updated_at }];
+      if (text.includes("title, summary, search_text")) { fullPubScans++; return [row]; }
+      if (text.includes("ORDER BY zh_hash")) return allEn;
+      if (text.includes("WHERE zh_hash = ANY")) {
+        const batch = params[0] as string[];
+        fetchedEnBatches.push(batch);
+        return allEn.filter(r => batch.includes(r.zh_hash));
+      }
+      if (text.includes("FROM english_copy WHERE en IS NOT NULL AND updated_at >=")) return allEn.map(r => ({ zh_hash: r.zh_hash, row_sig: r.row_sig }));
+      return [];
+    });
+    t.mock.method(sql, "begin", (_isolation: string, body: (db: Db) => Promise<unknown>) => body(db));
+    assert.deepEqual((await searchPoolIds(sql, { ...browse, terms: ["freshbatch"] })).ids, []);
+    assert.equal(fullPubScans, 1);
+    added = true;
+    dispatchLocalCacheInvalidation("lists");
+    assert.deepEqual((await searchPoolIds(sql, { ...browse, terms: ["freshbatch"] })).ids, ["p"]);
+    assert.equal(fullPubScans, 1, "diffing 550 unchanged recent English signatures must not trigger a full rebuild");
+    assert.deepEqual(fetchedEnBatches, [[addedEn.zh_hash]], "only the single changed translation should be fetched");
+  });
+
+  test("common-term relevance yields to the event loop and v1 pre-filters selected windows with deterministic tie-breaking", async () => {
+    const rows = Array.from({ length: 650 }, (_, i) => {
+      const t = new Date(+at - Math.floor(i / 3) * 86_400_000);
+      return {
+        ...pub(`doc-${String(i).padStart(4, "0")}`, `模型系统评测 ${i}`),
+        selected: i < 30, seat: i < 30, visible_after: i < 30 ? t : null,
+        timeline_at: t, sort_at: t, pub_or_disc: t,
+      };
+    });
+    const pool = rows.map(r => ({ article_id: r.article_id, direct: r.search_text, body: "模型训练正文", row_sig: "1" }));
+    const c = await createCorpusFromRowsForTest(rows.length, rows, pool);
+    try {
+      let yieldedBeforeFinish = false;
+      const searchPromise = c.pool({ ...browse, tab: "relevance", terms: ["模型"], limit: 20 });
+      globalThis.setImmediate(() => { yieldedBeforeFinish = true; });
+      const res = await searchPromise;
+      assert.equal(res.total, 650);
+      assert.equal(yieldedBeforeFinish, true, "large relevance scans must yield to the event loop");
+
+      // v1 selected 7-day window breaks sort_ms ties by article_id DESC cleanly after cutoff.
+      const v1Ids = await c.v1({
+        mode: "selected", by: "timeline", category: null, terms: ["模型"],
+        windowStartMs: +at - 2 * 86_400_000, nowMs: +at, after: null, limit: 5,
+      });
+      assert.deepEqual(v1Ids, ["doc-0002", "doc-0001", "doc-0000", "doc-0005", "doc-0004"]);
+    } finally {
+      c.close();
+    }
+  });
+
+  test("repeated delta updates to the same publication and English keys do not double-count against MAX_DELTA_ROWS", async t => {
+    t.mock.timers.enable({ apis: ["Date"], now: +at });
+    resetSearchIndexForTest();
+    setFullXorMaxPubsForTest(0);
+    setCacheNotifyConnectedForTest(true);
+    t.after(() => {
+      resetSearchIndexForTest();
+      setFullXorMaxPubsForTest(5000);
+      setCacheNotifyConnectedForTest(null);
+    });
+    const batchSize = 300;
+    let round = 0, fullPubScans = 0;
+    const makePubs = (r: number) => Array.from({ length: batchSize }, (_, i) => ({
+      ...pub(`dup-${i}`, `固定中文标题${i}`, `摘要版本 round${r}`),
+      updated_at: new Date(+at + r * 1000), row_sig: String((r + 1) * 1000 + i),
+    }));
+    const makeEn = (r: number) => Array.from({ length: batchSize }, (_, i) => ({
+      zh_hash: sha256(`固定中文标题${i}`), en: `repeat translation ${i} enround${r}`,
+      original_of: null, updated_at: new Date(+at + r * 1000), row_sig: String((r + 1) * 10000 + i),
+    }));
+    const xorOf = (list: ReadonlyArray<{ row_sig: string }>) => list.reduce((acc, r) => acc ^ BigInt(r.row_sig), 0n).toString();
+    const db = fixtureDb((query, params) => {
+      const text = query.join("?");
+      const curPubs = makePubs(round);
+      const curEn = makeEn(round);
+      if (text.includes("pg_current_snapshot")) return [{ snap: `s${round}`, db_now: new Date(+at + round * 1000) }];
+      if (text.includes("AS rpub_n")) return [{
+        pub_max: new Date(+at + round * 1000), rpub_n: curPubs.length, rpub_xor: xorOf(curPubs),
+        blk_n: 0, blk_xor: "0", source_n: 0, source_xor: "0",
+        en_max: new Date(+at + round * 1000), ren_n: curEn.length, ren_xor: xorOf(curEn),
+      }];
+      if (text.includes("SELECT updated_at AS m")) return [{ m: new Date(+at + round * 1000) }];
+      if (text.includes("WHERE article_id = ANY") && text.includes("FROM publications")) {
+        const ids = new Set(params[0] as string[]);
+        return curPubs.filter(r => ids.has(r.article_id));
+      }
+      if (text.includes("WHERE article_id = ANY") && text.includes("FROM pool_search")) {
+        const ids = new Set(params[0] as string[]);
+        return curPubs.filter(r => ids.has(r.article_id)).map(r => ({ article_id: r.article_id, direct: r.search_text, body: "", row_sig: r.row_sig }));
+      }
+      if (text.includes("title, summary, search_text")) { fullPubScans++; return curPubs; }
+      if (text.includes("FROM pool_search WHERE article_id >")) return curPubs.map(r => ({ article_id: r.article_id, direct: r.search_text, body: "", row_sig: r.row_sig }));
+      if (text.includes("FROM publications WHERE updated_at >=")) return curPubs.map(r => ({ article_id: r.article_id, row_sig: r.row_sig }));
+      if (text.includes("ORDER BY zh_hash")) return curEn;
+      if (text.includes("WHERE zh_hash = ANY")) {
+        const hashes = new Set(params[0] as string[]);
+        return curEn.filter(r => hashes.has(r.zh_hash));
+      }
+      if (text.includes("FROM english_copy WHERE en IS NOT NULL AND updated_at >=")) return curEn.map(r => ({ zh_hash: r.zh_hash, row_sig: r.row_sig }));
+      return [];
+    });
+    t.mock.method(sql, "begin", (_isolation: string, body: (db: Db) => Promise<unknown>) => body(db));
+    // Initial build (round 0), then update the same 300 publications twice (round 1 -> 300 in deltaPubs, round 2 -> 300+300 would overflow if double-counted).
+    assert.equal((await searchPoolIds(sql, { ...browse, terms: ["round0"], limit: 5 })).total, batchSize);
+    assert.equal(fullPubScans, 1);
+    round = 1; dispatchLocalCacheInvalidation("lists");
+    assert.equal((await searchPoolIds(sql, { ...browse, terms: ["round1"], limit: 5 })).total, batchSize);
+    assert.equal(fullPubScans, 1);
+    round = 2; dispatchLocalCacheInvalidation("lists");
+    assert.equal((await searchPoolIds(sql, { ...browse, terms: ["round2"], limit: 5 })).total, batchSize);
+    if (ENGLISH) assert.equal((await searchPoolIds(sql, { ...browse, terms: ["enround2"], limit: 5 })).total, batchSize);
+    assert.equal(fullPubScans, 1, "re-updating the same 300 delta keys must not double-count and trigger a full rebuild");
+  });
+
+  test("worker shutdown disarms the search index maintainer before draining queues and awaits inflight completion before closeDb", () => {
+    const workerMain = readFileSync(new URL("../apps/worker/src/main.ts", import.meta.url), "utf8");
+    const shutdown = workerMain.slice(workerMain.indexOf("const shutdown"));
+    const stopIndexPos = shutdown.indexOf("stopSearchIndex()");
+    const stopBossPos = shutdown.indexOf("await stopBoss()");
+    const awaitIndexPos = shutdown.indexOf("await searchIndexStopped");
+    const closeDbPos = shutdown.indexOf("await closeDb()");
+    assert.ok(stopIndexPos > 0 && stopBossPos > stopIndexPos && awaitIndexPos > stopBossPos && closeDbPos > awaitIndexPos,
+      "stopSearchIndex() must disarm timers before stopBoss() and await completion before closeDb()");
+  });
 }
 
 const count = 51_000;
@@ -260,7 +446,6 @@ function article(i: number) {
   return { ...pub(String(i), title, summary), search_text: `${title} ${summary} 人工智能 inference research update` };
 }
 
-// Deterministic mixed-language reports with different numbers, topics, phrases and lengths per row.
 const subjects = ["模型训练", "推理服务", "开发团队", "设备厂商", "研究小组", "数据中心", "编译器", "应用平台"];
 const findings = ["完成了新一轮评估", "公布了对比结果", "缩短了执行时间", "改进了数据处理", "增加了上下文长度", "验证了计算效率"];
 const workloads = ["document ranking", "speech recognition", "multilingual inference", "long context evaluation", "vision benchmarks"];
@@ -271,55 +456,28 @@ function random(seed: number) {
   };
 }
 
-// Vary the prose without charging either search implementation for generating millions of sentences.
-// PostgreSQL supplies already-written bodies. Both processes start with the same paragraph fixtures.
 function makeParagraphs() {
   return Array.from({ length: 4096 }, (_, i) => {
     const draw = random(i + 1);
     return Array.from({ length: 8 }, () =>
-      `${subjects[draw(subjects.length)]}${findings[draw(findings.length)]}。Trial ${draw(10000)} measured ${draw(1000)} ms on ${workloads[draw(workloads.length)]}.
-`
+      `${subjects[draw(subjects.length)]}${findings[draw(findings.length)]}。Trial ${draw(10000)} measured ${draw(1000)} ms on ${workloads[draw(workloads.length)]}.\n`,
     ).join("");
   });
 }
 
 function body(i: number, paragraphs: string[]) {
   const draw = random(i + 1);
-  const target = 6144 + draw(4096);
-  const pieces = [`Report ${i}.
-`];
+  const target = 2048 + draw(1536);
+  const pieces = [`Report ${i}.${i % 250 === 0 ? " deepseek-v4 kv cache" : ""}\n`];
   let bytes = Buffer.byteLength(pieces[0]!);
   while (bytes < target) {
     const paragraph = paragraphs[draw(paragraphs.length)]!;
     const length = Buffer.byteLength(paragraph);
-    if (bytes + length > 10240) break;
+    if (bytes + length > 4096) break;
     pieces.push(paragraph);
     bytes += length;
   }
   return pieces.join("");
-}
-
-// One materialized PG-sized result, then an event-loop turn before the next keyset page.
-async function* batched<T>(rows: Iterable<T>) {
-  let batch: T[] = [];
-  for (const row of rows) {
-    batch.push(row);
-    if (batch.length === 2000) {
-      yield* batch;
-      batch = [];
-      await setImmediate();
-    }
-  }
-  yield* batch;
-}
-
-// The production pool query calls postgres.js forEach while its 2,000-row page is decoded.
-async function* streamed<T>(rows: Iterable<T>) {
-  let received = 0;
-  for (const row of rows) {
-    yield row;
-    if (++received % 2000 === 0) await setImmediate();
-  }
 }
 
 function* publications() {
@@ -329,84 +487,74 @@ function* poolRows(paragraphs: string[]) {
   for (let i = 0; i < count; i++) yield { article_id: String(i), direct: article(i).search_text, body: body(i, paragraphs), row_sig: "1" };
 }
 
-// Reconstruct the previous resident representation, including its shared direct/search buffer,
-// per-Chinese-text sets, per-slot metadata and the same byte-gram matrix. Stream both fixtures:
-// neither measurement charges the old implementation for holding two complete SQL results.
-async function uncompressed(paragraphs: string[]) {
-  const pool = new Map<string, { directStr: string; directBuf: Buffer; bodyBuf: Buffer; rowSig: bigint }>();
-  const pubs = new Map();
-  const bySlot = [];
-  const chinese = new Map<string, Set<number>>();
-  const index = new BitSlicedIndexForTest(1024, 4096);
-  index.reset(count);
-  let stored = index.byteLength;
-  for await (const r of batched(poolRows(paragraphs))) {
-    const directStr = r.direct.toLowerCase();
-    const directBuf = Buffer.from(directStr);
-    const bodyBuf = Buffer.from(r.body.toLowerCase());
-    pool.set(r.article_id, { directStr, directBuf, bodyBuf, rowSig: 1n });
-    stored += directBuf.length + bodyBuf.length + 2 * directStr.length;
+function* englishRows() {
+  if (!ENGLISH) return;
+  for (let i = 0; i < count; i += 2) {
+    const title = `芯片研究进展第${i}期：新一代推理系统发布`;
+    yield {
+      zh_hash: sha256(title),
+      en: `Chip research progress issue ${i}: next-gen inference release`,
+      original_of: i % 10 === 0 ? String(i) : null,
+      updated_at: at,
+      row_sig: String(i + 1),
+    };
   }
-  for await (const r of batched(publications())) {
-    const slot = index.allocSlot();
-    const entry = pool.get(r.article_id)!;
-    const searchTextStr = r.search_text.toLowerCase();
-    const searchTextBuf = entry.directStr === searchTextStr ? entry.directBuf : Buffer.from(searchTextStr);
-    const titleLowerBuf = Buffer.from(r.title.toLowerCase());
-    const meta = { slot, id: r.article_id, sourceId: r.source_id, visibility: r.visibility, eligible: r.eligible,
-      selected: r.selected, seat: r.seat, channel: r.channel, category: r.category, tags: r.tags, score: r.score,
-      timelineAtMs: +r.timeline_at, sortAtMs: +r.sort_at, publishedOrDiscoveredMs: +r.pub_or_disc, visibleAfterMs: -Infinity,
-      titleZh: r.title, summaryZh: r.summary, searchTextStr, searchTextBuf, titleLowerBuf, rowSig: 1n };
-    pubs.set(r.article_id, meta);
-    bySlot[slot] = meta;
-    index.addBuffer(slot, searchTextBuf);
-    index.addBuffer(slot, titleLowerBuf);
-    index.addBuffer(slot, entry.bodyBuf);
-    for (const key of [r.title, r.summary!]) {
-      let slots = chinese.get(key);
-      if (!slots) chinese.set(key, slots = new Set());
-      slots.add(slot);
-      stored += 8;
-    }
-    stored += titleLowerBuf.length + 2 * (searchTextStr.length + r.title.length + r.summary!.length);
-    if (searchTextBuf !== entry.directBuf) stored += searchTextBuf.length;
-  }
-  return { pool, pubs, bySlot, chinese, index, storedBytes: () => stored };
-}
-
-async function measure(mode: string) {
-  const paragraphs = makeParagraphs();
-  global.gc!();
-  const start = process.memoryUsage();
-  const index = mode === "before" ? await uncompressed(paragraphs)
-    : await createCorpusFromRowsForTest(count, batched(publications()), streamed(poolRows(paragraphs)));
-  // Let Node finish its queued native buffer/stream cleanup, as it does between PostgreSQL batches.
-  await setImmediate();
-  global.gc!();
-  await setImmediate();
-  global.gc!();
-  const end = process.memoryUsage();
-  // Use the retained structure after GC so both subprocesses measure a live corpus.
-  return { stored: index.storedBytes(), heap: end.heapUsed - start.heapUsed, external: end.external - start.external,
-    rss: end.rss - start.rss };
 }
 
 const mode = process.argv[2];
-if (mode === "before" || mode === "after") {
-  console.log(JSON.stringify(await measure(mode)));
+if (mode === "reader") {
+  const diskPath = process.argv[3]!;
+  global.gc!();
+  const start = process.memoryUsage();
+  const reader = openCorpusFromDiskForTest(diskPath);
+  let peakRss = process.memoryUsage().rss;
+  const samplePeak = () => { const cur = process.memoryUsage().rss; if (cur > peakRss) peakRss = cur; };
+  const sampler = setInterval(samplePeak, 1);
+  // Run real time, relevance, short-Han, English, and v1 searches while continuously sampling in-query peak RSS.
+  let hit1, hit2, hit3, hit4;
+  try {
+    hit1 = await reader.pool({ ...browse, tab: "relevance", terms: ["deepseek-v4"] });
+    samplePeak();
+    hit2 = await reader.pool({ ...browse, tab: "time", terms: ["芯片"] });
+    samplePeak();
+    hit3 = await reader.v1({ ...api, terms: ["kv"] });
+    samplePeak();
+    hit4 = ENGLISH ? await reader.pool({ ...browse, tab: "time", terms: ["inference"] }) : { ids: [], total: 1 };
+    samplePeak();
+  } finally {
+    clearInterval(sampler);
+  }
+  assert.ok(hit1.total > 0 && hit2.total > 0 && hit3.length > 0 && hit4.total > 0);
+  await nextImmediate();
+  global.gc!();
+  await nextImmediate();
+  global.gc!();
+  const end = process.memoryUsage();
+  console.log(JSON.stringify({
+    heap: end.heapUsed - start.heapUsed,
+    external: end.external - start.external,
+    rss: end.rss - start.rss,
+    peakRss: peakRss - start.rss,
+    hits: [hit1.total, hit2.total, hit3.length, hit4.total],
+  }));
+  reader.close();
 } else {
   accuracyTests();
-  test("51,000 articles cut retained text bytes, live heap plus external memory and RSS growth by at least half", () => {
-    const run = (mode: string): Awaited<ReturnType<typeof measure>> => JSON.parse(execFileSync(process.execPath,
-      ["--expose-gc", import.meta.filename, mode], { encoding: "utf8" }));
-    const before = run("before");
-    const after = run("after");
-    for (const key of ["stored", "heap", "external", "rss"] as const) {
+  test("51,000 articles served from a shared read-only disk index keep API reader memory under 30 MiB", async () => {
+    const paragraphs = makeParagraphs();
+    const allowed = Array.from({ length: Math.ceil(count / 10) }, (_, i) => String(i * 10));
+    const built = await createCorpusFromRowsForTest(count, publications(), poolRows(paragraphs), englishRows(), allowed);
+    try {
+      const measured: { heap: number; external: number; rss: number; peakRss: number; hits: number[] } = JSON.parse(
+        execFileSync(process.execPath, ["--expose-gc", import.meta.filename, "reader", built.filePath], { encoding: "utf8" }),
+      );
       const mb = (bytes: number) => (bytes / 1_000_000).toFixed(2);
-      console.log(`51,000 rows ${key}: ${mb(before[key])} -> ${mb(after[key])} MB`);
+      console.log(`51,000 rows disk reader: file=${mb(built.fileBytes)} MB heap=${mb(measured.heap)} MB external=${mb(measured.external)} MB rss=${mb(measured.rss)} MB peakRss=${mb(measured.peakRss)} MB`);
+      assert.ok(measured.heap + measured.external < 15 * 1024 * 1024, `expected <15 MiB heap+external, got ${mb(measured.heap + measured.external)} MB`);
+      assert.ok(measured.peakRss < 30 * 1024 * 1024, `expected <30 MiB active query peak RSS growth, got ${mb(measured.peakRss)} MB`);
+      assert.ok(measured.rss < 30 * 1024 * 1024, `expected <30 MiB reader RSS growth, got ${mb(measured.rss)} MB`);
+    } finally {
+      built.close();
     }
-    assert.ok(after.stored <= before.stored / 2);
-    assert.ok(after.heap + after.external <= (before.heap + before.external) / 2);
-    assert.ok(after.rss <= before.rss / 2);
   });
 }

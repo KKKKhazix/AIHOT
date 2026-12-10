@@ -2,11 +2,14 @@
 // conditional reads, on a disposable database through the real HTTP handlers and SQL.
 import { tag } from './setup.ts';
 import assert from 'node:assert/strict';
+import path from 'node:path';
 import { after, before, test } from 'node:test';
+import { config } from '@aihot/backend/config';
 import { closeDb, sql } from '@aihot/backend/db';
+import { sha256 } from '@aihot/backend/lib/ids';
 import { loadPool } from '@aihot/backend/publication/pool';
 import { publishArticle } from '@aihot/backend/publication/publish';
-import { searchV1Ids, setFullXorMaxPubsForTest } from '@aihot/backend/publication/search-index';
+import { getDiskBuildCountForTest, refreshDiskSearchIndex, resetSearchIndexForTest, searchV1Ids, setFullXorMaxPubsForTest } from '@aihot/backend/publication/search-index';
 import { v1Items } from '@aihot/backend/publication/v1';
 import { itemFeed } from '@aihot/backend/publication/feeds';
 import { listReports } from '@aihot/backend/publication/reports';
@@ -210,4 +213,73 @@ test('in-memory search tracks body-only pool_search updates, out-of-order timest
   } finally {
     setFullXorMaxPubsForTest(5_000);
   }
+});
+
+test('worker disk index refresh throttles within cooldown, skips zero-change snapshots, and rebuilds at threshold or after cooldown', async () => {
+  const first = await refreshDiskSearchIndex({ force: true });
+  assert.equal(first.rebuilt, true);
+  assert.ok(first.docs >= 2108);
+
+  // An unrelated DB commit advances PG snapshot while search data stays unchanged: never rebuild even far past cooldown.
+  await sql`INSERT INTO settings (key, value, updated_by) VALUES (${`search-noop-${T}`}, '{}'::jsonb, 'test')
+            ON CONFLICT (key) DO UPDATE SET updated_at = now()`;
+  const zeroChangePastCooldown = await refreshDiskSearchIndex({ minIntervalMs: 60_000, nowMs: Date.now() + 3_600_000 });
+  assert.equal(zeroChangePastCooldown.rebuilt, false, 'zero-change snapshots never rewrite the disk index after cooldown');
+
+  // A small change inside cooldown is skipped on disk (API serves it via bounded delta overlay).
+  const token1 = `diskcool_${tag()}`;
+  await sql`UPDATE publications SET title = title || ' ' || ${token1}, search_text = search_text || ' ' || ${token1}, updated_at = now() WHERE article_id = ${id(5)}`;
+  await sql`UPDATE pool_search SET direct = direct || ' ' || ${token1} WHERE article_id = ${id(5)}`;
+  const throttled = await refreshDiskSearchIndex({ minIntervalMs: 15 * 60_000, maxPendingChanges: 200 });
+  assert.equal(throttled.rebuilt, false, 'small changes inside cooldown skip full disk rebuild');
+  assert.deepEqual((await loadPool({ ...filters, tag: null, tab: 'time', q: token1, now })).items.map((i) => i.id), [id(5)]);
+
+  // Reaching maxPendingChanges forces an early disk rebuild even inside cooldown.
+  const token2 = `diskthresh_${tag()}`;
+  await sql`UPDATE publications SET title = title || ' ' || ${token2}, search_text = search_text || ' ' || ${token2}, updated_at = now() WHERE article_id = ${id(6)}`;
+  await sql`UPDATE pool_search SET direct = direct || ' ' || ${token2} WHERE article_id = ${id(6)}`;
+  const atThreshold = await refreshDiskSearchIndex({ minIntervalMs: 15 * 60_000, maxPendingChanges: 2 });
+  assert.equal(atThreshold.rebuilt, true, 'hitting pending change threshold triggers disk rebuild inside cooldown');
+  assert.deepEqual((await loadPool({ ...filters, tag: null, tab: 'time', q: token2, now })).items.map((i) => i.id), [id(6)]);
+
+  // A small change after cooldown elapses triggers a normal disk rebuild.
+  const token3 = `diskafter_${tag()}`;
+  await sql`UPDATE publications SET title = title || ' ' || ${token3}, search_text = search_text || ' ' || ${token3}, updated_at = now() WHERE article_id = ${id(7)}`;
+  await sql`UPDATE pool_search SET direct = direct || ' ' || ${token3} WHERE article_id = ${id(7)}`;
+  const afterCooldown = await refreshDiskSearchIndex({ minIntervalMs: 15 * 60_000, maxPendingChanges: 200, nowMs: Date.now() + 16 * 60_000 });
+  assert.equal(afterCooldown.rebuilt, true, 'changes after cooldown elapses trigger disk rebuild');
+  assert.deepEqual((await loadPool({ ...filters, tag: null, tab: 'time', q: token3, now })).items.map((i) => i.id), [id(7)]);
+
+  // PostgreSQL advisory xact lock: a concurrent connection holding the build lock causes background refresh to skip,
+  // and concurrent cold start (worker refresh + API read) builds current.sqlite strictly once.
+  const indexPath = path.join(config.dataDir, 'search-index', sha256(config.databaseUrl).slice(0, 16), 'current.sqlite');
+  const lockKey = `search-index:disk-build:${indexPath}`;
+  let releaseHolder!: () => void;
+  const holderReleased = new Promise<void>((r) => { releaseHolder = r; });
+  let lockAcquired!: () => void;
+  const holderReady = new Promise<void>((r) => { lockAcquired = r; });
+  const holderTx = sql.begin(async (tx) => {
+    await tx`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`;
+    lockAcquired();
+    await holderReleased;
+  });
+  await holderReady;
+  try {
+    const buildsBeforeSkip = getDiskBuildCountForTest();
+    const skippedWhileLocked = await refreshDiskSearchIndex();
+    assert.equal(skippedWhileLocked.rebuilt, false, 'active PG advisory build lock prevents duplicate background builds');
+    assert.equal(getDiskBuildCountForTest(), buildsBeforeSkip, 'no disk build runs while another connection holds the lock');
+  } finally {
+    releaseHolder();
+    await holderTx;
+  }
+
+  resetSearchIndexForTest();
+  const buildsBeforeCold = getDiskBuildCountForTest();
+  const [, coldSearch] = await Promise.all([
+    refreshDiskSearchIndex(),
+    loadPool({ ...filters, tag: null, tab: 'time', q: token3, now }),
+  ]);
+  assert.deepEqual(coldSearch.items.map((i) => i.id), [id(7)]);
+  assert.equal(getDiskBuildCountForTest() - buildsBeforeCold, 1, 'concurrent cold start serializes into strictly one disk build');
 });

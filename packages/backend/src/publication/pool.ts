@@ -55,7 +55,7 @@ export async function withSearchCapacity<T>(fn: (db: Db) => Promise<T>): Promise
   }
 }
 
-/** Search terms: whitespace separated, lower-cased; matched literally by the in-memory index (search-index.ts). */
+/** Search terms: whitespace separated, lower-cased; matched literally by the shared disk index (search-index.ts). */
 export function searchTerms(q: string): string[] {
   return q
     .toLowerCase()

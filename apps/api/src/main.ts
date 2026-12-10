@@ -6,6 +6,7 @@ import { SERVER_MODULES } from "@aihot/site/modules/server";
 import { ADMIN, DEPLOYMENT } from "@aihot/site";
 import { startHeartbeat } from "@aihot/backend/operations/heartbeat";
 import { startWorkerWatchdog } from "@aihot/backend/operations/watch";
+import { closeSearchIndex } from "@aihot/backend/publication/search-index";
 import { buildApp } from "./app.ts";
 
 // Bound request queries and abandoned transactions so a slow query cannot wedge the API pool.
@@ -36,6 +37,7 @@ const shutdown = async () => {
   stopping = true;
   setTimeout(() => process.exit(1), 10_000).unref();
   await app.close();
+  closeSearchIndex();
   await closeDb();
   process.exit(0);
 };

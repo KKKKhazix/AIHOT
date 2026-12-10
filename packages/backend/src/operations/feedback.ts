@@ -10,8 +10,8 @@ import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import sharp from "sharp";
 import { z } from "zod";
+import { isModulePagePath } from "@aihot/contracts/reader-pages";
 import { beijingStamp } from "@aihot/contracts/time";
-import { MODULES } from "@aihot/site/modules";
 import { config, credential, feishuInternalEnabled } from "../config.ts";
 import { sql, type Db } from "../db.ts";
 import { audit } from "../audit.ts";
@@ -285,7 +285,7 @@ export function guardModuleFeedback(fb: { content: string; screenshot_key: strin
 /** Only the words, whether a picture came with them, and a known feature page's path without its query. */
 async function judgeFeedback(fb: { id: number; content: string; screenshot_key: string | null; page_url: string | null; surface_id?: string | null }) {
   const pathname = fb.surface_id ?? sitePath(fb.page_url);
-  const sourcePage = MODULES.some((m) => m.pages?.some((p) => "path" in p && `/${p.path}` === pathname)) ? pathname : null;
+  const sourcePage = pathname && isModulePagePath(pathname) ? pathname : null;
   return chatJson({
     model: await modelFor("feedback"),
     purpose: "judge_feedback",

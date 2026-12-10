@@ -7,7 +7,6 @@
   },
   "dependencies": {
     "@aihot/industry": "*",
-    "@aihot/site": "*",
-    "react-router": "8.5.3"
+    "@aihot/site": "*"
   }
 }

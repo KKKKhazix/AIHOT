@@ -2,6 +2,7 @@
 import { rejectConnectFailure } from "./llm.ts";
 import { setTimeout as sleep } from "node:timers/promises";
 import { credential } from "../config.ts";
+import { jitteredDelay, KeyedCircuit } from "../lib/circuit.ts";
 import { guardedFetch } from "../lib/http-fetch.ts";
 import { shutdownSignal } from "../lib/shutdown.ts";
 import { assertAccepted, paidRequest, ProviderRejectedError, receiptState, type CallOutcome, type ReceiptRequest, type ReceiptResult } from "./receipts.ts";
@@ -88,10 +89,7 @@ export const serverErrorRetryDelaysMs = [15_000, 30_000];
  */
 export const SOCIALDATA_STORM_THRESHOLD = 6;
 type StormBucket = "search" | "lookup";
-const stormState: Record<StormBucket, { errors: number; cooldownUntil: number }> = {
-  search: { errors: 0, cooldownUntil: 0 },
-  lookup: { errors: 0, cooldownUntil: 0 },
-};
+const stormCircuit = new KeyedCircuit({ mode: "consecutive", threshold: SOCIALDATA_STORM_THRESHOLD, cooldownMs: 0, maxEntries: 8 });
 
 function stormBucket(path: string): StormBucket {
   return path.startsWith("/twitter/search") ? "search" : "lookup";
@@ -99,23 +97,7 @@ function stormBucket(path: string): StormBucket {
 
 /** Resets shared SocialData 5xx storm backoff state (for tests). */
 export function resetSocialdataStormState(): void {
-  stormState.search.errors = 0;
-  stormState.search.cooldownUntil = 0;
-  stormState.lookup.errors = 0;
-  stormState.lookup.cooldownUntil = 0;
-}
-
-function jitteredDelay(baseMs: number): number {
-  if (baseMs <= 0) return 0;
-  return Math.round(baseMs * (0.8 + Math.random() * 0.4));
-}
-
-async function waitStormCooldown(state: { cooldownUntil: number }): Promise<void> {
-  for (;;) {
-    const remaining = state.cooldownUntil - Date.now();
-    if (remaining <= 0) return;
-    await sleep(remaining, undefined, { signal: shutdownSignal.signal });
-  }
+  stormCircuit.reset();
 }
 
 /**
@@ -127,38 +109,32 @@ async function waitStormCooldown(state: { cooldownUntil: number }): Promise<void
  */
 async function get<T>(path: string, request: Omit<ReceiptRequest, "service">,
   read: { timeoutMs: number; maxBytes: number; missing?: Record<string, unknown>; settle: (json: T) => CallOutcome }): Promise<ReceiptResult> {
-  const state = stormState[stormBucket(path)];
+  const bucket = stormBucket(path);
   const fullRequest: ReceiptRequest = { service: "socialdata", ...request };
-  if (state.cooldownUntil > Date.now()) {
+  if (stormCircuit.remainingMs(bucket) > 0) {
     const saved = await receiptState(fullRequest);
-    if (saved !== "received" && saved !== "completed") await waitStormCooldown(state);
+    if (saved !== "received" && saved !== "completed") await stormCircuit.waitCooldown(bucket, shutdownSignal.signal);
   }
   for (let tries = 0; ; tries++) {
     try {
       const result = await getOnce(path, fullRequest, read);
-      if (!result.reused) {
-        state.errors = 0;
-        state.cooldownUntil = 0;
-      }
+      if (!result.reused) stormCircuit.recordSuccess(bucket);
       return result;
     } catch (error) {
       if (!socialdataServerError(error)) {
         // A live 4xx response reached SocialData cleanly (not a 5xx outage); reset storm streak.
         if (error instanceof ProviderRejectedError && (error.status ?? 0) >= 400 && (error.status ?? 0) < 500) {
-          state.errors = 0;
-          state.cooldownUntil = 0;
+          stormCircuit.recordSuccess(bucket);
         }
         throw error;
       }
-      state.errors += 1;
-      const inStorm = state.errors >= SOCIALDATA_STORM_THRESHOLD;
       const baseCooldown = serverErrorRetryDelaysMs[0] ?? 0;
-      if (inStorm && baseCooldown > 0) {
-        const maxCooldown = Math.max(baseCooldown, (serverErrorRetryDelaysMs.at(-1) ?? baseCooldown) * 2);
-        const exp = Math.min(4, state.errors - SOCIALDATA_STORM_THRESHOLD);
-        const cool = Math.min(maxCooldown, baseCooldown * 2 ** exp);
-        state.cooldownUntil = Math.max(state.cooldownUntil, Date.now() + jitteredDelay(cool));
-      }
+      const maxCooldown = Math.max(baseCooldown, (serverErrorRetryDelaysMs.at(-1) ?? baseCooldown) * 2);
+      const { open: inStorm } = stormCircuit.recordFailure(bucket, {
+        baseCooldownMs: baseCooldown,
+        maxCooldownMs: maxCooldown,
+        jitter: true,
+      });
       // During an active multi-request 5xx storm, shed the second in-call retry to stop 3x amplification.
       const maxRetries = inStorm ? Math.min(1, serverErrorRetryDelaysMs.length) : serverErrorRetryDelaysMs.length;
       const delay = tries < maxRetries ? serverErrorRetryDelaysMs[tries] : undefined;
@@ -166,7 +142,7 @@ async function get<T>(path: string, request: Omit<ReceiptRequest, "service">,
       const waitMs = jitteredDelay(delay);
       if (waitMs > 0) await sleep(waitMs, undefined, { signal: shutdownSignal.signal });
       // Re-check any extended shared cooldown before sending the next retry.
-      await waitStormCooldown(state);
+      await stormCircuit.waitCooldown(bucket, shutdownSignal.signal);
     }
   }
 }

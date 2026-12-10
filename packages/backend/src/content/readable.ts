@@ -13,7 +13,7 @@ export interface ExtractedBody {
   html: string;
   text: string;
   images: Array<{ kind: "image"; url: string; width: number | null; height: number | null }>;
-  via: "readability" | "jina" | "text";
+  via: "readability" | "jina" | "text" | "markdown";
   /** The page's publication metadata; neither modification time nor dates mentioned in its prose. */
   publishedAt?: Date | null;
   publicationTime?: string | null;
@@ -22,6 +22,18 @@ export interface ExtractedBody {
    * the body where it is shown. A caller that fetched the page checks it against the site's own (articleCover).
    */
   cover?: Cover | null;
+}
+
+/** Extracts up to 12 `<img src>` entries from sanitized article HTML. */
+export function extractBodyImages(clean: string): ExtractedBody["images"] {
+  const images: ExtractedBody["images"] = [];
+  for (const m of clean.matchAll(/<img\b[^>]*\bsrc="([^"]+)"[^>]*>/gi)) {
+    const w = /\bwidth="(\d+)"/.exec(m[0]);
+    const h = /\bheight="(\d+)"/.exec(m[0]);
+    images.push({ kind: "image", url: m[1]!.replace(/&amp;/g, "&"), width: w ? Number(w[1]) : null, height: h ? Number(h[1]) : null });
+    if (images.length >= 12) break;
+  }
+  return images;
 }
 
 export const MIN_BODY_CHARS = 200;
@@ -769,12 +781,5 @@ export function readableDocument(document: Doc, url: string, rules: PageRules = 
     if (error instanceof UnavailablePageError) return null;
     throw error;
   }
-  const images: ExtractedBody["images"] = [];
-  for (const m of clean.matchAll(/<img\b[^>]*\bsrc="([^"]+)"[^>]*>/gi)) {
-    const w = /\bwidth="(\d+)"/.exec(m[0]);
-    const h = /\bheight="(\d+)"/.exec(m[0]);
-    images.push({ kind: "image", url: m[1]!.replace(/&amp;/g, "&"), width: w ? Number(w[1]) : null, height: h ? Number(h[1]) : null });
-    if (images.length >= 12) break;
-  }
-  return { html: clean, text, images, via: "readability", ...date, cover: hasPicture(clean) ? null : declared };
+  return { html: clean, text, images: extractBodyImages(clean), via: "readability", ...date, cover: hasPicture(clean) ? null : declared };
 }

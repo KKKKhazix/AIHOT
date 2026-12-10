@@ -794,3 +794,81 @@ test("the English on-demand guard blocks bots, spoofed SSR headers and rate floo
   shouldFail = false;
   assert.equal(retryable(warnReq, { kind: "item", id: "transient-fail" }), true, "rolled-back target must be immediately retryable after transient failure");
 });
+
+test("unified KeyedCircuit, WindowBudgetCircuit, and gzipped page snapshot store honor cooldown, snapshot/restore, and legacy fallback", async (t) => {
+  const { mkdtempSync, rmSync, existsSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const path = await import("node:path");
+  const { KeyedCircuit, WindowBudgetCircuit } = await import("@aihot/backend/lib/circuit");
+  const {
+    canonicalizePageText, computeLineDiff, deletePageSnapshot, hasPageSnapshot, pageSnapshotPath, prunePageSnapshots, readPageSnapshot, writePageSnapshot,
+  } = await import("@aihot/backend/content/web-page");
+
+  // 1. KeyedCircuit distinct-window + snapshot/restore.
+  const distinct = new KeyedCircuit({ mode: "distinct-window", threshold: 3, windowMs: 1000, cooldownMs: 5000, maxEntries: 2 });
+  assert.equal(distinct.recordFailure("a.test", { itemKey: "/1", now: 100 }).open, false);
+  assert.equal(distinct.recordFailure("a.test", { itemKey: "/1", now: 200 }).open, false);
+  assert.equal(distinct.recordFailure("a.test", { itemKey: "/2", now: 300 }).open, false);
+  const tripped = distinct.recordFailure("a.test", { itemKey: "/3", now: 400 });
+  assert.equal(tripped.open, true);
+  assert.equal(tripped.openUntil, 5400);
+  // Late in-flight failure never shortens or overwrites the open cooldown.
+  assert.equal(distinct.recordFailure("a.test", { itemKey: "/4", now: 900 }).openUntil, 5400);
+  const saved = distinct.snapshot(1000);
+  assert.deepEqual(saved, { "a.test": 5400 });
+  const restored = new KeyedCircuit({ mode: "distinct-window", threshold: 3, windowMs: 1000, cooldownMs: 5000 });
+  restored.restore(saved, 1000);
+  assert.equal(restored.isOpen("a.test", 5399), true);
+  assert.equal(restored.isOpen("a.test", 5401), false);
+
+  // 2. WindowBudgetCircuit minute + day trips.
+  const trips: string[] = [];
+  const budget = new WindowBudgetCircuit({
+    minuteLimit: 100,
+    dayLimit: 180,
+    dayKey: () => "2026-12-10",
+    formatReason: (w) => `exceeded:${w}`,
+    onTrip: (w) => { trips.push(w); },
+  });
+  budget.record(90, 60_000);
+  assert.equal(budget.allowed(60_000).ok, true);
+  budget.record(20, 60_000);
+  assert.deepEqual(budget.allowed(60_000), { ok: false, reason: "exceeded:minute" });
+  assert.equal(budget.allowed(120_000).ok, true, "new minute clears minute window");
+  budget.record(80, 120_000);
+  assert.deepEqual(budget.allowed(120_000), { ok: false, reason: "exceeded:day" });
+  assert.deepEqual(trips, ["minute", "day"]);
+
+  // 3. Canonicalize + compact diff + content-addressed gzipped local snapshot store with legacy DB fallback.
+  const a = canonicalizePageText("<html><body><nav>Menu</nav><main><p>Free tier: 100k tokens</p><p>Updated at: 2026-12-10 10:00</p></main></body></html>");
+  const b = canonicalizePageText("<html><body><nav>Other</nav><main><p>Free tier: 100k tokens</p><p>Updated at: 2026-12-11 15:30</p></main></body></html>");
+  assert.equal(a.hash, b.hash, "volatile timestamp and nav chrome do not change canonical hash");
+  const diff = computeLineDiff("line1\nFree: 100k\nline3", "line1\nFree: 50k\nline3");
+  assert.match(diff, /- Free: 100k\n\+ Free: 50k/);
+
+  const tempDir = mkdtempSync(path.join(tmpdir(), "aihot-snap-"));
+  const prevDataDir = process.env.AIHOT_DATA_DIR;
+  process.env.AIHOT_DATA_DIR = tempDir;
+  t.after(() => {
+    if (prevDataDir === undefined) delete process.env.AIHOT_DATA_DIR;
+    else process.env.AIHOT_DATA_DIR = prevDataDir;
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  assert.equal(await hasPageSnapshot("ns", "k1", "h1", null), false);
+  assert.equal(await readPageSnapshot("ns", "k1", "h1", "legacy-pg-value"), "legacy-pg-value", "missing local file falls back to legacy DB text");
+  const payload = "Official free credits documentation.\n".repeat(500);
+  await writePageSnapshot("ns", "k1", "h1", payload);
+  await writePageSnapshot("ns", "k1", "h2", "v2 payload");
+  assert.equal(existsSync(pageSnapshotPath("ns", "k1", "h1")), true);
+  assert.equal(await hasPageSnapshot("ns", "k1", "h1"), true);
+  assert.equal(await readPageSnapshot("ns", "k1", "h1", "stale-legacy"), payload, "content-addressed h1 stays isolated from h2");
+  assert.equal(await readPageSnapshot("ns", "k1", "h2"), "v2 payload");
+  await deletePageSnapshot("ns", "k1", "h1");
+  assert.equal(await readPageSnapshot("ns", "k1", "h1", null), null);
+  assert.equal(await readPageSnapshot("ns", "k1", "h2"), "v2 payload", "deleting h1 never touches h2");
+  // prunePageSnapshots retains unreferenced files inside the 1h backup grace window and reclaims expired ones.
+  assert.equal(await prunePageSnapshots("ns", [], { minAgeMs: 60 * 60_000 }), 0, "fresh snapshot stays within backup grace window");
+  assert.equal(await prunePageSnapshots("ns", [{ key: "k1", contentHash: "h2" }], { minAgeMs: 0, now: Date.now() + 10_000 }), 0, "active hash is kept");
+  assert.equal(await prunePageSnapshots("ns", [], { minAgeMs: 0, now: Date.now() + 10_000 }), 1, "expired unreferenced hash is reclaimed");
+});

@@ -71,6 +71,25 @@ test("static imports and re-exports do not form initialization cycles", () => {
   assert.deepEqual(paths, [], `请把环中共享的规则放回业务所有者，移除反向依赖：\n${paths.join("\n")}`);
 });
 
+test("workspace package.json dependencies form a cycle-free DAG and contracts stays free of react-router", () => {
+  const pkgFiles = execFileSync("git", ["ls-files", "*package.json"], { cwd: ROOT, encoding: "utf8" }).trim().split("\n").filter(Boolean);
+  const graph = new Map<string, Set<string>>();
+  for (const file of pkgFiles) {
+    const pkg = JSON.parse(readFileSync(path.join(ROOT, file), "utf8")) as {
+      name?: string;
+      dependencies?: Record<string, string>;
+      devDependencies?: Record<string, string>;
+    };
+    const deps = Object.keys({ ...pkg.dependencies, ...pkg.devDependencies });
+    if (file === "packages/contracts/package.json") {
+      assert.equal(deps.includes("react-router"), false, "@aihot/contracts must stay framework-free without react-router");
+    }
+    if (pkg.name) graph.set(pkg.name, new Set(deps.filter((d) => d.startsWith("@aihot/"))));
+  }
+  const cycles = importCycles(graph).map((nodes) => nodes.join(" → "));
+  assert.deepEqual(cycles, [], `workspace package.json 存在循环依赖环：\n${cycles.join("\n")}`);
+});
+
 test("the web reaches the backend only over HTTP", () => {
   const server = /^(?:packages\/backend\/|apps\/(?:api|worker)\/|modules\/[^/]+\/(?:backend\/|api\/|server(?:\.|$))|site\/modules\/server(?:\.|$))/;
   const found = violations([...sources("apps/web"), ...moduleWeb()], (file, spec) =>

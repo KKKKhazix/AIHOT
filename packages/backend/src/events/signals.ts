@@ -548,6 +548,8 @@ async function runGroupSignal(articleId: string, opts: SignalOptions): Promise<G
     }
 
     await activeEditorialIndex.ensureLoaded();
+    // Jobs queued before a restart may run before any rematch: what the post was judged against comes back first.
+    await ensureWaitingRingHydrated();
 
     const priorEntry = opts.regroup ? undefined : signalWaitingRing.get(a.id);
     const evaluatedVersions = new Map<number, number>(priorEntry?.evaluatedVersions ?? []);
@@ -723,6 +725,10 @@ let hydratingWaitingRing: Promise<void> | null = null;
 /**
  * Cold-hydrates recent 48h unmatched discussion posts from DB once per process start/cutover
  * (sparse signature only, zero paid API calls) so worker restarts never lose waiting posts.
+ * Their judgements since they last left a story come back from grouping_decisions: each paid one
+ * counts toward the attempt cap, and a fact the judge saw counts as evaluated at its current
+ * evidenceVersion unless a report from a new source (or its first first-party report) joined it since.
+ * Runs after activeEditorialIndex.ensureLoaded() so versions match the index.
  */
 async function ensureWaitingRingHydrated(): Promise<void> {
   if (signalWaitingRing.hydrated) return;
@@ -751,6 +757,51 @@ async function ensureWaitingRingHydrated(): Promise<void> {
         AND ${unattachedSignal}
       ORDER BY a.discovered_at DESC
       LIMIT 6000`;
+    const ids = rows.map((r) => r.id);
+    // Decisions since the post last left a story: an attachment empties the in-memory entry.
+    const sinceLeft = sql`d.article_id = ANY(${ids}::text[]) AND d.verdict = 'signal-unmatched' AND d.id > coalesce(
+      (SELECT max(o.id) FROM grouping_decisions o WHERE o.article_id = d.article_id AND o.verdict <> 'signal-unmatched'), 0)`;
+    const [attempts, judged] = await Promise.all([
+      sql<{ article_id: string; n: number }[]>`
+        SELECT d.article_id, count(*)::int AS n FROM grouping_decisions d
+        WHERE ${sinceLeft} AND d.receipt_id IS NOT NULL GROUP BY d.article_id`,
+      sql<{ article_id: string; fact_id: number; judged_at: Date }[]>`
+        SELECT d.article_id, (c->>'id')::bigint AS fact_id, max(d.created_at) AS judged_at
+        FROM grouping_decisions d CROSS JOIN LATERAL jsonb_array_elements(d.candidates) c
+        WHERE ${sinceLeft} GROUP BY 1, 2`,
+    ]);
+    // Versions are read before the upgrade times: a report joining meanwhile then leaves the post at the older version.
+    const versions = new Map<number, number>();
+    for (const j of judged) {
+      const version = activeEditorialIndex.getFact(Number(j.fact_id))?.evidenceVersion;
+      if (version !== undefined) versions.set(Number(j.fact_id), version);
+    }
+    // When each fact last gained evidence the index counts as new: its current members, in the order they joined,
+    // a source's first report or the first first-party one.
+    const upgrades = await sql<{ fact_id: number; at: Date }[]>`
+      SELECT fact_id, max(created_at) AS at FROM (
+        SELECT e.fact_id, e.created_at, (s.tier = 'T1') AS first_party,
+               row_number() OVER (PARTITION BY e.fact_id, a.source_id ORDER BY e.created_at, e.id) AS nth_of_source,
+               row_number() OVER (PARTITION BY e.fact_id, s.tier = 'T1' ORDER BY e.created_at, e.id) AS nth_of_party
+        FROM grouping_decisions e
+        JOIN fact_articles fa ON fa.fact_id = e.fact_id AND fa.article_id = e.article_id AND fa.role IN ('primary', 'report')
+        JOIN articles a ON a.id = e.article_id JOIN sources s ON s.id = a.source_id
+        WHERE e.fact_id = ANY(${[...versions.keys()]}::bigint[]) AND e.verdict NOT LIKE 'signal%'
+          AND ${groupingEvidenceCondition(sql`e.article_id`)}
+      ) joins
+      WHERE nth_of_source = 1 OR (first_party AND nth_of_party = 1) GROUP BY fact_id`;
+    const upgradedAt = new Map(upgrades.map((u) => [Number(u.fact_id), u.at.getTime()]));
+    const attemptsOf = new Map(attempts.map((r) => [r.article_id, r.n]));
+    const evaluatedOf = new Map<string, Map<number, number>>();
+    for (const j of judged) {
+      const factId = Number(j.fact_id);
+      const version = versions.get(factId);
+      const at = upgradedAt.get(factId);
+      if (version === undefined || at === undefined || at >= j.judged_at.getTime()) continue;
+      let evaluated = evaluatedOf.get(j.article_id);
+      if (!evaluated) evaluatedOf.set(j.article_id, (evaluated = new Map()));
+      evaluated.set(factId, version);
+    }
     for (const r of rows) {
       if (signalWaitingRing.get(r.id)) continue;
       const bodyHead = r.body_text ? safeSliceCodePoints(r.body_text, 300) : null;
@@ -776,8 +827,8 @@ async function ensureWaitingRingHydrated(): Promise<void> {
         observedAtMs: observedAt.getTime(),
         vec: null,
         sig,
-        evaluatedVersions: new Map(),
-        attempts: 0,
+        evaluatedVersions: evaluatedOf.get(r.id) ?? new Map(),
+        attempts: attemptsOf.get(r.id) ?? 0,
       });
     }
     signalWaitingRing.hydrated = true;
@@ -789,7 +840,8 @@ async function ensureWaitingRingHydrated(): Promise<void> {
 
 /** Wakes unattached posts in the 48h SignalWaitingRing that match a new or evidence-upgraded fact. */
 async function rematchWaitingRing(task: RematchTask): Promise<number> {
-  await Promise.all([activeEditorialIndex.ensureLoaded(), ensureWaitingRingHydrated()]);
+  await activeEditorialIndex.ensureLoaded();
+  await ensureWaitingRingHydrated();
   const fact = activeEditorialIndex.getFact(task.factId);
   if (!fact) return 0;
   const factSig = primaryRepSignature(fact);

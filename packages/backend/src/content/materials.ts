@@ -4,7 +4,7 @@ import { inBatches, sql, type Db, type Tx } from "../db.ts";
 import { newArticleId, sha256, stableJson } from "../lib/ids.ts";
 import { identityKeyForUrl, isWechatArticleAddress, normalizeUrl, wechatPostUrl } from "../lib/url.ts";
 import { collapseWhitespace, decodeEntities } from "../lib/text.ts";
-import { publishArticleTx } from "../publication/publish.ts";
+import { publishArticleTx, refreshShownMedia } from "../publication/publish.ts";
 import { extractArticleRawMediaUrls } from "../media/revocations.ts";
 import { groupingReset, reconcileMaterialSource } from "./provenance.ts";
 import { editorialPolicy, emit } from "../modules.ts";
@@ -484,6 +484,7 @@ export async function updatePresentation(
       THEN CASE WHEN x_article IS NULL THEN jsonb_build_object('html', ${xHtml}::text) ELSE jsonb_set(x_article, '{html}', to_jsonb(${xHtml}::text)) END
       ELSE x_article END
     WHERE id=${articleId}`;
+  await refreshShownMedia(db, articleId);
   await emit("articleChanged", { id: articleId, kind: "body", reason: "body presentation" }, db);
   return "updated";
 }
@@ -520,7 +521,7 @@ export async function reviseMaterial(db: Db, articleId: string, revision: { set:
            VALUES (${articleId}, ${row!.revision}, ${revision.hash}, ${revision.title}, ${revision.bodyText})`;
   // Only withdraw an existing projection; the first publication still belongs to completed analysis.
   if (hasPub) {
-    const published = await publishArticleTx(db as Tx, articleId, { previousMediaUrls });
+    const published = await publishArticleTx(db as Tx, articleId);
     await emit("articleChanged", {
       id: articleId, kind: "content", reduced: published?.reduced, reason: "material revision",
       ...(previousMediaUrls.length ? { extraMediaUrls: previousMediaUrls } : {}),

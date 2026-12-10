@@ -16,7 +16,7 @@ import { MCP_TOOL_NAMES } from "@aihot/contracts/mcp";
 import { AVIF_MODE_SUFFIX } from "@aihot/contracts/site";
 import { config } from "@aihot/backend/config";
 import { closeDb, sql } from "@aihot/backend/db";
-import { reviseMaterial } from "@aihot/backend/content/materials";
+import { reviseMaterial, updatePresentation } from "@aihot/backend/content/materials";
 import type { HotEntry } from "@aihot/backend/events/hot";
 import { stopBoss } from "@aihot/backend/jobs/queue";
 import { dispatchLocalCacheInvalidation, PUBLIC_CACHE_CHANNEL } from "@aihot/backend/lib/cache-notify";
@@ -604,6 +604,169 @@ test("Gate 6c: withdrawn articles and isolated sources revoke 30-day /api/img-pr
     imgServer.closeAllConnections();
     await new Promise<void>((resolve) => imgServer.close(() => resolve()));
   }
+});
+
+// Gate 6d: an upstream image is revoked at origin only when the last public article showing it stops
+// showing it; material that never showed it (hot_signal, isolated) revokes and notifies nothing.
+async function withImages(fn: (imgBase: string) => Promise<void>) {
+  const png = await sharp({ create: { width: 64, height: 64, channels: 3, background: "#5a3d8a" } }).png().toBuffer();
+  const imgServer = createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "image/png" });
+    res.end(png);
+  });
+  await new Promise<void>((resolve) => imgServer.listen(0, "127.0.0.1", resolve));
+  const savedPrivate = config.allowPrivateNetworkFetch;
+  config.allowPrivateNetworkFetch = true;
+  try {
+    await fn(`http://127.0.0.1:${(imgServer.address() as AddressInfo).port}`);
+  } finally {
+    config.allowPrivateNetworkFetch = savedPrivate;
+    imgServer.closeAllConnections();
+    await new Promise<void>((resolve) => imgServer.close(() => resolve()));
+  }
+}
+
+/** How many media-revocations notifications `action` sent: a sentinel sent afterwards arrives after all of them. */
+async function mediaNotifications(action: () => Promise<unknown>): Promise<number> {
+  const notified: string[] = [];
+  const sentinel = `sentinel-${randomUUID()}`;
+  const delivered = Promise.withResolvers<void>();
+  const listener = await sql.listen(PUBLIC_CACHE_CHANNEL, (payload) => {
+    notified.push(payload);
+    if (payload === sentinel) delivered.resolve();
+  });
+  try {
+    await action();
+    await sql`SELECT pg_notify(${PUBLIC_CACHE_CHANNEL}, ${sentinel})`;
+    await delivered.promise;
+  } finally {
+    await listener.unlisten();
+  }
+  return notified.filter((payload) => payload === "media-revocations").length;
+}
+
+async function revocationExpiry(url: string): Promise<number | null> {
+  const [row] = await sql<{ expires_at: Date }[]>`SELECT expires_at FROM media_revocations WHERE url_hash = ${sha256(url)}`;
+  return row?.expires_at.getTime() ?? null;
+}
+
+async function publishImageArticle(id: string, sourceId: string, imgUrl: string) {
+  await sql`INSERT INTO articles (id, source_id, identity_key, url, title, language, timeline_at, discovered_at, body_status, body_text, body_html, grouping_status)
+    VALUES (${id}, ${sourceId}, ${id}, ${`https://example.org/${id}`}, ${`Shared Media ${id}`}, 'en', ${RECENT_AT}, ${RECENT_AT}, 'ok', ${LONG_EN_BODY}, ${`<p>Body</p><img src="${imgUrl}">`}, 'complete')`;
+  await sql`INSERT INTO analyses (article_id, input_revision, origin, relevance, category, title_zh, summary_zh, score, selected)
+    VALUES (${id}, 1, 'rule', 'pass', 'ai-models', ${`Shared Media ${id}`}, 'Summary', 85, true)`;
+  await publishArticle(id, { releasedAt: RECENT_AT });
+}
+
+async function setOverrideVisibility(id: string, visibility: "withdrawn" | null) {
+  if (visibility) await sql`INSERT INTO editorial_overrides (article_id, fields, visibility) VALUES (${id}, '{}'::jsonb, ${visibility})`;
+  else await sql`DELETE FROM editorial_overrides WHERE article_id = ${id}`;
+  await publishArticle(id);
+}
+
+async function addSource(id: string, mode: "editorial" | "hot_signal") {
+  await sql`INSERT INTO sources (id, name, kind, tier, participation_mode, site_fulltext, syndicate_fulltext)
+    VALUES (${id}, ${id}, 'rss', 'T1', ${mode}, true, true)`;
+}
+
+test("Gate 6d: withdrawing one article keeps an image another public article still shows", async () => {
+  await withImages(async (imgBase) => {
+    const img = `${imgBase}/shared-${T}.png`;
+    const keeper = `${T}-shared-keeper`;
+    const leaver = `${T}-shared-leaver`;
+    await publishImageArticle(keeper, SRC_A, img);
+    await publishImageArticle(leaver, SRC_B, img);
+    const signed = proxiedImage(img, "reading")!;
+    await setOverrideVisibility(leaver, "withdrawn");
+    assert.equal((await app.inject(signed)).statusCode, 200, "an image another public article still shows must not be revoked");
+    assert.equal(await revocationExpiry(img), null);
+    // Once nothing shows it any more it is revoked; an article showing it again reinstates it.
+    await setOverrideVisibility(keeper, "withdrawn");
+    assert.equal((await app.inject(signed)).statusCode, 410, "an image no public article shows any more is revoked");
+    await setOverrideVisibility(leaver, null);
+    assert.equal((await app.inject(signed)).statusCode, 200, "an article showing the image again reinstates it");
+    assert.equal(await revocationExpiry(img), null);
+  });
+});
+
+test("Gate 6d: a cover the body's own picture replaces does not count as shown", async () => {
+  await withImages(async (imgBase) => {
+    const cover = `${imgBase}/unseen-cover-${T}.png`;
+    const own = `${imgBase}/own-picture-${T}.png`;
+    const hidden = `${T}-cover-hidden`;
+    const peer = `${T}-cover-peer`;
+    await publishImageArticle(hidden, SRC_A, own);
+    await sql`UPDATE articles SET cover = ${sql.json({ url: cover, width: 1200, height: 630 })} WHERE id = ${hidden}`;
+    await publishArticle(hidden);
+    await publishImageArticle(peer, SRC_B, cover);
+    await setOverrideVisibility(peer, "withdrawn");
+    assert.equal((await app.inject(proxiedImage(cover, "reading")!)).statusCode, 410, "a cover never drawn on the page does not keep the image served");
+  });
+});
+
+test("Gate 6d: an image added outside a publish (a new presentation) is protected while shown and revoked when hidden", async () => {
+  await withImages(async (imgBase) => {
+    const first = `${imgBase}/presented-first-${T}.png`;
+    const added = `${imgBase}/presented-added-${T}.png`;
+    const presented = `${T}-presented`;
+    const peer = `${T}-presented-peer`;
+    await publishImageArticle(presented, SRC_A, first);
+    await sql.begin((tx) => updatePresentation(tx, presented, { html: `<p>Body</p><img src="${first}"><img src="${added}">` }));
+    await publishImageArticle(peer, SRC_B, added);
+    const signed = proxiedImage(added, "reading")!;
+    await setOverrideVisibility(peer, "withdrawn");
+    assert.equal((await app.inject(signed)).statusCode, 200, "a presentation's new image counts as shown by its article");
+    await setOverrideVisibility(presented, "withdrawn");
+    assert.equal((await app.inject(signed)).statusCode, 410, "hiding the article revokes the image its presentation added");
+  });
+});
+
+test("Gate 6d: a revocation an article's display was masking takes effect the moment it stops showing the image", async () => {
+  await withImages(async (imgBase) => {
+    const img = `${imgBase}/masked-${T}.png`;
+    const article = `${T}-masked`;
+    await publishImageArticle(article, SRC_A, img);
+    // A revocation already recorded (a batch pre-revoke, a concurrent withdrawal) that the display still masks.
+    await sql`INSERT INTO media_revocations (url_hash, expires_at) VALUES (${sha256(img)}, now() + interval '70 days')`;
+    const signed = proxiedImage(img, "reading")!;
+    assert.equal((await app.inject(signed)).statusCode, 200, "an image a public article shows is served");
+    await setOverrideVisibility(article, "withdrawn");
+    assert.equal((await app.inject(signed)).statusCode, 410, "stopping to show it unmasks the revocation at once, without waiting for a cache refresh");
+  });
+});
+
+test("Gate 6d: rewriting hot_signal material revokes and notifies nothing, even for an image an editorial article shows", async () => {
+  await withImages(async (imgBase) => {
+    const hotSrc = `${T}-repost-hot-src`;
+    await addSource(hotSrc, "hot_signal");
+    const img = `${imgBase}/repost-${T}.png`;
+    const editorial = `${T}-repost-editorial`;
+    const hot = `${T}-repost-hot`;
+    await publishImageArticle(editorial, SRC_A, img);
+    await publishImageArticle(hot, hotSrc, img);
+    assert.equal(await mediaNotifications(() => publishArticle(hot, { now: new Date(Date.now() + HOUR) })), 0, "a hot_signal rewrite sends no media-revocations notification");
+    assert.equal(await mediaNotifications(() => publishArticle(hot, { now: new Date(Date.now() + 2 * HOUR) })), 0);
+    assert.equal(await revocationExpiry(img), null, "hot_signal material never shown publicly revokes nothing");
+    assert.equal((await app.inject(proxiedImage(img, "reading")!)).statusCode, 200, "a hot_signal rewrite never breaks an editorial article's image");
+  });
+});
+
+test("Gate 6d: a source downgraded to hot_signal revokes its shown images once, and later rewrites repeat nothing", async () => {
+  await withImages(async (imgBase) => {
+    const src = `${T}-down-src`;
+    await addSource(src, "editorial");
+    const img = `${imgBase}/down-${T}.png`;
+    const article = `${T}-down-art`;
+    await publishImageArticle(article, src, img);
+    await sql`UPDATE sources SET participation_mode = 'hot_signal' WHERE id = ${src}`;
+    assert.ok(await mediaNotifications(() => republishSource(src)) > 0);
+    const firstExpiry = await revocationExpiry(img);
+    assert.ok(firstExpiry, "a downgraded source's shown image is revoked");
+    assert.equal(await mediaNotifications(() => publishArticle(article, { now: new Date(Date.now() + HOUR) })), 0, "rewriting an already hidden article does not revoke again");
+    await sql`UPDATE sources SET name = ${`${src} renamed`} WHERE id = ${src}`;
+    assert.equal(await mediaNotifications(() => republishSource(src)), 0, "re-deriving an already non-editorial source does not revoke again");
+    assert.equal(await revocationExpiry(img), firstExpiry, "later rewrites do not extend the revocation");
+  });
 });
 
 // Regression gates for ZH waiting-EN cache cap, daily highlight fallback parity, late-selected news,

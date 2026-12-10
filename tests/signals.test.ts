@@ -1,7 +1,7 @@
 // Plane 3 hot_signal invariants: discussion posts skip analysis and attach to clean Story Cores;
 // history waits behind live work and founds no event; early posts wait in the 48h SignalWaitingRing
 // and wake when a matching fact arrives, upgrades evidenceVersion (fixing permanent bans while
-// skipping unchanged versions), or when a quoted X post joins a fact; Singleflight coalesces
+// skipping unchanged versions, also after a worker restart reloads them), or when a quoted X post joins a fact; Singleflight coalesces
 // concurrent grouping of the same post; ephemeral signal vectors never write to PostgreSQL embeddings.
 import { stub, tag } from "./setup.ts";
 import assert from "node:assert/strict";
@@ -20,6 +20,7 @@ import { publishArticle } from "@aihot/backend/publication/publish";
 
 const T = tag();
 const EDITORIAL = `test-sig-ed-${T}`;
+const EDITORIAL_2 = `test-sig-ed2-${T}`;
 const SIGNAL = `test-sig-hs-${T}`;
 const TOPIC = `Wl${T}`;
 const ALONE = `Zz${T}`;
@@ -105,9 +106,9 @@ async function job(articleId: string) {
   return j ?? null;
 }
 
-async function report(suffix: string, opts: { title: string; backfill?: string; publishedAt?: Date }) {
+async function report(suffix: string, opts: { title: string; backfill?: string; publishedAt?: Date; sourceId?: string }) {
   const { articleId } = await upsertMaterial({
-    sourceId: EDITORIAL, url: `https://example.com/sig-${T}-${suffix}`, title: opts.title, bodyText: "Body.", bodyStatus: "ok", via: "fetch",
+    sourceId: opts.sourceId ?? EDITORIAL, url: `https://example.com/sig-${T}-${suffix}`, title: opts.title, bodyText: "Body.", bodyStatus: "ok", via: "fetch",
     publishedAt: opts.publishedAt ?? new Date(), backfill: opts.backfill ?? null,
   });
   await sql`INSERT INTO analyses (article_id, input_revision, origin, relevance, category, title_zh, summary_zh, score, selected, output)
@@ -128,6 +129,7 @@ before(async () => {
   await sql`UPDATE budgets SET per_minute = 1000, per_hour = 10000, per_day = 100000 WHERE service IN ('dashscope', 'deepseek')`;
   await sql`INSERT INTO sources (id, name, kind, tier, participation_mode, next_fetch_at) VALUES
             (${EDITORIAL}, 'Test editorial', 'rss', 'T1', 'editorial', '2100-01-01'),
+            (${EDITORIAL_2}, 'Test editorial two', 'rss', 'T2', 'editorial', '2100-01-01'),
             (${SIGNAL}, 'Test signal', 'rss', 'T2', 'hot_signal', '2100-01-01')`;
   activeEditorialIndex.clear();
   signalWaitingRing.clear();
@@ -416,6 +418,129 @@ test("cold-start restart hydrates 48h unmatched waiting signals from DB so finis
   });
   assert.deepEqual(rematch, { rematched: 1 }, "DB cold-hydration must wake the matching waiting post after restart");
   assert.equal((await job(postId))?.data.signalOnly, true);
+});
+
+/** A worker restart: both in-memory structures start empty and reload from the database. */
+async function restart() {
+  signalWaitingRing.clear();
+  activeEditorialIndex.clear();
+}
+
+test("a post grouped again right after a restart is not asked again about a fact it was judged against", async () => {
+  const [factM, grayM] = [`RgF${T}`, `RgG${T}`];
+  const shared = `RestartGroup${T}`;
+  VECTORS.set(factM, direction(140, [1, 0]));
+  VECTORS.set(grayM, direction(140, [0.8, 0.6]));
+  await groupArticle(await report("rg-fact", { title: `${shared} quartz meadow release ${factM}` }));
+  const gray = await post("rg-gray", `NOPE ${shared} quartz meadow details ${grayM}`, 1);
+  assert.equal((await groupArticle(gray, { signalOnly: true })).verdict, "signal-unmatched");
+
+  await restart();
+  const before = postJudgements;
+  assert.equal((await groupArticle(gray, { signalOnly: true })).verdict, "signal-unmatched");
+  assert.equal(postJudgements, before, "no paid judgement before any rematch has run");
+  const [last] = await sql<{ candidates: unknown[] }[]>`SELECT candidates FROM grouping_decisions WHERE article_id = ${gray} ORDER BY id DESC LIMIT 1`;
+  assert.deepEqual(last?.candidates, []);
+});
+
+test("a restart does not wake a post the judge said no to for a fact that gained no new source since", async () => {
+  const [factM, sameM, grayM] = [`RsF${T}`, `RsS${T}`, `RsG${T}`];
+  const shared = `RestartSame${T}`;
+  VECTORS.set(factM, direction(200, [1, 0]));
+  VECTORS.set(sameM, direction(200, [0.95, 0.312]));
+  VECTORS.set(grayM, direction(200, [0.8, 0.6]));
+  const founded = await groupArticle(await report("rs-fact", { title: `${shared} orbit telemetry release ${factM}` }));
+  const gray = await post("rs-gray", `NOPE ${shared} orbit telemetry details ${grayM}`, 1);
+  assert.equal((await groupArticle(gray, { signalOnly: true })).verdict, "signal-unmatched");
+  const [offered] = await sql<{ candidates: Array<{ id: number }> }[]>`SELECT candidates FROM grouping_decisions WHERE article_id = ${gray} ORDER BY id DESC LIMIT 1`;
+  assert.deepEqual(offered?.candidates.map((c) => c.id), [founded.factId], "the judge was asked about the fact");
+
+  await restart();
+  // A second report from the same source joins the fact: its evidenceVersion stays the same.
+  const joined = await groupArticle(await report("rs-same", { title: `${shared} orbit telemetry release notes ${sameM}` }));
+  assert.deepEqual([joined.verdict, joined.factId, joined.rematched], ["same-fact", founded.factId, 0]);
+  assert.equal(await job(gray), null);
+});
+
+test("after a restart a post woken by a new fact is not asked again about a fact it was judged against", async () => {
+  const [elsewhere, here, take] = [`RnA${T}`, `RnB${T}`, `RnP${T}`];
+  const shared = `RestartAsk${T}`;
+  VECTORS.set(elsewhere, direction(245, [1, 0]));
+  VECTORS.set(take, direction(245, [0.8, 0.6]));
+  VECTORS.set(here, direction(245, [0.342, 0.94]));
+  await groupArticle(await report("rn-1", { title: `${shared} OTHER launch ${elsewhere}` }));
+  const takeId = await post("rn-take", `${shared} take ${take}`, 1);
+  assert.equal((await groupArticle(takeId, { signalOnly: true })).verdict, "signal-unmatched", "the judge said no to the first fact");
+
+  await restart();
+  const founded = await groupArticle(await report("rn-2", { title: `${shared} Launch ${here}` }));
+  assert.deepEqual([founded.verdict, founded.rematched], ["new-story", 1]);
+  const again = await groupArticle(takeId, { signalOnly: true });
+  assert.deepEqual([again.verdict, again.storyId, shownCandidates.length], ["signal", founded.storyId, 1], "only the new fact went to the judge");
+});
+
+test("after a restart a report from a new source joining the fact still wakes a post the judge said no to", async () => {
+  const [factM, joinM, grayM] = [`RjF${T}`, `RjJ${T}`, `RjG${T}`];
+  const shared = `RestartJoin${T}`;
+  VECTORS.set(factM, direction(215, [1, 0]));
+  VECTORS.set(joinM, direction(215, [0.95, 0.312]));
+  VECTORS.set(grayM, direction(215, [0.8, 0.6]));
+  const founded = await groupArticle(await report("rj-fact", { title: `${shared} glacier routing release ${factM}` }));
+  const gray = await post("rj-gray", `NOPE ${shared} glacier routing details ${grayM}`, 1);
+  assert.equal((await groupArticle(gray, { signalOnly: true })).verdict, "signal-unmatched");
+
+  await restart();
+  const joined = await groupArticle(await report("rj-join", { title: `${shared} glacier routing release notes ${joinM}`, sourceId: EDITORIAL_2 }));
+  assert.deepEqual([joined.verdict, joined.factId, joined.rematched], ["same-fact", founded.factId, 1]);
+  assert.equal((await job(gray))?.data.signalOnly, true);
+});
+
+test("a restart keeps the limit of three paid judgements when a report from a new source joins the fact", async () => {
+  const [factM, joinM] = [`RcF${T}`, `RcJ${T}`];
+  const shared = `RestartCap${T}`;
+  VECTORS.set(factM, direction(230, [1, 0]));
+  VECTORS.set(joinM, direction(230, [0.95, 0.312]));
+  const founded = await groupArticle(await report("rc-fact", { title: `${shared} lantern harvest release ${factM}` }));
+  const judged = async (suffix: string, times: number) => {
+    const id = await post(suffix, `${shared} lantern harvest details ${suffix}`, 1);
+    for (let i = 0; i < times; i++) {
+      const [receipt] = await sql<{ id: number }[]>`
+        INSERT INTO receipts (logical_key, service, model, purpose, subject, status, request)
+        VALUES (${`${T}-${suffix}-${i}`}, 'deepseek', 'deepseek-flash', 'signal_gray', ${`article:${id}`}, 'completed', '{}'::jsonb) RETURNING id`;
+      await sql`INSERT INTO grouping_decisions (article_id, verdict, candidates, receipt_id)
+                VALUES (${id}, 'signal-unmatched', ${sql.json([{ id: founded.factId!, score: 0.8, relation: "UNRELATED", confidence: 0.95 }])}, ${receipt!.id})`;
+    }
+    return id;
+  };
+  const capped = await judged("rc-capped", 3);
+  const open = await judged("rc-open", 2);
+
+  await restart();
+  const joined = await groupArticle(await report("rc-join", { title: `${shared} lantern harvest release notes ${joinM}`, sourceId: EDITORIAL_2 }));
+  assert.deepEqual([joined.verdict, joined.factId, joined.rematched], ["same-fact", founded.factId, 1]);
+  assert.equal(await job(capped), null, "three paid judgements already spent");
+  assert.equal((await job(open))?.data.signalOnly, true);
+});
+
+test("after a restart a source whose earlier report was withdrawn counts as new again when it rejoins", async () => {
+  const [factM, firstM, againM, grayM] = [`RwF${T}`, `RwO${T}`, `RwA${T}`, `RwG${T}`];
+  const shared = `RestartWithdrawn${T}`;
+  VECTORS.set(factM, direction(175, [1, 0]));
+  VECTORS.set(firstM, direction(175, [0.95, 0.312]));
+  VECTORS.set(againM, direction(175, [0.96, 0.28]));
+  VECTORS.set(grayM, direction(175, [0.8, 0.6]));
+  const founded = await groupArticle(await report("rw-fact", { title: `${shared} copper lagoon release ${factM}` }));
+  const first = await report("rw-first", { title: `${shared} copper lagoon release notes ${firstM}`, sourceId: EDITORIAL_2 });
+  assert.equal((await groupArticle(first)).factId, founded.factId);
+  await sql`UPDATE publications SET visibility = 'withdrawn' WHERE article_id = ${first}`;
+  await restart();
+  const gray = await post("rw-gray", `NOPE ${shared} copper lagoon details ${grayM}`, 1);
+  assert.equal((await groupArticle(gray, { signalOnly: true })).verdict, "signal-unmatched");
+
+  await restart();
+  const again = await groupArticle(await report("rw-again", { title: `${shared} copper lagoon release notes update ${againM}`, sourceId: EDITORIAL_2 }));
+  assert.deepEqual([again.verdict, again.factId, again.rematched], ["same-fact", founded.factId, 1]);
+  assert.equal((await job(gray))?.data.signalOnly, true);
 });
 
 test("a multi-post signal batch rejects an LLM target belonging only to another post in the same batch", async () => {

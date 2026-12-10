@@ -15,8 +15,10 @@ import { createSource, updateSource } from "@aihot/backend/admin/sources";
 import { processArticle, queueProcessing } from "@aihot/backend/jobs/content";
 import { isPoolEligible } from "@aihot/backend/publication/rules";
 import { getBoss, QUEUES, stopBoss } from "@aihot/backend/jobs/queue";
-import { compactAnswerFirstSummary, enforceIdentity, MAX_BODY_HEAD_CHARS, MAX_BODY_TAIL_CHARS, parseTranslateOutput } from "@aihot/backend/editorial/writing";
+import { buildShortTweetPrompt, compactAnswerFirstSummary, enforceIdentity, MAX_BODY_HEAD_CHARS, MAX_BODY_TAIL_CHARS, parseTranslateOutput, translateInputOf } from "@aihot/backend/editorial/writing";
 import { ModelOutputError } from "@aihot/backend/providers/receipts";
+import { MODELS } from "@aihot/backend/providers/llm";
+import { invalidateModelCache } from "@aihot/backend/editorial/models";
 import { READER_WORDING } from "@aihot/industry/wording";
 import { SELECTION } from "@aihot/industry/selection";
 import { ITEM_TYPES } from "@aihot/industry/taxonomy";
@@ -28,7 +30,7 @@ const CLASSED_SOURCE = `test-analyze-classed-${T}`;
 
 interface Req { step: AnalysisStep; marker: string; user: string }
 const requests: Req[] = [];
-const MARKERS = ["CLEAR", "EARLY_HIGH", "EARLY_LOW", "NEAR_UNSEL", "LOW", "OFFTOPIC", "BARE", "VAGUE", "THIN", "SENSITIVE", "推文", "WORDY", "REFUSAL", "RENUMBER", "UNMENDED", "ECOSYS", "CLASS_RAISE_BAND", "BAD_STRUCT", "BAD_MERGED_KEY", "BAD_MERGED_EMPTY", "SPLIT_MODEL"];
+const MARKERS = ["OUTAGE_SHORT", "OUTAGE_ARTICLE", "OUTAGE_TITLEONLY", "CLEAR", "EARLY_HIGH", "EARLY_LOW", "NEAR_UNSEL", "LOW", "OFFTOPIC", "BARE", "VAGUE", "THIN", "SENSITIVE", "推文", "WORDY", "REFUSAL", "RENUMBER", "UNMENDED", "ECOSYS", "CLASS_RAISE_BAND", "BAD_STRUCT", "BAD_MERGED_KEY", "BAD_MERGED_EMPTY", "SPLIT_MODEL"];
 // The scores sit around the pack's T1 threshold and critical band, so each case means the same
 // after a site recalibrates them: in-band scores take two votes, out-of-band scores early-stop after one,
 // selected items run content understanding and unselected items run merged structure+summary.
@@ -57,6 +59,9 @@ const scoreAnswers: Record<string, number[]> = {
   BAD_MERGED_KEY: [Math.max(0, T1 - SCORE_CRITICAL_BAND - 5)],
   BAD_MERGED_EMPTY: [Math.max(0, T1 - SCORE_CRITICAL_BAND - 5)],
   SPLIT_MODEL: [Math.max(0, T1 - SCORE_CRITICAL_BAND - 6)],
+  OUTAGE_SHORT: [Math.max(0, T1 - SCORE_CRITICAL_BAND - 7)],
+  OUTAGE_ARTICLE: [Math.max(0, T1 - SCORE_CRITICAL_BAND - 7)],
+  OUTAGE_TITLEONLY: [Math.max(0, T1 - SCORE_CRITICAL_BAND - 7)],
 };
 
 const WORDY = ["WORDY", "REFUSAL", "RENUMBER", "UNMENDED"];
@@ -71,6 +76,8 @@ const provider = await stub(async (_hit, req) => {
   const step = analysisStep(req.body);
   const marker = MARKERS.find((m) => user.includes(m)) ?? "";
   requests.push({ step, marker, user });
+  // An outage of the writing model (the outage test's own primary); its backup at another provider answers.
+  if (marker.startsWith("OUTAGE") && (body as { model?: string }).model === "test-outage-primary") return new Reply(503, { error: "temporary outage" });
   const answer = (content: unknown) => ({ id: `stub-${requests.length}`, model: "stub", choices: [{ message: { content: typeof content === "string" ? content : JSON.stringify(content) } }], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } });
   if (step === "prefilter" && prefilterHold) {
     const waiting = prefilterHold;
@@ -103,6 +110,10 @@ const provider = await stub(async (_hit, req) => {
         title_zh: "漂移键名标题", summary_zh: "漂移键名摘要。",
       });
     }
+    // What the backup wrote for a short post on the merged prompt (2026-12-10 replay): the post left in English.
+    if (marker === "OUTAGE_SHORT") {
+      return answer({ category: "ai-products", tags: ["产品更新"], subjects: [], scope: "single", fact: null, titleZh: "邀请观看直播", summaryZh: "the debate continues! come hang with us OUTAGE_SHORT" });
+    }
     if (marker === "BAD_MERGED_EMPTY") {
       return answer({
         category: "ai-models", tags: ["模型发布"], subjects: [], scope: "single", fact: null,
@@ -116,6 +127,7 @@ const provider = await stub(async (_hit, req) => {
       summaryZh: `合并摘要 ${marker}。第二句补充影响。`,
     });
   }
+  if (marker === "OUTAGE_TITLEONLY") return answer(`title_zh: 只有标题 ${marker}`);
   return answer(`title_zh: 翻译标题 ${marker}\nsummary_zh: 翻译摘要 ${marker}。第二句补充影响。`);
 });
 pointModels(provider.url);
@@ -285,6 +297,50 @@ test("unselected items skip understand_article, merge structure+summary on a sha
   } finally {
     if (prevStructModel === undefined) delete process.env.STRUCTURE_MODEL;
     else process.env.STRUCTURE_MODEL = prevStructModel;
+  }
+});
+
+test("in a DeepSeek outage the backup's merged answer keeps its structure; a short post's copy comes from the short-post prompt", async () => {
+  // The site's own pair (deepseek-flash, backed by glm-5.3-flash-backup) stands in as models of this test only: a site may set other ones.
+  const envs = { STRUCTURE_MODEL: process.env.STRUCTURE_MODEL, SUMMARIZE_MODEL: process.env.SUMMARIZE_MODEL };
+  MODELS["test-outage-primary"] = { ...MODELS["deepseek-flash"]!, key: "test-outage-primary", model: "test-outage-primary", service: "deepseek" };
+  MODELS["test-outage-backup"] = { ...MODELS["glm-5.3-flash"]!, key: "test-outage-backup", model: "test-outage-backup", service: "zhipu", fallbackFor: { summarize: "test-outage-primary" } };
+  process.env.STRUCTURE_MODEL = process.env.SUMMARIZE_MODEL = "test-outage-primary";
+  invalidateModelCache();
+  try {
+    const articleId = await article("OUTAGE_ARTICLE");
+    const merged = await analyzeArticle(articleId);
+    assert.deepEqual([merged!.output!.selected, merged!.output!.titleZh], [false, "合并摘要标题 OUTAGE_ARTICLE"]);
+    assert.deepEqual(calls("OUTAGE_ARTICLE").sort(), ["prefilter", "score", "structure_summarize", "structure_summarize"], "an article costs no extra call");
+
+    const text = `the debate continues! come hang with us OUTAGE_SHORT #t${T}`;
+    const { articleId: postId } = await upsertMaterial({
+      sourceId: X_SOURCE, url: "https://x.com/test/status/19000000000031", title: text, via: "fetch", publishedAt: new Date(Date.now() - 60_000),
+      xPost: { tweetId: "19000000000031", authorName: "test", handle: "test", text },
+    });
+    const post = await analyzeArticle(postId);
+    assert.deepEqual([post!.output!.selected, post!.output!.titleZh, post!.output!.summaryZh], [false, "翻译标题 OUTAGE_SHORT", "翻译摘要 OUTAGE_SHORT。第二句补充影响。"]);
+    assert.deepEqual(calls("OUTAGE_SHORT").sort(), ["prefilter", "score", "structure_summarize", "structure_summarize", "summarize"], "the rewrite goes to the backup, not the failing primary again");
+    const r = await row(postId);
+    assert.deepEqual([r.category, r.receipt_ids.length], ["ai-products", 4], "the backup's structure stays, with the short-post copy's receipt beside it");
+    const summarize = requests.find((q) => q.marker === "OUTAGE_SHORT" && q.step === "summarize")!;
+    assert.equal(summarize.user, buildShortTweetPrompt(translateInputOf((await loadAnalyzeInput(postId))!)), "the short-post prompt, not the article one");
+
+    // A rewrite without a summary keeps the backup's complete merged copy instead of leaving the post without one.
+    const titleOnly = `the debate goes on OUTAGE_TITLEONLY #t${T}`;
+    const { articleId: titleOnlyId } = await upsertMaterial({
+      sourceId: X_SOURCE, url: "https://x.com/test/status/19000000000032", title: titleOnly, via: "fetch", publishedAt: new Date(Date.now() - 60_000),
+      xPost: { tweetId: "19000000000032", authorName: "test", handle: "test", text: titleOnly },
+    });
+    const kept = await analyzeArticle(titleOnlyId);
+    assert.deepEqual([kept!.output!.relevance, kept!.output!.titleZh, kept!.output!.summaryZh], ["pass", "合并摘要标题 OUTAGE_TITLEONLY", "合并摘要 OUTAGE_TITLEONLY。第二句补充影响。"]);
+    assert.equal((await row(titleOnlyId)).receipt_ids.length, 4, "the rewrite's receipt is still recorded");
+  } finally {
+    for (const [key, value] of Object.entries(envs)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    delete MODELS["test-outage-primary"];
+    delete MODELS["test-outage-backup"];
+    invalidateModelCache();
+    await sql`DELETE FROM settings WHERE key LIKE 'model.circuit.%'`;
   }
 });
 

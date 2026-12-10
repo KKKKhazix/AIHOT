@@ -8,7 +8,8 @@
 //      band around the source's threshold (`[threshold - 12, threshold + 12]`, industry/selection.ts);
 //   3. structure + writing: selected items run structure and full content understanding (`reason_zh` is
 //      only shown on selected items); unselected items run a single merged structure+summary call when
-//      both steps share a model, or separate structure and summary calls otherwise. Copy that uses a
+//      both steps share a model, or separate structure and summary calls otherwise (a short post the
+//      outage backup answered takes its copy from the short-post prompt). Copy that uses a
 //      word the site keeps from readers (industry/wording.ts) goes back once to change only those.
 // Material with only a title or a feed summary has its article page fetched before it is judged.
 import { describePublicationTime } from "../sources/dates.ts";
@@ -383,14 +384,19 @@ async function runStructureAndSummarize(
     attemptTag: tagged(opts.attemptTag, "structure-summarize"),
   });
   const d = res.data;
+  const structure = { ...normalizeStructure(d, a), model: res.model, receiptId: res.receiptId, reused: res.reused };
   const copy = finalizeCopy(t, { titleZh: d.titleZh, summaryZh: d.summaryZh });
-  return {
-    structure: { ...normalizeStructure(d, a), model: res.model, receiptId: res.receiptId, reused: res.reused },
-    writing: {
-      kind: "summarize", model: res.model, titleZh: copy.titleZh, summaryZh: copy.summaryZh, reasonZh: null,
-      identityGuard: copy.identityGuard, receiptIds: [res.receiptId], reused: res.reused,
-    },
+  const writing: NonNullable<AnalysisRun["writing"]> = {
+    kind: "summarize", model: res.model, titleZh: copy.titleZh, summaryZh: copy.summaryZh, reasonZh: null,
+    identityGuard: copy.identityGuard, receiptIds: [res.receiptId], reused: res.reused,
   };
+  // The outage backup keeps its structure, but writes short posts again with the short-post prompt, itself (the
+  // primary is not asked twice): on the merged prompt GLM left a short post's summary in English (2 of 11 replayed,
+  // one every time), on its own prompt 11 of 11 in Chinese (2026-12-10). A rewrite without both fields keeps the first copy.
+  if (res.model === route.model || !isShortTweetInput(t)) return { structure, writing };
+  const rewrite = await runSummarize(a, opts, { model: res.model });
+  if (rewrite.titleZh && rewrite.summaryZh) return { structure, writing: rewrite };
+  return { structure, writing: { ...writing, receiptIds: [...writing.receiptIds, ...rewrite.receiptIds], reused: writing.reused && rewrite.reused } };
 }
 
 /** Content understanding grounded in the original; null on a content-filter refusal. */
@@ -477,7 +483,7 @@ async function mendWording(a: AnalyzeInputArticle, w: NonNullable<AnalysisRun["w
 }
 
 /** The title/summary prompts (articles, long and short posts). */
-async function runSummarize(a: AnalyzeInputArticle, opts: StepOpts): Promise<NonNullable<AnalysisRun["writing"]>> {
+async function runSummarize(a: AnalyzeInputArticle, opts: StepOpts, route?: { model: string; fallbackModel?: string }): Promise<NonNullable<AnalysisRun["writing"]>> {
   const t = translateInputOf(a);
   const isX = t.sourceKind === "x_search";
   const short = isShortTweetInput(t);
@@ -486,10 +492,10 @@ async function runSummarize(a: AnalyzeInputArticle, opts: StepOpts): Promise<Non
   // A short post already in Chinese is its own copy, and too little text is not written up from a title.
   if (short && !needsShortTweetTranslation(main)) return { kind: "verbatim", model: null, titleZh: main, summaryZh: main, ...plain };
   if (!short && t.text.trim().length < 20) return { kind: "none", model: null, titleZh: looksZh(t.title) ? t.title : "", summaryZh: "", ...plain };
-  const route = await modelRoute("summarize");
+  const summarizeRoute = route ?? await modelRoute("summarize");
   checkAnalysisRunning();
   const res = await chatJson({
-    ...route,
+    ...summarizeRoute,
     purpose: "summarize_article",
     subject: subjectOf(a),
     promptVersion: PROMPT_VERSIONS.summarize,

@@ -2,7 +2,7 @@
 // manual overrides and grouping, then record selected-set changes in the sync ledger.
 // Rebuilding only re-reads stored results; it never calls a model.
 import { addDays, beijingDate } from "@aihot/contracts/time";
-import { one, sql, type Tx } from "../db.ts";
+import { one, sql, type Db, type Tx } from "../db.ts";
 import { notifyPublicCache } from "../lib/cache-notify.ts";
 import { sha256, stableJson } from "../lib/ids.ts";
 import { collapseWhitespace, isChineseText } from "../lib/text.ts";
@@ -13,8 +13,9 @@ import { pickRepresentative, REPRESENTATIVE_COLUMNS, type RepresentativeIdentity
 import { enqueue, QUEUES } from "../jobs/queue.ts";
 import { shutdownSignal } from "../lib/shutdown.ts";
 import { emit } from "../modules.ts";
-import { extractArticleRawMediaUrls, revokeMediaUrls, unrevokeMediaUrls } from "../media/revocations.ts";
-import { normalizeStrippedImages } from "../media/imgproxy.ts";
+import { type ArticleMediaFields, extractArticleRawMediaUrls, mediaShownBy, recordShownMedia, stopShowingMedia } from "../media/revocations.ts";
+import { isStrippedImage, normalizeStrippedImages } from "../media/imgproxy.ts";
+import { hasPicture } from "../content/cover.ts";
 import {
   bodyModeOf, channelOf, displayTags, isAwaitingReview, isIndexable, isOriginalSuppressed, isPoolEligible, isSelectable, isIndependentSelectedSource, mayRedistribute, publicSourceName, type SourceFacts,
 } from "./rules.ts";
@@ -101,8 +102,6 @@ export interface PublishOptions {
   now?: Date;
   /** Historical import: the item was already public, so it is released at its discovery time. */
   releasedAt?: Date | null;
-  /** Media URLs present on the prior article revision before `reviseMaterial` overwrote them. */
-  previousMediaUrls?: string[];
 }
 
 export interface PublishResult {
@@ -119,6 +118,55 @@ export interface PublishResult {
 
 function pickString(override: unknown, fallback: string | null): string | null {
   return typeof override === "string" && override.trim() !== "" ? override.trim() : fallback;
+}
+
+/** The publication facts that decide which of an article's own media its public pages show. */
+export interface ShownMediaState {
+  participation_mode: string;
+  visibility: string;
+  suppress_original: boolean;
+  body_mode: string;
+  channel: string;
+  stripped_images: string[] | null;
+}
+
+/** Only an editorial article whose original is public shows media: its full text, or the post pages show. */
+function showsMedia(s: ShownMediaState): boolean {
+  return s.participation_mode === "editorial" && s.visibility === "public" && !s.suppress_original && (s.body_mode === "full" || showsPost(s));
+}
+
+/**
+ * The upstream media URLs an article's public pages show (detail, cards, feeds): never a stripped unverified
+ * image, a cover the body's own picture replaces (withCover), or a translation of an older revision.
+ */
+export function shownMediaUrls(s: ShownMediaState, media: ArticleMediaFields & { translations: Array<string | null> }): string[] {
+  if (!showsMedia(s)) return [];
+  const urls = s.body_mode === "full"
+    ? extractArticleRawMediaUrls(hasPicture(media.body_html) ? { ...media, cover: null } : media, media.translations)
+    : extractArticleRawMediaUrls({ x_post: media.x_post });
+  return urls.filter((u) => !isStrippedImage(u, s.stripped_images));
+}
+
+/**
+ * Re-records what an article's public pages show after its media changed outside a publication (a new
+ * presentation, cover, verified body or translation). Call it after the transaction's last content write.
+ */
+export async function refreshShownMedia(db: Db, articleId: string): Promise<void> {
+  // The publication row lock orders this against a concurrent publish of the same article.
+  const [state] = await db<ShownMediaState[]>`
+    SELECT s.participation_mode, p.visibility, p.suppress_original, p.body_mode, p.channel, p.stripped_images
+    FROM publications p JOIN sources s ON s.id = p.source_id WHERE p.article_id = ${articleId} FOR UPDATE OF p`;
+  if (!state) return;
+  await recordShownMedia(db, articleId, showsMedia(state) ? shownMediaUrls(state, await articleMedia(db, articleId)) : []);
+}
+
+async function articleMedia(tx: Db, articleId: string): Promise<ArticleMediaFields & { translations: Array<string | null> }> {
+  const [row] = await tx<(ArticleMediaFields & { translations: Array<string | null> | null })[]>`
+    SELECT body_html, cover, media, x_post, x_article->>'html' AS x_article_html,
+      (SELECT array_agg(t.body_html) FROM translations t
+       WHERE t.article_id = a.id AND t.lang = 'zh' AND t.revision >= a.revision AND t.body_html IS NOT NULL) AS translations
+    FROM articles a WHERE a.id = ${articleId}`;
+  return { ...row, translations: row?.translations ?? [] };
 }
 
 function round1(n: number | null): number | null {
@@ -450,79 +498,18 @@ async function writePublication(tx: Tx, articleId: string, options: PublishOptio
   if (previous?.fact_id && previous.fact_id !== membership?.fact_id) await settleSeats(tx, previous.fact_id, null, now);
   ledger = (await syncLedger(tx, articleId, now)) ?? ledger;
 
-  // Origin-side media revocation: a 30-day signed /api/img-proxy URL must stop answering 200 at origin
-  // as soon as an article is withdrawn, downgraded to summary-only, suppressed, moved to a non-editorial
-  // source (isolated or hot_signal), revised over old media, or loses full-text rights, and recover on
-  // reinstatement. First-time ingestion of already-hidden material (!previous) never emitted signed URLs.
-  const nonEditorial = source.participation_mode !== "editorial";
-  const hiddenNow = nonEditorial || visibility !== "public" || suppressOriginal;
-  const hiddenBefore = !!previous && (previous.visibility !== "public" || previous.suppress_original);
-  // A source downgraded to hot_signal keeps visibility='public' while flipping eligible=false, so a
-  // subsequent hot_signal -> editorial restore must also unrevoke its media.
-  const mayHaveBeenRevoked = !!previous && (hiddenBefore || !previous.eligible);
-  const showsPostNow = !hiddenNow && showsPost({ channel, body_mode: bodyMode, suppress_original: suppressOriginal });
-  const showsPostBefore = !!previous && !hiddenBefore && showsPost({ channel: previous.channel, body_mode: previous.body_mode, suppress_original: previous.suppress_original });
+  // Origin-side media revocation follows what public pages show: a 30-day signed /api/img-proxy URL stops
+  // answering at origin once no public article shows its image, and answers again when one does.
+  const shownState = { participation_mode: source.participation_mode, visibility, suppress_original: suppressOriginal, body_mode: bodyMode, channel, stripped_images: strippedImages };
+  await recordShownMedia(tx, articleId, showsMedia(shownState) ? shownMediaUrls(shownState, await articleMedia(tx, articleId)) : [], now.getTime());
+
+  // Selective stripping (an unverified image) purges this article's pages and feeds at once.
   const prevStrippedSet = new Set(previous?.stripped_images ?? []);
-  const nextStrippedSet = new Set(strippedImages);
-  // Selective stripping is per-article (unverified fetch failure or >16 image cap, never a compliance violation).
-  // It drives `reduced` so this article's pages/feeds purge immediately at CDN without mutating the global
-  // URL-keyed `media_revocations` table, which would otherwise 410-break shared covers/images on other verified
-  // articles or unrevoke URLs globally revoked by withdrawn/suppressed articles.
+  const hiddenBefore = !!previous && (previous.visibility !== "public" || previous.suppress_original);
+  const showsPostBefore = !!previous && !hiddenBefore && showsPost({ channel: previous.channel, body_mode: previous.body_mode, suppress_original: previous.suppress_original });
   const newlyStripped = !!previous && !hiddenBefore && (previous.body_mode === "full" || showsPostBefore)
     ? strippedImages.filter((u) => /^https?:\/\//i.test(u) && !prevStrippedSet.has(u))
     : [];
-  const lostFulltext = !hiddenNow && !!previous && previous.body_mode === "full" && bodyMode !== "full";
-  const restoredFullMedia = !hiddenNow && bodyMode === "full" && !!previous && (mayHaveBeenRevoked || previous.body_mode !== "full");
-  const restoredPostOnly = !hiddenNow && bodyMode !== "full" && mayHaveBeenRevoked && showsPostNow;
-  const revokeAllMedia = hiddenNow && !!previous && (!hiddenBefore || nonEditorial);
-  const prevMediaUrls = options.previousMediaUrls ?? [];
-  if (revokeAllMedia || lostFulltext || restoredFullMedia || restoredPostOnly || prevMediaUrls.length > 0) {
-    const [mediaRow] = await tx<{
-      body_html: string | null;
-      cover: { url?: string } | null;
-      media: Array<{ url?: string; poster?: string }> | null;
-      x_post: { media?: Array<{ url?: string; poster?: string }> } | null;
-      x_article_html: string | null;
-    }[]>`SELECT body_html, cover, media, x_post, x_article->>'html' AS x_article_html FROM articles WHERE id = ${articleId}`;
-    const trs = mediaRow
-      ? await tx<{ body_html: string | null }[]>`
-          SELECT body_html FROM translations WHERE article_id = ${articleId} AND body_html IS NOT NULL`
-      : [];
-    const currentMediaUrls = mediaRow ? extractArticleRawMediaUrls(mediaRow, trs.map((t) => t.body_html)) : [];
-    const keepXPostUrls = showsPostNow && mediaRow
-      ? new Set(extractArticleRawMediaUrls({ x_post: mediaRow.x_post }))
-      : null;
-
-    const toRevoke = new Set<string>();
-    if (revokeAllMedia || lostFulltext) {
-      const revokedFromCurrent = lostFulltext && keepXPostUrls
-        ? extractArticleRawMediaUrls({ ...mediaRow!, x_post: null }, trs.map((t) => t.body_html)).filter((u) => !keepXPostUrls.has(u))
-        : currentMediaUrls;
-      for (const u of revokedFromCurrent) toRevoke.add(u);
-    }
-    if (prevMediaUrls.length > 0) {
-      const stillShown = hiddenNow
-        ? new Set<string>()
-        : bodyMode === "full"
-          ? new Set(currentMediaUrls.filter((u) => !nextStrippedSet.has(u)))
-          : new Set([...(keepXPostUrls ?? [])].filter((u) => !nextStrippedSet.has(u)));
-      for (const u of prevMediaUrls) {
-        if (!stillShown.has(u)) toRevoke.add(u);
-      }
-    }
-    if (toRevoke.size > 0) {
-      await revokeMediaUrls(toRevoke, tx, now.getTime());
-    } else if (!hiddenNow && (restoredFullMedia || restoredPostOnly) && mediaRow) {
-      const restoreUrls = (restoredPostOnly && !restoredFullMedia
-        ? extractArticleRawMediaUrls({ x_post: mediaRow.x_post })
-        : currentMediaUrls
-      ).filter((u) => !nextStrippedSet.has(u));
-      if (restoreUrls.length > 0) {
-        await unrevokeMediaUrls(restoreUrls, tx);
-      }
-    }
-  }
-
   const wasPublic = !!previous && previous.visibility !== "withdrawn" && previous.eligible;
   const reduced =
     wasPublic &&
@@ -566,52 +553,22 @@ export async function republishSource(sourceId: string, onProgress?: (done: numb
     const batchNow = new Date();
     const [source] = await sql<Pick<SourceFacts, "participation_mode" | "kind" | "site_fulltext">[]>`
       SELECT participation_mode, kind, site_fulltext FROM sources WHERE id = ${sourceId}`;
-    // Pre-revoke this batch's media in one atomic transaction + pg_notify BEFORE per-article commits,
-    // eliminating any commit-to-notify window where media processes could emit a 30-day cached 200.
+    // Pre-revoke, in one transaction and notification, what this batch's articles stop showing (and no
+    // other article shows) before their own commits, so media processes never serve it in between.
     if (source && (source.participation_mode !== "editorial" || !source.site_fulltext)) {
       const nonEditorial = source.participation_mode !== "editorial";
       const targetIds = nonEditorial
         ? batch.map((b) => b.article_id)
         : batch.filter((b) => b.body_mode === "full").map((b) => b.article_id);
-      if (targetIds.length > 0) {
-        const [mediaRows, trRows] = await Promise.all([
-          sql<{
-            id: string;
-            body_html: string | null;
-            cover: { url?: string } | null;
-            media: Array<{ url?: string; poster?: string }> | null;
-            x_post: { media?: Array<{ url?: string; poster?: string }> } | null;
-            x_article_html: string | null;
-          }[]>`SELECT id, body_html, cover, media, x_post, x_article->>'html' AS x_article_html FROM articles WHERE id = ANY(${targetIds}::text[])`,
-          sql<{ article_id: string; body_html: string | null }[]>`
-            SELECT article_id, body_html FROM translations WHERE article_id = ANY(${targetIds}::text[]) AND body_html IS NOT NULL`,
-        ]);
-        const trByArticle = new Map<string, string[]>();
-        for (const t of trRows) {
-          if (!t.body_html) continue;
-          const list = trByArticle.get(t.article_id);
-          if (list) list.push(t.body_html);
-          else trByArticle.set(t.article_id, [t.body_html]);
-        }
-        const toRevoke = new Set<string>();
-        for (const row of mediaRows) {
-          const trBodies = trByArticle.get(row.id) ?? [];
-          if (nonEditorial) {
-            for (const u of extractArticleRawMediaUrls(row, trBodies)) toRevoke.add(u);
-          } else {
-            const keepXPost = showsPost({ channel: channelOf(source.kind, !!row.x_post), body_mode: "summary", suppress_original: false })
-              ? new Set(extractArticleRawMediaUrls({ x_post: row.x_post }))
-              : null;
-            const urls = keepXPost
-              ? extractArticleRawMediaUrls({ ...row, x_post: null }, trBodies).filter((u) => !keepXPost.has(u))
-              : extractArticleRawMediaUrls(row, trBodies);
-            for (const u of urls) toRevoke.add(u);
-          }
-        }
-        if (toRevoke.size > 0) {
-          await sql.begin((tx) => revokeMediaUrls(toRevoke, tx, batchNow.getTime(), { notify: true }));
-        }
+      let stopping = await mediaShownBy(targetIds);
+      // Without full-text rights an X item still shows its post where pages show posts.
+      if (!nonEditorial && stopping.length > 0 && showsPost({ channel: "x", body_mode: "summary", suppress_original: false })) {
+        const posts = await sql<{ x_post: ArticleMediaFields["x_post"] }[]>`
+          SELECT x_post FROM articles WHERE id = ANY(${targetIds}::text[]) AND x_post IS NOT NULL`;
+        const kept = new Set(posts.flatMap((p) => extractArticleRawMediaUrls({ x_post: p.x_post })));
+        stopping = stopping.filter((u) => !kept.has(u));
       }
+      if (stopping.length > 0) await sql.begin((tx) => stopShowingMedia(tx, targetIds, stopping, batchNow.getTime()));
     }
     for (const { article_id } of batch) {
       // Stopping mid-way is safe: the job is retried after the restart and re-derives from the start.

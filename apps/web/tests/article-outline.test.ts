@@ -94,7 +94,9 @@ test("back to top resets scrolled article rails and outline", async () => {
         const page = await browser.newPage({ viewport: c.viewport });
         await visit(page, web.origin + "/items/back-to-top-rails");
         const nav = page.getByRole("navigation", { name: "本文目录" });
-        await expect(nav).toBeVisible();
+        // The server already renders the outline. Wait for its client-side keyboard support so
+        // the router's initial scroll restoration cannot undo the test's scroll.
+        await expect(nav).toHaveAttribute("tabindex", "0");
         const rails = page.locator("main aside > div:visible");
         assert.equal(await rails.count(), c.expectedRails, `${c.name}: visible rail count`);
 
@@ -107,7 +109,7 @@ test("back to top resets scrolled article rails and outline", async () => {
         assert.ok((await nav.evaluate((n) => n.scrollTop)) > 0, `${c.name}: outline scrolled before clicking back to top`);
 
         const backToTop = page.getByRole("button", { name: "回到顶部" });
-        await expect(backToTop).toHaveCSS("opacity", "1");
+        await expect(backToTop, `${c.name}: back to top appears after scrolling`).toHaveCSS("opacity", "1");
         await backToTop.click();
 
         await expect.poll(() => page.evaluate(() => window.scrollY), { message: `${c.name}: window returns to top` }).toBe(0);

@@ -4,6 +4,7 @@ import { forEachConcurrent, HttpStatusError } from "../lib/http-fetch.ts";
 import { sql, type Db } from "../db.ts";
 import { fillScheduledPublications, FUTURE_TOLERANCE_MS, resolveMaterialIdentity, reuseExternalMaterialIdentities, STALE_ON_DISCOVERY_MS, upsertMaterial } from "../content/materials.ts";
 import { PresentationMismatch } from "../content/presentation.ts";
+import { refreshShownMedia } from "../publication/publish.ts";
 import { identityKeyForUrl } from "../lib/url.ts";
 import { sha256 } from "../lib/ids.ts";
 import { enqueue, QUEUES } from "../jobs/queue.ts";
@@ -268,7 +269,11 @@ export async function enrichDetails(candidates: CollectionCandidate[], source: S
 async function storeCover(articleId: string, sourceId: string, created: boolean, c: CollectionCandidate, kind: string): Promise<void> {
   if (c.bodyStatus !== "ok" || !c.bodyHtml || hasPicture(c.bodyHtml) || !pageFetchable(c.url, kind)) return;
   const cover = c.cover !== undefined ? c.cover : created ? await fetchArticleCover(c.url, sourceId) : null;
-  if (cover) await sql`UPDATE articles SET cover = ${sql.json(cover as never)} WHERE id = ${articleId} AND cover IS NULL`;
+  if (!cover) return;
+  await sql.begin(async (tx) => {
+    const set = await tx`UPDATE articles SET cover = ${tx.json(cover as never)} WHERE id = ${articleId} AND cover IS NULL RETURNING id`;
+    if (set.length) await refreshShownMedia(tx, articleId);
+  });
 }
 
 async function store(source: Pick<SourceRow, "id" | "kind" | "participation_mode">, candidates: CollectionCandidate[], backfill: string | null) {

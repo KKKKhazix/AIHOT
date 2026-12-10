@@ -3,6 +3,9 @@
 // is not enough: a stale signed URL hitting origin would otherwise get 200 OK and re-cache at the CDN.
 // Recording revoked upstream URL hashes here makes origin return 410 Cache-Control: no-store at once
 // and removes disk/RAM copies so withdrawn or licence-revoked media can never be re-served.
+// A signed URL is per upstream image, which several articles may share, so revocation follows
+// media_displays (what each public article's pages show): an image is revoked when the last article
+// showing it stops, and reinstated when one shows it again.
 import { sql, type Db } from "../db.ts";
 import { emit } from "../modules.ts";
 import { isNonArticleImage } from "../lib/image-url.ts";
@@ -117,9 +120,11 @@ export function createRevocationCache(load: (nowMs: number) => Promise<Map<strin
   };
 }
 
+// An image some public article shows is never refused, even if a concurrent withdrawal revoked it.
 const revokedCache = createRevocationCache(async (nowMs) => {
   const rows = await sql<{ url_hash: string; expires_at: Date }[]>`
-    SELECT url_hash, expires_at FROM media_revocations WHERE expires_at > ${new Date(nowMs)}`;
+    SELECT r.url_hash, r.expires_at FROM media_revocations r
+    WHERE r.expires_at > ${new Date(nowMs)} AND NOT EXISTS (SELECT 1 FROM media_displays d WHERE d.url_hash = r.url_hash)`;
   const next = new Map<string, number>();
   for (const row of rows) next.set(row.url_hash, row.expires_at.getTime());
   return next;
@@ -144,23 +149,21 @@ export async function isMediaRevoked(url: string, nowMs = Date.now()): Promise<b
     return (map.get(hash) ?? 0) > nowMs;
   }
   const rows = await sql<{ ok: number }[]>`
-    SELECT 1 AS ok FROM media_revocations WHERE url_hash = ${hash} AND expires_at > ${new Date(nowMs)} LIMIT 1`;
+    SELECT 1 AS ok FROM media_revocations r WHERE r.url_hash = ${hash} AND r.expires_at > ${new Date(nowMs)}
+      AND NOT EXISTS (SELECT 1 FROM media_displays d WHERE d.url_hash = r.url_hash) LIMIT 1`;
   return rows.length > 0;
 }
 
+function revocable(urls: Iterable<string>): string[] {
+  return [...new Set(urls)].filter((u) => /^https?:\/\//i.test(u) && !isNonArticleImage(u));
+}
+
 /**
- * Revokes upstream media URLs at origin for the full signature horizon (60 days), notifies media
- * processes atomically on transaction commit (unless coalesced by a batch caller), and removes
- * cached renditions from disk and memory.
+ * Revokes upstream media URLs at origin for the full signature horizon (60 days). A URL that origin served
+ * until now (revoked for the first time, or `wasServed`: a display was masking its revocation) can have live
+ * copies at the edge, so its purge is queued in the same transaction; an already unserved URL is not purged again.
  */
-export async function revokeMediaUrls(
-  urls: Iterable<string>,
-  db: Db = sql,
-  nowMs = Date.now(),
-  opts: { notify?: boolean } = {},
-): Promise<number> {
-  const unique = [...new Set(urls)].filter((u) => /^https?:\/\//i.test(u) && !isNonArticleImage(u));
-  if (unique.length === 0) return 0;
+async function revokeMediaUrls(unique: string[], db: Db, nowMs: number, wasServed: boolean): Promise<void> {
   const hashes = unique.map(mediaUrlHash);
   const expiresAt = new Date(nowMs + REVOCATION_TTL_MS);
   const changed = await db<{ url_hash: string; inserted: boolean }[]>`
@@ -169,32 +172,71 @@ export async function revokeMediaUrls(
     ON CONFLICT (url_hash) DO UPDATE SET expires_at = GREATEST(media_revocations.expires_at, EXCLUDED.expires_at)
     WHERE media_revocations.expires_at < EXCLUDED.expires_at
     RETURNING url_hash, (xmax = 0) AS inserted`;
-  // Only a URL that was not revoked yet can still have live copies at the edge.
   const inserted = new Set(changed.filter((row) => row.inserted).map((row) => row.url_hash));
-  if (inserted.size > 0) await emit("mediaRevoked", { urls: unique.filter((u) => inserted.has(mediaUrlHash(u))) }, db);
-  if (changed.count > 0) {
-    if (opts.notify !== false) await notifyPublicCache("media-revocations", db);
-    revokedCache.invalidate();
-    await evictCachedMedia(unique);
-  }
-  return changed.count;
+  const purge = wasServed ? unique : unique.filter((u) => inserted.has(mediaUrlHash(u)));
+  if (purge.length > 0) await emit("mediaRevoked", { urls: purge }, db);
 }
 
-/** Restores previously revoked media URLs when an article or source is reinstated to public full-text display. */
-export async function unrevokeMediaUrls(
-  urls: Iterable<string>,
-  db: Db = sql,
-  opts: { notify?: boolean } = {},
-): Promise<number> {
-  const unique = [...new Set(urls)].filter((u) => /^https?:\/\//i.test(u) && !isNonArticleImage(u));
-  if (unique.length === 0) return 0;
-  const hashes = unique.map(mediaUrlHash);
-  const res = await db`DELETE FROM media_revocations WHERE url_hash = ANY(${hashes}::text[])`;
-  if (res.count > 0) {
-    if (opts.notify !== false) await notifyPublicCache("media-revocations", db);
-    revokedCache.invalidate();
+/**
+ * Revokes those of `urls` that no public article outside `articleIds` shows (media_displays): the same
+ * upstream image is often on several articles (a press image, a reposted tweet), and a signed URL is
+ * per image, so one article stopping must not break the others. The revocation takes effect now: media
+ * processes are notified on commit and cached renditions are removed. `wasServed`: the URLs were shown
+ * until now, so even a revocation a display was masking needs its edge copies purged.
+ * Two articles sharing an image that stop showing it in concurrent transactions each still see the
+ * other's display and leave it unrevoked: their pages are purged all the same, but old signed URLs of
+ * that image keep answering until they expire.
+ */
+export async function revokeMediaUnlessShown(urls: Iterable<string>, articleIds: string[], db: Db = sql, nowMs = Date.now(), wasServed = false): Promise<void> {
+  const unique = revocable(urls);
+  if (unique.length === 0) return;
+  const shownElsewhere = new Set((await db<{ url_hash: string }[]>`
+    SELECT DISTINCT url_hash FROM media_displays
+    WHERE url_hash = ANY(${unique.map(mediaUrlHash)}::text[]) AND NOT (article_id = ANY(${articleIds}::text[]))`).map((r) => r.url_hash));
+  const unshown = unique.filter((u) => !shownElsewhere.has(mediaUrlHash(u)));
+  if (unshown.length === 0) return;
+  await revokeMediaUrls(unshown, db, nowMs, wasServed);
+  await notifyPublicCache("media-revocations", db);
+  revokedCache.invalidate();
+  await evictCachedMedia(unshown);
+}
+
+/** The upstream media URLs these articles' public pages show, as last recorded. */
+export async function mediaShownBy(articleIds: string[], db: Db = sql): Promise<string[]> {
+  if (articleIds.length === 0) return [];
+  return (await db<{ url: string }[]>`SELECT DISTINCT url FROM media_displays WHERE article_id = ANY(${articleIds}::text[])`).map((r) => r.url);
+}
+
+/** These articles stop showing `urls`: their displays go, and what no other article shows is revoked. */
+export async function stopShowingMedia(db: Db, articleIds: string[], urls: string[], nowMs = Date.now()): Promise<void> {
+  if (urls.length === 0) return;
+  await db`DELETE FROM media_displays WHERE article_id = ANY(${articleIds}::text[]) AND url_hash = ANY(${urls.map(mediaUrlHash)}::text[])`;
+  await revokeMediaUnlessShown(urls, articleIds, db, nowMs, true);
+}
+
+/**
+ * Records the media an article's public pages show now (`shown`, empty when it shows none). What it
+ * stopped showing is revoked unless another article shows it; what it started showing is reinstated.
+ * Material that never showed its media (hot_signal, isolated, never public) changes nothing here,
+ * however often it is rewritten.
+ */
+export async function recordShownMedia(db: Db, articleId: string, shown: string[], nowMs = Date.now()): Promise<void> {
+  const now = new Map(revocable(shown).map((u) => [mediaUrlHash(u), u]));
+  const before = await db<{ url_hash: string; url: string }[]>`SELECT url_hash, url FROM media_displays WHERE article_id = ${articleId}`;
+  const had = new Set(before.map((r) => r.url_hash));
+  await stopShowingMedia(db, [articleId], before.filter((r) => !now.has(r.url_hash)).map((r) => r.url), nowMs);
+  const started = [...now].filter(([hash]) => !had.has(hash));
+  if (started.length > 0) {
+    await db`INSERT INTO media_displays (url_hash, article_id, url)
+      SELECT h, ${articleId}, u FROM unnest(${started.map(([h]) => h)}::text[], ${started.map(([, u]) => u)}::text[]) AS t(h, u)
+      ON CONFLICT DO NOTHING`;
+    // Deleting the marker (not just outranking it) keeps the next revocation a fresh one, which purges the edge.
+    const res = await db`DELETE FROM media_revocations WHERE url_hash = ANY(${started.map(([h]) => h)}::text[])`;
+    if (res.count > 0) {
+      await notifyPublicCache("media-revocations", db);
+      revokedCache.invalidate();
+    }
   }
-  return res.count;
 }
 
 /** Removes expired revocation markers once their signed proxy URLs can no longer verify. */

@@ -2,7 +2,7 @@
 // Notifications emitted inside a transaction are delivered by PostgreSQL atomically on COMMIT,
 // so origin HTTP caches in api and web evict changed or withdrawn content before or as CDN purge runs.
 import postgres from "postgres";
-import { LEADERBOARD_NEWS_SCOPE } from "@aihot/contracts/http-cache";
+import { LEADERBOARD_NEWS_SCOPE, STATIC_CACHE_SCOPES, type PublicCacheScope } from "@aihot/contracts/http-cache";
 import { config } from "../config.ts";
 import { sql, type Db } from "../db.ts";
 
@@ -28,7 +28,7 @@ export function setCacheNotifyConnectedForTest(state: boolean | null): void {
   }
 }
 
-const namedScopes = new Set(["lists", "hot", "stories", "reports", "leaderboard", "free-tokens", "media-revocations"]);
+const namedScopes = new Set<string>(STATIC_CACHE_SCOPES.filter((s) => s !== "all"));
 
 export function matchesCacheScope(scope: string, interested: ReadonlySet<string> | readonly string[], matchArticle = true): boolean {
   if ("has" in interested ? interested.has(scope) : interested.includes(scope)) return true;
@@ -92,7 +92,7 @@ export function currentSnapshotVersions(): Array<[string, string]> {
 }
 
 /** Emit a cache invalidation scope (atomically on COMMIT when `db` is a transaction). */
-export async function notifyPublicCache(scope: string, db: Db = sql): Promise<void> {
+export async function notifyPublicCache(scope: PublicCacheScope, db: Db = sql): Promise<void> {
   await db`SELECT pg_notify(${PUBLIC_CACHE_CHANNEL}, ${scope})`;
 }
 

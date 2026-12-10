@@ -6,7 +6,7 @@ import { test } from "node:test";
 import Fastify from "fastify";
 import { z } from "zod";
 import { gunzipSync, brotliDecompressSync } from "node:zlib";
-import { originCacheKey, pageCacheKey, shouldEvictPath } from "@aihot/contracts/http-cache";
+import { originCacheKey, pageCacheKey, PREFIXED_CACHE_SCOPES, shouldEvictPath, STATIC_CACHE_SCOPES } from "@aihot/contracts/http-cache";
 import { ResponseStore, type CachedResponse } from "@aihot/contracts/response-cache";
 import { resolveRedirect } from "@aihot/contracts/http-policy";
 import { installModules } from "@aihot/backend/modules";
@@ -50,6 +50,37 @@ test("scope matching covers both languages, feeds, pages, JSON and Agent Markdow
   }
   for (const path of ["/", "/all", "/items/abc", "/daily/2026-10-01", "/api/v1/hot-topics", "/api/site/items/abc"]) {
     assert.equal(shouldEvictPath(path, "media-revocations"), false, `media-revocations must not evict ${path}`);
+  }
+  // "hot" scope evicts ONLY hot exits (and search suggestions / agent hot / MCP hot-topics), never home/all/v1-items/feeds/sitemap/reports.
+  for (const path of ["/hot", "/hot.data", "/en/hot", "/en/hot.data", "/api/site/hot", "/api/site/en/hot",
+    "/api/v1/hot-topics", "/api/v1/agent/hot", "/api/site/search/suggestions", "/api/site/en/search/suggestions"]) {
+    assert.ok(shouldEvictPath(path, "hot"), `hot must evict ${path}`);
+  }
+  for (const path of ["/", "/_.data", "/en", "/all", "/en/all", "/api/site/timeline", "/api/site/pool",
+    "/api/v1/items", "/api/v1/agent/latest", "/feed.xml", "/sitemap.xml", "/daily/2026-10-01", "/leaderboard", "/free-tokens"]) {
+    assert.equal(shouldEvictPath(path, "hot"), false, `hot must not evict ${path}`);
+  }
+  // Mechanical exhaustiveness guard: every declared PublicCacheScope (other than "all") must have an
+  // explicit branch in shouldEvictPath and matchesCacheScope instead of falling through to fail-closed full-site wipe.
+  const sentinelPath = "/__unrelated_sentinel_path__";
+  for (const scope of STATIC_CACHE_SCOPES) {
+    if (scope === "all") {
+      assert.equal(shouldEvictPath(sentinelPath, scope), true);
+      assert.equal(matchesCacheScope(scope, ["__sentinel__"], false), true);
+      continue;
+    }
+    assert.equal(shouldEvictPath(sentinelPath, scope), false, `static scope "${scope}" fell through to fail-closed full-site eviction`);
+    assert.equal(matchesCacheScope(scope, ["__sentinel__"], false), false, `static scope "${scope}" fell through to fail-closed read-model reset`);
+  }
+  for (const prefix of PREFIXED_CACHE_SCOPES) {
+    const sample = `${prefix}sample-id`;
+    assert.equal(shouldEvictPath(sentinelPath, sample), false, `prefixed scope "${sample}" fell through to fail-closed full-site eviction`);
+    assert.equal(matchesCacheScope(sample, ["__sentinel__"], false), false, `prefixed scope "${sample}" fell through to fail-closed read-model reset`);
+  }
+  // Unknown and empty scopes still fail closed.
+  for (const unknown of ["", "future-unhandled-scope", "article:", "content-wide:"]) {
+    assert.equal(shouldEvictPath(sentinelPath, unknown), true, `unknown/empty scope "${unknown}" must fail closed`);
+    assert.equal(matchesCacheScope(unknown, ["__sentinel__"], false), true, `unknown/empty scope "${unknown}" must fail closed`);
   }
 });
 

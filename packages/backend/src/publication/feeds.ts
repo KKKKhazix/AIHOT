@@ -121,7 +121,7 @@ ${items.join("\n")}
 `;
 }
 
-type FeedRow = Pick<ItemRow, "id" | "title" | "summary" | "url" | "category" | "published_at" | "source_name"> &
+type FeedRow = Pick<ItemRow, "id" | "title" | "summary" | "url" | "category" | "published_at" | "source_name"> & { selected: boolean } &
   Partial<Pick<ItemRow, "channel" | "x_post" | "x_article" | "zh_text" | "quoted_zh" | "language" | "stripped_images"> & {
     syndicate: boolean; body_text: string | null; body_html: string | null; cover: Cover | null; tr_html: string | null; tr_complete: boolean | null;
   }>;
@@ -172,8 +172,8 @@ function fullContent(r: FeedRow, aihot: string, lang: FeedLanguage): string | nu
 
 function itemXml(r: FeedRow, includeContent: boolean, lang: FeedLanguage): string {
   const aihot = siteUrl(inLanguage(`/items/${r.id}`, lang));
-  const summary = r.summary ?? "";
-  const description = `<p>${escapeXml(summary)}</p>\n<p>🔗 <a href="${escapeXml(r.url)}">${lang === "en" ? "Read the original" : "阅读原文"}</a></p>\n<p>via ${escapeXml(SITE.name)} · <a href="${aihot}">${aihot}</a></p>`;
+  const summary = r.summary ? `<p>${escapeXml(r.summary)}</p>\n` : "";
+  const description = `${summary}<p>🔗 <a href="${escapeXml(r.url)}">${lang === "en" ? "Read the original" : "阅读原文"}</a></p>\n<p>via ${escapeXml(SITE.name)} · <a href="${aihot}">${aihot}</a></p>`;
   const publicCategory = toPublicApiCategory(r.category);
   const category = publicCategory ? `\n      <category>${escapeXml(feedCategoryLabelIn(publicCategory, lang))}</category>` : "";
   let content = "";
@@ -191,9 +191,19 @@ function itemXml(r: FeedRow, includeContent: boolean, lang: FeedLanguage): strin
     </item>`;
 }
 
-/** An English feed's articles as the English pages show them: the title and summary together, the source's name. */
+/**
+ * An English feed's articles as the English pages show them: selected items carry title and summary
+ * atomically; unselected `/en/feed/all.xml` items pre-translate headlines in the background and omit
+ * untranslated Chinese summaries rather than blocking the headline or mixing languages.
+ */
 const feedRows: english.Overlay<FeedRow[]> = (rows, c) => rows.map((r) => {
-  const [title, summary] = c.all([["headline", r.title], ["text", r.summary]]);
+  if (r.selected) {
+    const [title, summary] = c.all([["headline", r.title], ["text", r.summary]]);
+    return { ...r, title, summary, source_name: c.one("name", r.source_name) };
+  }
+  const title = c.one("headline", r.title);
+  const rawSummary = c.one("text", r.summary);
+  const summary = !needsEnglish(title) && needsEnglish(rawSummary) ? null : rawSummary;
   return { ...r, title, summary, source_name: c.one("name", r.source_name) };
 });
 
@@ -215,7 +225,7 @@ export async function itemFeed(kind: ItemFeedKind, category: PublicApiCategoryKe
       SELECT p.article_id FROM publications p WHERE ${scope}
       ORDER BY coalesce(p.published_at, p.discovered_at) DESC, p.article_id DESC LIMIT ${candidateLimit}
     )
-    SELECT ${PUBLIC_ITEM_COLUMNS}
+    SELECT ${PUBLIC_ITEM_COLUMNS}, p.selected
       ${includeContent ? sql`, p.channel, p.syndicate, p.stripped_images, a.language, a.x_post, a.x_article,
         CASE WHEN p.channel = 'x' THEN tr.body_text END AS zh_text, qt.text_zh AS quoted_zh,
         a.body_text, a.body_html, a.cover, tr.body_html AS tr_html, tr.complete AS tr_complete` : sql``}
@@ -225,10 +235,12 @@ export async function itemFeed(kind: ItemFeedKind, category: PublicApiCategoryKe
       LEFT JOIN quote_translations qt ON p.channel = 'x' AND qt.tweet_id = ${quotedTweetIdSql()}` : sql``}
     ORDER BY coalesce(p.published_at, p.discovered_at) DESC, p.article_id DESC`;
   const named = rows.map((r) => ({ ...r, source_name: publicSourceName(r.source_name) }));
-  // In English, an article whose title or summary is not yet is left out; /en/feed/all.xml draws from a wider
-  // candidate slice so unselected items awaiting on-demand translation never leave the 50-item feed sparse.
+  // In English, selected items require both title and summary in English; unselected items in /en/feed/all.xml
+  // enter as soon as their headline is in English (omitting any untranslated Chinese summary).
   const shown = lang === "en"
-    ? (await english.inEnglish(named, feedRows)).filter((r) => !needsEnglish(r.title) && !needsEnglish(r.summary)).slice(0, ITEMS_KEPT)
+    ? (await english.inEnglish(named, feedRows))
+        .filter((r) => !needsEnglish(r.title) && (!r.selected || !needsEnglish(r.summary)))
+        .slice(0, ITEMS_KEPT)
     : named;
   const m = feedMeta(kind, lang);
   let meta = { title: m.title, description: m.description, homePath: m.homePath, selfPath: m.path, ttl: m.pollHintMinutes };

@@ -33,19 +33,26 @@ async function fixture(name: string, mode = "editorial", relevance = "pass") {
 test("indexing and sitemap require a readable source, while manual archive indexing remains available", async () => {
   const archive = await fixture("Archived editorial", "editorial", "block");
   const signal = await fixture("Heat signal", "hot_signal");
+  const downgradedSignal = await fixture("Downgraded heat signal", "editorial");
+  await sql`UPDATE sources SET participation_mode = 'hot_signal' WHERE id = (SELECT source_id FROM articles WHERE id = ${downgradedSignal})`;
+  await publishArticle(downgradedSignal);
   const future = await fixture("Not released yet");
-  for (const id of [archive, signal]) await setSeoIndexed(id, { indexed: true, reason: "local indexing check" }, "test");
+  for (const id of [archive, signal, downgradedSignal]) await setSeoIndexed(id, { indexed: true, reason: "local indexing check" }, "test");
   assert.equal((await app.inject(`/api/site/items/${archive}`)).statusCode, 200);
   assert.equal((await app.inject(`/api/site/items/${signal}`)).statusCode, 404);
-  const [stored] = await sql`SELECT indexable FROM publications WHERE article_id = ${signal}`;
-  assert.equal(stored!.indexable, false, "unreadable sources must not acquire an indexable publication");
+  assert.equal((await app.inject(`/api/site/items/${downgradedSignal}`)).statusCode, 404);
+  const [freshStored] = await sql`SELECT indexable FROM publications WHERE article_id = ${signal}`;
+  assert.equal(freshStored, undefined, "fresh hot_signal sources never insert a publications row");
+  const [downgradedStored] = await sql`SELECT indexable FROM publications WHERE article_id = ${downgradedSignal}`;
+  assert.equal(downgradedStored!.indexable, false, "downgraded unreadable sources must not acquire an indexable publication");
   // Existing rows may carry an old indexability decision: the read layer must enforce live scope too.
-  await sql`UPDATE publications SET indexable = true WHERE article_id = ${signal}`;
+  await sql`UPDATE publications SET indexable = true WHERE article_id = ${downgradedSignal}`;
   await sql`UPDATE publications SET visible_after = now() + interval '1 day' WHERE article_id = ${future}`;
   const sitemap = await app.inject("/sitemaps/items.xml");
   assert.equal(sitemap.statusCode, 200);
   assert.ok(sitemap.body.includes(`/items/${archive}</loc>`), "a readable archive can be explicitly indexed outside the pool");
-  assert.ok(!sitemap.body.includes(`/items/${signal}</loc>`), "a stale index bit cannot publish a 404 URL");
+  assert.ok(!sitemap.body.includes(`/items/${signal}</loc>`), "a fresh hot_signal URL never enters the sitemap");
+  assert.ok(!sitemap.body.includes(`/items/${downgradedSignal}</loc>`), "a stale index bit cannot publish a 404 URL");
   assert.ok(!sitemap.body.includes(`/items/${future}</loc>`), "an unreleased selection cannot reach discovery");
 });
 

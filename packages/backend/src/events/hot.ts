@@ -125,6 +125,7 @@ export const currentSignals = () => sql`(
   FROM story_signals ss JOIN articles a ON a.id = ss.article_id JOIN sources s ON s.id = a.source_id
   LEFT JOIN publications p ON p.article_id = ss.article_id
   WHERE s.participation_mode <> 'isolated' AND coalesce(p.visibility, 'public') <> 'withdrawn'
+    AND NOT EXISTS (SELECT 1 FROM editorial_overrides eo WHERE eo.article_id = ss.article_id AND eo.visibility = 'withdrawn')
     AND NOT EXISTS (SELECT 1 FROM grouping_overrides go WHERE go.article_id = ss.article_id AND go.mode = 'standalone')
     AND (s.participation_mode <> 'editorial' OR EXISTS (SELECT 1 FROM fact_articles fa JOIN facts f ON f.id = fa.fact_id
       WHERE fa.article_id = ss.article_id AND f.story_id = ss.story_id AND ${evidenceCondition()}))
@@ -326,7 +327,7 @@ export async function computeHotRanking(at = new Date()): Promise<{ id: number; 
               ${sql.json({ windowHours: HEAT_WINDOW_HOURS, halfLifeHours: HALF_LIFE_HOURS, minParticipants: MIN_PARTICIPANTS, candidates: rows.length } as never)}, true)
       RETURNING id`;
     id = row!.id;
-    await notifyPublicCache("lists");
+    await notifyPublicCache("hot");
   } else {
     id = prior.id;
   }

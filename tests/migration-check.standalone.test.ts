@@ -42,3 +42,24 @@ test("new module migrations are checked even when untracked or named below the c
   write("modules/example/migrations/0055_safe.sql", "CREATE INDEX CONCURRENTLY IF NOT EXISTS example_idx ON example (id);");
   assert.deepEqual(checkMigrations(root, "HEAD"), []);
 });
+
+test("retired module migrations may relocate byte-identically between module directories, while engine migrations and content edits fail", () => {
+  const sql = "CREATE TABLE IF NOT EXISTS retired_mod (id int);";
+  write("modules/retired/migrations/0056_retired_mod.sql", sql);
+  git("add", "modules/retired/migrations/0056_retired_mod.sql");
+  git("commit", "-qm", "add retired module migration");
+
+  // Byte-identical relocation into another module's migrations/ passes.
+  rmSync(path.join(root, "modules/retired/migrations/0056_retired_mod.sql"));
+  write("modules/ops/migrations/0056_retired_mod.sql", sql);
+  assert.deepEqual(checkMigrations(root, "HEAD"), []);
+
+  // Any edit during relocation still fails immutability.
+  write("modules/ops/migrations/0056_retired_mod.sql", `${sql}\n`);
+  assert.match(checkMigrations(root, "HEAD").join("\n"), /immutable/);
+
+  // Engine migrations cannot move into modules/.
+  rmSync(path.join(root, "database/migrations/0001_history.sql"));
+  write("modules/ops/migrations/0001_history.sql", "UPDATE old_table SET done = true;");
+  assert.match(checkMigrations(root, "HEAD").join("\n"), /0001_history\.sql: deployed migrations are immutable/);
+});

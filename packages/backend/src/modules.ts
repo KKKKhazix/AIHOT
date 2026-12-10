@@ -8,6 +8,7 @@ import type { z } from "zod";
 import type { MentionTarget } from "@aihot/contracts/mentions";
 import type { Brand } from "@aihot/contracts/site";
 import type { Db } from "./db.ts";
+import type { PublicCacheScope } from "@aihot/contracts/http-cache";
 import { notifyPublicCache } from "./lib/cache-notify.ts";
 import type { EditorialPolicy } from "./editorial/policy.ts";
 import type { QueueOptions } from "./jobs/queue.ts";
@@ -138,7 +139,7 @@ export interface EngineHooks {
   /** One or more stories changed outside an article publication (digest updated/cleared, or stories merged). */
   storyChanged: (change: { publicIds: string[]; reason: string }, tx: Db) => Promise<void>;
   /** A module's public data changed and its cached surfaces need invalidation. */
-  moduleChanged: (change: { module: string; target?: string; urls?: string[]; prefixes?: string[]; reason: string }, tx: Db) => Promise<void>;
+  moduleChanged: (change: { module: string; target?: string; urls?: string[]; prefixes?: string[]; reason: string; secondPass?: boolean }, tx: Db) => Promise<void>;
   /** The English worker stored one or more newly translated texts in english_copy. */
   englishStored: (change: { stored: number }) => Promise<void>;
   /** The api answered a request. Never awaited and must not throw. */
@@ -420,7 +421,7 @@ export async function stopModules(): Promise<void> {
 export async function emit<K extends Exclude<keyof EngineHooks, "requestAnswered" | "exitServed" | "serverError">>(hook: K, ...args: Parameters<EngineHooks[K]>): Promise<void> {
   if (hook === "articleChanged") {
     const [change, tx] = args as Parameters<EngineHooks["articleChanged"]>;
-    const scope = change.reduced ? "all" : change.kind === "content" ? `content-wide:${change.id}` : `article:${change.id}`;
+    const scope: PublicCacheScope = change.reduced ? "all" : change.kind === "content" ? `content-wide:${change.id}` : `article:${change.id}`;
     await notifyPublicCache(scope, tx);
   } else if (hook === "sourceRepublished") {
     await notifyPublicCache("all");

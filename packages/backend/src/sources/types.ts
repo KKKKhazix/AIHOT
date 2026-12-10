@@ -13,6 +13,10 @@ export interface SourceRow {
   enabled: boolean;
   cursor: Record<string, any> | null;
   fail_count: number;
+  health?: string;
+  last_error?: string | null;
+  last_ok_at?: Date | null;
+  next_fetch_at?: Date | null;
 }
 
 /**

@@ -12,6 +12,7 @@ import { installModules, serverModules } from "@aihot/backend/modules";
 import { MODELS } from "@aihot/backend/providers/llm";
 import { assertAccepted, paidRequest } from "@aihot/backend/providers/receipts";
 import { READER_WORDING } from "@aihot/industry/wording";
+import { ALERTS } from "@aihot/site";
 import { resolveDelivery } from "@aihot/backend/notify/deliver";
 import { runsOverview } from "@aihot/backend/admin/runs";
 
@@ -595,5 +596,36 @@ test("a refusal first seen after switching models survives the first-hour window
     if (beforeFeedback===undefined) delete process.env.FEEDBACK_MODEL; else process.env.FEEDBACK_MODEL=beforeFeedback;
     invalidateModelCache();
     await sql`DELETE FROM receipts WHERE id=${r!.id}`;
+  }
+});
+
+test("content.collect accepts a healthy editorial source heartbeat without recent fetch_runs rows", async () => {
+  process.env.COLLECT_ENABLED = "true";
+  const now = Date.now();
+  const quietMin = Math.min(Number(process.env.ALERT_QUIET_MINUTES || ALERTS.quietMinutes), 1440);
+  const quietFetchMin = Math.min(Math.max(ALERTS.quietWhileFetchingMinutes, quietMin), 1440);
+  const articleAgeMin = quietMin + Math.max(1, Math.min(30, Math.floor((quietFetchMin - quietMin) / 2)));
+  const articleAt = new Date(now - articleAgeMin * 60_000);
+  const oldRun = new Date(now - (quietMin + 60) * 60_000);
+  const heartbeatSource = `${SOURCE}-hb-${tag()}`;
+  try {
+    await sql`DELETE FROM fetch_runs`;
+    await sql`UPDATE articles SET discovered_at = ${articleAt}`;
+    await sql`UPDATE sources SET last_ok_at = ${oldRun} WHERE enabled = true`;
+    await sql`INSERT INTO sources (id, name, kind, health, last_ok_at, next_fetch_at)
+      VALUES (${heartbeatSource}, 'Heartbeat Source', 'rss', 'ok', ${new Date(now - 10 * 60_000)}, '2100-01-01')`;
+    await sql`INSERT INTO fetch_runs (source_id, started_at, finished_at, status)
+      VALUES (${heartbeatSource}, ${oldRun}, ${oldRun}, 'ok')`;
+
+    const healthy = (await collectFindings(now)).find((f) => f.key === "content.collect");
+    assert.equal(healthy, undefined, "recent sources.last_ok_at heartbeat must suppress false content.collect stall alerts");
+
+    // Once the heartbeat ages past quietMin too, content.collect must alert normally.
+    await sql`UPDATE sources SET last_ok_at = ${oldRun} WHERE id = ${heartbeatSource}`;
+    const stalled = (await collectFindings(now)).find((f) => f.key === "content.collect");
+    assert.equal(stalled?.key, "content.collect", "stale last_ok_at and stale fetch_runs must trigger content.collect");
+  } finally {
+    await sql`DELETE FROM sources WHERE id = ${heartbeatSource}`;
+    process.env.COLLECT_ENABLED = "false";
   }
 });

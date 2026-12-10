@@ -100,7 +100,9 @@ export async function sourceHealth(now = Date.now()) {
   const since = new Date(now - 7 * 86400_000);
   const rows = await sql<SourceHealthRow[]>`
     WITH runs AS (
-      SELECT source_id, count(*) FILTER (WHERE status IN ('ok','failed') AND coalesce(error, '') NOT ${spentBudget})::int AS runs,
+      SELECT source_id,
+        (count(*) FILTER (WHERE status IN ('ok','failed') AND coalesce(error, '') NOT ${spentBudget})
+          + coalesce(sum((detail->>'skippedOk')::int) FILTER (WHERE status IN ('ok','failed')), 0))::int AS runs,
         count(*) FILTER (WHERE status = 'failed' AND coalesce(error, '') NOT ${spentBudget})::int AS failed,
         coalesce(sum((detail->>'detailAttempts')::int), 0)::int AS detail_attempts,
         coalesce(sum((detail->>'detailFailures')::int), 0)::int AS detail_failures,

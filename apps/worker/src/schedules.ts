@@ -10,9 +10,7 @@ import { translatePending } from "@aihot/backend/editorial/translate";
 import { translateEnglish } from "@aihot/backend/editorial/english";
 import { ENGLISH } from "@aihot/contracts/english";
 import { adaptIntervals, scheduleDueSources } from "@aihot/backend/sources/collect";
-import { scheduleMpReconcile } from "@aihot/backend/sources/mp";
 import { followXRenames } from "@aihot/backend/sources/x-renames";
-import { dajialaConfigured } from "@aihot/backend/providers/dajiala";
 import { refreshSourceIcons } from "@aihot/backend/sources/icons";
 import { computeHotRanking, snapshotHeat } from "@aihot/backend/events/hot";
 import { linkRelatedStories } from "@aihot/backend/events/related";
@@ -65,8 +63,6 @@ const ENGINE_SCHEDULES: Scheduled[] = [
   { name: "sources.x-renames", cron: "55 4 * * 1", missed: "once", run: () => followXRenames(), when: collectionEnabled },
   // Icons are read from the sources' own sites, so they stop with collection.
   { name: "sources.icons", cron: "40 4 * * *", missed: "once", run: () => refreshSourceIcons(), when: collectionEnabled },
-  // WeChat official accounts through Dajiala (paid), each once per its interval; only with its key.
-  { name: "sources.mp-reconcile", cron: "*/15 * * * *", run: () => scheduleMpReconcile(), when: () => collectionEnabled() && dajialaConfigured() },
 ];
 
 export async function registerSchedules(boss: PgBoss) {
@@ -79,10 +75,14 @@ export async function registerSchedules(boss: PgBoss) {
     // Notifications wake idle cron workers; polling also picks up missed notifications.
     await boss.work(queue, { pollingIntervalSeconds: 30 }, async () => recordRun(s.name, s.run));
   }
-  // Retired or disabled timers must leave no queued work behind, including queues an earlier release
-  // already unscheduled. pg-boss deletes the queue's jobs and schedules; job_runs retains its audit.
+  // Retired or disabled timers and explicitly retired non-cron queues must leave no queued work behind,
+  // including queues an earlier release already unscheduled. pg-boss deletes the queue's jobs and schedules;
+  // job_runs retains its audit.
   const current = new Set(schedules.map((s) => `cron.${s.name}`));
+  const retiredQueues = new Set(["sources.mp"]);
   for (const old of await boss.getQueues()) {
-    if (old.name.startsWith("cron.") && !current.has(old.name)) await boss.deleteQueue(old.name);
+    if ((old.name.startsWith("cron.") && !current.has(old.name)) || retiredQueues.has(old.name)) {
+      await boss.deleteQueue(old.name);
+    }
   }
 }

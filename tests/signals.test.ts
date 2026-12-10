@@ -4,10 +4,12 @@
 // skipping unchanged versions, also after a worker restart reloads them), or when a quoted X post joins a fact; Singleflight coalesces
 // concurrent grouping of the same post; ephemeral signal vectors never write to PostgreSQL embeddings.
 import { stub, tag } from "./setup.ts";
+import { pollFor } from "./poll.ts";
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { closeDb, sql } from "@aihot/backend/db";
-import { upsertMaterial } from "@aihot/backend/content/materials";
+import { upsertMaterial, updatePresentation } from "@aihot/backend/content/materials";
+import { listenPublicCache } from "@aihot/backend/lib/cache-notify";
 import { requestRegroup } from "@aihot/backend/events/corrections";
 import { groupArticle } from "@aihot/backend/events/group";
 import { activeEditorialIndex, signalWaitingRing } from "@aihot/backend/events/index";
@@ -570,5 +572,76 @@ test("a multi-post signal batch rejects an LLM target belonging only to another 
     assert.deepEqual([secondRes.verdict, secondRes.storyId], ["signal", secondStory]);
   } finally {
     crossPostHijackTarget = false;
+  }
+});
+
+test("non-editorial sources never insert publications or emit lists/articleChanged cache notifications (including legacy rows)", async () => {
+  const isolated = `test-sig-iso-${T}`;
+  const past = new Date(Date.now() - 60_000);
+  await sql`INSERT INTO sources (id, name, kind, tier, participation_mode, next_fetch_at)
+    VALUES (${isolated}, 'Test isolated', 'rss', 'T2', 'isolated', '2100-01-01')`;
+  const scopes: string[] = [];
+  const stopListen = await listenPublicCache((scope) => { scopes.push(scope); });
+  try {
+    // 1. Fresh hot_signal and isolated articles: ingest, settle, publish, revise, and presentation update
+    // must never insert into publications or emit any cache invalidation.
+    for (const [mode, sourceId] of [["hot_signal", SIGNAL], ["isolated", isolated]] as const) {
+      const url = `https://example.com/sig-${T}-no-pub-${mode}`;
+      const { articleId } = await upsertMaterial({
+        sourceId, url, title: `Initial ${mode} ${T}`, bodyText: "Body v1", bodyHtml: "<p>Body v1</p>", bodyStatus: "ok", via: "fetch", publishedAt: past,
+      });
+      await settleNonEditorial(articleId);
+      assert.equal(await publishArticle(articleId), null, `fresh ${mode} must not insert into publications`);
+      await upsertMaterial({
+        sourceId, url, title: `Revised ${mode} ${T}`, bodyText: "Body v2", bodyHtml: "<p>Body v2</p>", bodyStatus: "ok", via: "fetch", publishedAt: past,
+      });
+      await sql.begin((tx) => updatePresentation(tx, articleId, { html: "<p>Body v2 formatted</p>" }));
+      await settleNonEditorial(articleId);
+      assert.equal((await sql`SELECT 1 FROM publications WHERE article_id = ${articleId}`).length, 0, `${mode} must keep 0 publications rows`);
+    }
+
+    // 2. Pre-existing legacy hot_signal row in publications (eligible=false): revise, presentation update,
+    // and settle must not emit lists or articleChanged cache invalidations.
+    const legacyUrl = `https://example.com/sig-${T}-legacy-hs`;
+    const { articleId: legacyId } = await upsertMaterial({
+      sourceId: SIGNAL, url: legacyUrl, title: `Legacy hot signal ${T}`, bodyText: "Legacy v1", bodyHtml: "<p>Legacy v1</p>", bodyStatus: "ok", via: "fetch", publishedAt: past,
+    });
+    await sql`INSERT INTO publications (article_id, revision, visibility, eligible, selected, selection_candidate, title, source_id, channel, first_party, url, discovered_at, timeline_at, backfill, body_mode, suppress_original, syndicate, indexable, search_text, sort_at)
+      VALUES (${legacyId}, 1, 'public', false, false, false, 'Legacy hot signal', ${SIGNAL}, 'news', false, ${legacyUrl}, ${past}, ${past}, false, 'summary', false, false, false, 'legacy', ${past})`;
+    await upsertMaterial({
+      sourceId: SIGNAL, url: legacyUrl, title: `Legacy hot signal revised ${T}`, bodyText: "Legacy v2", bodyHtml: "<p>Legacy v2</p>", bodyStatus: "ok", via: "fetch", publishedAt: past,
+    });
+    await sql.begin((tx) => updatePresentation(tx, legacyId, { html: "<p>Legacy v2 formatted</p>" }));
+    await settleNonEditorial(legacyId);
+
+    // 3. Ineligible (rejected) brand-new editorial article must not invalidate lists either.
+    const { articleId: rejectedId } = await upsertMaterial({
+      sourceId: EDITORIAL, url: `https://example.com/sig-${T}-rejected`, title: `Rejected ${T}`, bodyText: "Not AI", bodyStatus: "ok", via: "fetch", publishedAt: past,
+    });
+    await sql`INSERT INTO analyses (article_id, input_revision, origin, relevance, category, title_zh, summary_zh, score, selected)
+      VALUES (${rejectedId}, 1, 'rule', 'block', NULL, '不相关', '摘要', 10, false)`;
+    await publishArticle(rejectedId);
+
+    // 4. An eligible public editorial article DOES emit "lists". Because PG NOTIFY is strictly FIFO,
+    // waiting for this single sentinel proves none of steps 1–3 emitted any cache notification.
+    const edId = await report("emits-lists", { title: `Eligible editorial ${T}`, publishedAt: past });
+    await pollFor(() => scopes.length > 0, `eligible editorial publish (${edId}) emits lists`);
+    assert.deepEqual(scopes, ["lists"], `only the eligible editorial publish should emit a cache notification, got: ${scopes.join(", ")}`);
+
+    // 5. Withdrawing a publication-less hot_signal post via editorial_overrides still excludes it from story heat.
+    const m = `Wd${T}`;
+    VECTORS.set(m, direction(190, [1]));
+    const founded = await groupArticle(await report("wd-story", { title: `Withdraw heat ${m}`, publishedAt: past }));
+    const hsId = await post("wd-post", `Discussion ${m}`, 1);
+    assert.equal((await groupArticle(hsId, { signalOnly: true })).storyId, founded.storyId);
+    assert.equal((await sql`SELECT 1 FROM publications WHERE article_id = ${hsId}`).length, 0);
+    const beforeRows = await heatRows(new Date(), [], [founded.storyId!]);
+    assert.equal(Number(beforeRows[0]?.participants ?? 0), 2);
+    await sql`INSERT INTO editorial_overrides (article_id, visibility, reason, version, updated_by)
+      VALUES (${hsId}, 'withdrawn', 'test withdraw', 1, 'test')`;
+    const afterRows = await heatRows(new Date(), [], [founded.storyId!]);
+    assert.equal(Number(afterRows[0]?.participants ?? 0), 1, "withdrawn override must exclude publication-less hot_signal from heat");
+  } finally {
+    await stopListen();
   }
 });

@@ -586,7 +586,6 @@ test("public read code never transitively imports paid providers", () => {
     `${BACKEND}/providers/embeddings.ts`,
     `${BACKEND}/providers/jina.ts`,
     `${BACKEND}/providers/socialdata.ts`,
-    `${BACKEND}/providers/dajiala.ts`,
   ]);
   const reachable = (start: string): Set<string> => {
     const seen = new Set<string>([start]);

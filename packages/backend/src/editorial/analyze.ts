@@ -24,7 +24,7 @@ import { chatJson, MODELS, type ContentPart } from "../providers/llm.ts";
 import { completeReceipt, failedReceiptId, failureKind, providerContentRefused } from "../providers/receipts.ts";
 import { collapseWhitespace } from "../lib/text.ts";
 import { modelFor, modelRoute, modelSupportsVision } from "./models.ts";
-import { buildMaterial, firstImagePart, loadAnalyzeInput, loadArticleImageParts, type AnalyzeInputArticle } from "./input.ts";
+import { buildMaterial, firstImageEntry, loadAnalyzeInput, loadArticleImageParts, type AnalyzeInputArticle } from "./input.ts";
 import { pageFetchable } from "../content/extract.ts";
 import { syncArticleEventCopyTx } from "../events/copy.ts";
 import { shutdownSignal } from "../lib/shutdown.ts";
@@ -400,7 +400,7 @@ async function runStructureAndSummarize(
 }
 
 /** Content understanding grounded in the original; null on a content-filter refusal. */
-export async function runUnderstand(a: AnalyzeInputArticle, opts: StepOpts = {}): Promise<AnalysisRun["writing"]> {
+export async function runUnderstand(a: AnalyzeInputArticle, opts: StepOpts = {}, preloadedImages?: Map<string, ContentPart>): Promise<AnalysisRun["writing"]> {
   const route = await modelRoute("understand");
   const text = understandUser(a);
   const call = (image: ContentPart | null) => {
@@ -412,7 +412,9 @@ export async function runUnderstand(a: AnalyzeInputArticle, opts: StepOpts = {})
     });
   };
   // Image input is opt-in: an unspecified capability must not become a paid provider probe.
-  const image = modelSupportsVision(route.model) ? await firstImagePart(a) : null;
+  const imageEntry = modelSupportsVision(route.model) ? await firstImageEntry(a) : null;
+  if (imageEntry) preloadedImages?.set(imageEntry.url, imageEntry.part);
+  const image = imageEntry?.part ?? null;
   let res: Awaited<ReturnType<typeof call>>;
   try {
     res = await call(image);
@@ -573,7 +575,7 @@ function summarizeSkipsModel(a: AnalyzeInputArticle, original: ReturnType<typeof
 }
 
 /** Runs the steps on the material as it is (or reuses their receipts) without writing business results. */
-export async function runAnalysis(a: AnalyzeInputArticle, opts: StepOpts = {}): Promise<AnalysisRun> {
+export async function runAnalysis(a: AnalyzeInputArticle, opts: StepOpts = {}, preloadedImages?: Map<string, ContentPart>): Promise<AnalysisRun> {
   checkAnalysisRunning();
   // Missing article text waits for a later revision, before any paid step; displayable original posts keep their judgement.
   if (awaitsMaterial(a)) return { prefilter: null, scores: null, writing: null, structure: null };
@@ -587,23 +589,33 @@ export async function runAnalysis(a: AnalyzeInputArticle, opts: StepOpts = {}): 
 
   if (canMergeUnselected) {
     // Score first so unselected articles merge structure + summary into one high-cache model call,
-    // while refused scores skip structure altogether and selected articles gate understand on structure.
+    // while refused scores skip structure altogether and selected articles run structure and understand in parallel.
     const scores = await runSelectionScores(a, opts);
     if (failClosedRefusal && scores?.refused) {
       return { prefilter, scores, writing: null, structure: null };
     }
     if (scoresSelect(scores)) {
-      const structure = await runStructure(a, opts);
       // Writing checks the material itself and is never handed the structure's extracted conclusions.
-      const understood = await runUnderstand(a, opts);
-      if (failClosedRefusal && understood === null) {
-        return {
-          prefilter,
-          scores,
-          writing: { kind: "none", model: null, titleZh: "", summaryZh: "", reasonZh: null, understandRefused: true, receiptIds: [], reused: false },
-          structure,
-        };
+      const [structureRes, understoodRes] = await Promise.allSettled([
+        runStructure(a, opts),
+        runUnderstand(a, opts, preloadedImages),
+      ]);
+      if (failClosedRefusal) {
+        if (structureRes.status === "rejected" && providerContentRefused(structureRes.reason)) throw structureRes.reason;
+        if (understoodRes.status === "rejected" && providerContentRefused(understoodRes.reason)) throw understoodRes.reason;
+        if (understoodRes.status === "fulfilled" && understoodRes.value === null) {
+          return {
+            prefilter,
+            scores,
+            writing: { kind: "none", model: null, titleZh: "", summaryZh: "", reasonZh: null, understandRefused: true, receiptIds: [], reused: false },
+            structure: structureRes.status === "fulfilled" ? structureRes.value : null,
+          };
+        }
       }
+      if (structureRes.status === "rejected") throw structureRes.reason;
+      if (understoodRes.status === "rejected") throw understoodRes.reason;
+      const structure = structureRes.value;
+      const understood = understoodRes.value;
       const baseWriting = await mendWording(a, understood ?? await runSummarize(a, opts), opts);
       const writing = understood === null ? { ...baseWriting, understandRefused: true } : baseWriting;
       return { prefilter, scores, writing, structure };
@@ -627,7 +639,7 @@ export async function runAnalysis(a: AnalyzeInputArticle, opts: StepOpts = {}): 
   }
   if (structure.status === "rejected") throw structure.reason;
   // Only selected articles run full content understanding (`reason_zh` is never displayed on unselected items).
-  const understood = !original && scoresSelect(scores) ? await runUnderstand(a, opts) : undefined;
+  const understood = !original && scoresSelect(scores) ? await runUnderstand(a, opts, preloadedImages) : undefined;
   if (failClosedRefusal && understood === null) {
     return {
       prefilter,
@@ -704,10 +716,11 @@ export async function analyzeArticle(articleId: string, opts: StepOpts = {}): Pr
   // Its page first; extraction queues the analysis again (normally the queue already routed it there).
   if (waitsForPage(input)) return { analysisId: null, stale: false, needsBody: true, output: null, receiptIds: [], reused: true };
   const reviewer = editorialPolicy().reviewAnalysis;
+  const preloadedImages = new Map<string, ContentPart>();
   let stepRefused = false;
   let run: AnalysisRun;
   try {
-    run = await runAnalysis(input, opts);
+    run = await runAnalysis(input, opts, preloadedImages);
   } catch (error) {
     if (!reviewer || !providerContentRefused(error)) throw error;
     stepRefused = true;
@@ -735,7 +748,7 @@ export async function analyzeArticle(articleId: string, opts: StepOpts = {}): Pr
       xQuotedText: input.rawXQuotedText ?? String(input.xPost?.quoted?.text ?? ""),
       xArticleText: input.xArticleText ?? "",
       imageCount: imageUrls.length,
-      loadImages: () => loadArticleImageParts(imageUrls),
+      loadImages: (loadOpts) => loadArticleImageParts(imageUrls, { ...loadOpts, preloaded: preloadedImages }),
       relevance: out.relevance as "pass" | "block" | "unknown",
       selected: out.selected,
       score: out.score,

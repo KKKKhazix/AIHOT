@@ -598,7 +598,7 @@ for (const failScore of [false, true]) test(`SIGTERM during ${failScore ? "faile
   assert.equal((await sql`SELECT processing_attempts FROM articles WHERE id=${articleId}`)[0]!.processing_attempts, 0);
 });
 
-test("an unresolved current identity does not start a separate writing request", async () => {
+test("an unresolved current identity rejects without falling back to summarize or mending", async () => {
   const beforeLen = requests.length;
   const text = "BAD_STRUCT: We released Manus 2.0 on September 28. Today we explain Game Dev's editing workflow.";
   await assert.rejects(runAnalysis({ id: `identity-${tag()}`, revision: 1, title: "BAD_STRUCT Manus Game Dev", url: "https://example.org/news", author: null,
@@ -606,7 +606,9 @@ test("an unresolved current identity does not start a separate writing request",
     source: { name: "Fixture", kind: "rss", tier: "T1", firstParty: true } }));
   const seen = requests.slice(beforeLen).map((r) => r.step);
   assert.ok(seen.includes("structure"));
-  assert.equal(seen.filter((s) => s === "understand" || s === "summarize").length, 0);
+  // On the selected path structure and understand run in parallel; a structure failure still aborts
+  // before mend/summarize so no broken analysis is produced.
+  assert.equal(seen.filter((s) => s === "summarize" || s === "wording").length, 0);
 });
 
 const missingArticle = (changes: Partial<AnalyzeInputArticle> = {}): AnalyzeInputArticle => ({

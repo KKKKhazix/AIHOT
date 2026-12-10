@@ -1,4 +1,5 @@
 // What the judging steps read about an article: loaded once per analysis and rendered per step.
+import { createHash } from "node:crypto";
 import { forEachConcurrent } from "../lib/http-fetch.ts";
 import sharp from "sharp";
 import { describePublicationTime } from "../sources/dates.ts";
@@ -7,7 +8,7 @@ import { sql } from "../db.ts";
 import { collapseWhitespace, htmlBlockText, mergeDistinctText, truncate } from "../lib/text.ts";
 import { produceImage, rasterImage, SVG_PASSTHROUGH_MAX_BYTES } from "../media/images.ts";
 import { editorialPolicy } from "../modules.ts";
-import type { EditorialLoadedImages } from "./policy.ts";
+import type { EditorialLoadedImages, EditorialLoadImagesOptions } from "./policy.ts";
 import type { ContentPart } from "../providers/llm.ts";
 import { truncateBodyHeadTail } from "./writing.ts";
 import { withXArticle } from "../content/posts.ts";
@@ -122,15 +123,48 @@ export function buildMaterial(a: AnalyzeInputArticle): string {
   return lines.join("\n");
 }
 
-async function imagePart(body: Buffer, type: string): Promise<ContentPart | null> {
+function rawInputHash(body: Buffer): string {
+  return `raw:${createHash("sha256").update(body).digest("hex")}`;
+}
+
+function dataUriHash(uri: string): string {
+  return createHash("sha256").update(uri).digest("hex");
+}
+
+async function imagePart(body: Buffer, type: string): Promise<{ part: ContentPart; padded: boolean } | null> {
   if (!/^image\/(jpeg|png|webp)$/.test(type)) return null;
   const { width, height } = await sharp(body).metadata();
   // Vision providers reject either side at 10 pixels or below. Pad thin thumbnails without
   // dropping review evidence, stretching their content or changing the reader's cached image.
+  let padded = false;
   if (width! <= 10 || height! <= 10) {
     body = await sharp(body).extend({ top: 0, left: 0, right: Math.max(0, 11 - width!), bottom: Math.max(0, 11 - height!), background: "#fff" }).toBuffer();
+    padded = true;
   }
-  return { type: "image_url", image_url: { url: `data:${type};base64,${body.toString("base64")}` } };
+  return { part: { type: "image_url", image_url: { url: `data:${type};base64,${body.toString("base64")}` } }, padded };
+}
+
+/**
+ * The article's first image, inlined along with its source URL so later review stages can reuse
+ * the already-decoded bitmap without invoking sharp a second time.
+ */
+export async function firstImageEntry(a: Pick<AnalyzeInputArticle, "media"> & Partial<Pick<AnalyzeInputArticle, "xPost">>): Promise<{ url: string; part: ContentPart } | null> {
+  const image = [...(a.xPost?.media ?? []), ...(a.xPost?.quoted?.media ?? []), ...(a.media ?? [])].find((m: any) => m.kind === "image" && m.url);
+  if (!image) return null;
+  const url = String(image.url).trim();
+  if (!url) return null;
+  try {
+    let { body, type } = await produceImage(url, "thumb");
+    // The display can retain a large vector to save transfer; the model still needs the bitmap
+    // thumbnail it received before that optimization. Compact SVGs keep their existing omission.
+    if (type === "image/svg+xml" && body.length > SVG_PASSTHROUGH_MAX_BYTES) {
+      ({ body, type } = await rasterImage(body, type, "thumb"));
+    }
+    const built = await imagePart(body, type);
+    return built ? { url, part: built.part } : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -139,19 +173,7 @@ async function imagePart(body: Buffer, type: string): Promise<ContentPart | null
  * A post without its own image shows the quoted post's (a reaction to a chart or a launch card).
  */
 export async function firstImagePart(a: Pick<AnalyzeInputArticle, "media"> & Partial<Pick<AnalyzeInputArticle, "xPost">>): Promise<ContentPart | null> {
-  const image = [...(a.xPost?.media ?? []), ...(a.xPost?.quoted?.media ?? []), ...(a.media ?? [])].find((m: any) => m.kind === "image" && m.url);
-  if (!image) return null;
-  try {
-    let { body, type } = await produceImage(String(image.url), "thumb");
-    // The display can retain a large vector to save transfer; the model still needs the bitmap
-    // thumbnail it received before that optimization. Compact SVGs keep their existing omission.
-    if (type === "image/svg+xml" && body.length > SVG_PASSTHROUGH_MAX_BYTES) {
-      ({ body, type } = await rasterImage(body, type, "thumb"));
-    }
-    return await imagePart(body, type);
-  } catch {
-    return null;
-  }
+  return (await firstImageEntry(a))?.part ?? null;
 }
 
 const MAX_REVIEW_IMAGES = 16;
@@ -162,37 +184,55 @@ function decodeDataImage(url: string): { body: Buffer; type: string } | null {
   return { type: m[1]!.toLowerCase(), body: Buffer.from(m[2]!.replace(/\s+/g, ""), "base64") };
 }
 
+export interface LoadArticleImagesOptions extends EditorialLoadImagesOptions {
+  /** Images already decoded earlier in the same analysis (e.g. the understanding step's first image). */
+  preloaded?: ReadonlyMap<string, ContentPart>;
+}
+
 /**
  * Loads up to MAX_REVIEW_IMAGES displayable article images as bitmap thumbnails for vision review.
+ * When `knownHashes` is supplied, candidate hashes are checked before calling sharp so cached images
+ * bypass metadata/padding/rasterization work while preserving cached negative verdicts.
  * Individual fetch/decode failures and overflow images beyond the cap are recorded in `unverifiedUrls`
  * instead of aborting verified siblings, so callers can verify what loaded and strip only unverified URLs.
  */
-export async function loadArticleImageParts(urls: readonly string[]): Promise<EditorialLoadedImages> {
+export async function loadArticleImageParts(urls: readonly string[], opts?: LoadArticleImagesOptions): Promise<EditorialLoadedImages> {
   const unique = [...new Set(urls.map((u) => u.trim()).filter(Boolean))];
   const toInspect = unique.slice(0, MAX_REVIEW_IMAGES);
   const overflow = unique.slice(MAX_REVIEW_IMAGES);
   const parts: Array<ContentPart | undefined> = new Array(toInspect.length);
+  const preHashes: Array<string | null | undefined> = new Array(toInspect.length);
+  const cachedHashes: Array<string | undefined> = new Array(toInspect.length);
   const failed: Array<string | undefined> = new Array(toInspect.length);
+
+  type Fetched =
+    | { kind: "preloaded"; part: ContentPart }
+    | { kind: "raster"; body: Buffer; type: string; rawHash: string }
+    | { kind: "bitmap"; body: Buffer; type: string; rawHash: string; dataHash: string };
+  const fetched: Array<Fetched | undefined> = new Array(toInspect.length);
+
   await forEachConcurrent(toInspect, 4, async (url, index) => {
     try {
-      let body: Buffer;
-      let type: string;
+      const reused = opts?.preloaded?.get(url);
+      if (reused) {
+        fetched[index] = { kind: "preloaded", part: reused };
+        return;
+      }
       if (/^data:image\//i.test(url)) {
         const decoded = decodeDataImage(url);
         if (!decoded) {
           failed[index] = url;
           return;
         }
-        ({ body, type } = await rasterImage(decoded.body, decoded.type, "thumb"));
-      } else {
-        ({ body, type } = await produceImage(url, "thumb"));
-        if (type === "image/svg+xml") {
-          ({ body, type } = await rasterImage(body, type, "thumb"));
-        }
+        fetched[index] = { kind: "raster", body: decoded.body, type: decoded.type, rawHash: rawInputHash(decoded.body) };
+        return;
       }
-      const part = await imagePart(body, type);
-      if (part) {
-        parts[index] = part;
+      const { body, type } = await produceImage(url, "thumb");
+      if (type === "image/svg+xml") {
+        fetched[index] = { kind: "raster", body, type, rawHash: rawInputHash(body) };
+      } else if (/^image\/(jpeg|png|webp)$/.test(type)) {
+        const uri = `data:${type};base64,${body.toString("base64")}`;
+        fetched[index] = { kind: "bitmap", body, type, rawHash: rawInputHash(body), dataHash: dataUriHash(uri) };
       } else {
         failed[index] = url;
       }
@@ -200,9 +240,76 @@ export async function loadArticleImageParts(urls: readonly string[]): Promise<Ed
       failed[index] = url;
     }
   });
+
+  // Check cache BEFORE invoking sharp so previously reviewed images skip decode, metadata and rasterization.
+  const candidates: string[] = [];
+  if (opts?.knownHashes) {
+    for (const item of fetched) {
+      if (!item || item.kind === "preloaded") continue;
+      if (item.kind === "bitmap") candidates.push(item.dataHash, item.rawHash);
+      else candidates.push(item.rawHash);
+    }
+  }
+  const known = candidates.length > 0 && opts?.knownHashes ? await opts.knownHashes([...new Set(candidates)]) : null;
+
+  const toDecode: number[] = [];
+  for (let i = 0; i < fetched.length; i++) {
+    const item = fetched[i];
+    if (!item) continue;
+    if (item.kind === "preloaded") {
+      parts[i] = item.part;
+      preHashes[i] = null;
+      continue;
+    }
+    if (known) {
+      const hit = item.kind === "bitmap"
+        ? (known.has(item.dataHash) ? item.dataHash : known.has(item.rawHash) ? item.rawHash : null)
+        : (known.has(item.rawHash) ? item.rawHash : null);
+      if (hit) {
+        cachedHashes[i] = hit;
+        continue;
+      }
+    }
+    toDecode.push(i);
+  }
+
+  await forEachConcurrent(toDecode, 4, async (index) => {
+    const item = fetched[index]!;
+    if (item.kind === "preloaded") return;
+    try {
+      let body = item.body;
+      let type = item.type;
+      let transformed = false;
+      if (item.kind === "raster") {
+        ({ body, type } = await rasterImage(body, type, "thumb"));
+        transformed = true;
+      }
+      const built = await imagePart(body, type);
+      if (built) {
+        parts[index] = built.part;
+        preHashes[index] = transformed || built.padded ? item.rawHash : null;
+      } else {
+        failed[index] = toInspect[index];
+      }
+    } catch {
+      failed[index] = toInspect[index];
+    }
+  });
+
+  const outParts: ContentPart[] = [];
+  const outPreHashes: Array<string | null> = [];
+  for (let i = 0; i < parts.length; i++) {
+    if (parts[i] !== undefined) {
+      outParts.push(parts[i]!);
+      outPreHashes.push(preHashes[i] ?? null);
+    }
+  }
+  const resolvedCachedHashes = cachedHashes.filter((h): h is string => h !== undefined);
   const unverifiedUrls = [...failed.filter((u): u is string => u !== undefined), ...overflow];
   return {
-    parts: parts.filter((p): p is ContentPart => p !== undefined),
+    parts: outParts,
+    ...(resolvedCachedHashes.length ? { cachedHashes: resolvedCachedHashes } : {}),
+    ...(outPreHashes.some((h) => h !== null) ? { preHashes: outPreHashes } : {}),
     unverifiedCount: unverifiedUrls.length,
     unverifiedUrls,
   };

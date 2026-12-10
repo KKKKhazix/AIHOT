@@ -13,10 +13,19 @@ export interface EditorialFact {
 
 export interface EditorialLoadedImages {
   parts: ContentPart[];
+  /** Candidate hashes matched against an existing image cache before bitmap decode (skipping decode/pad). */
+  cachedHashes?: string[];
+  /** Parallel to `parts`: optional pre-decode raw input hash when rasterization or padding transformed bytes. */
+  preHashes?: Array<string | null>;
   /** Images that could not be inspected (transient fetch failure, unsupported format or beyond review cap). */
   unverifiedCount: number;
   /** Exact image URLs that could not be verified and may be stripped selectively from public exits. */
   unverifiedUrls?: string[];
+}
+
+export interface EditorialLoadImagesOptions {
+  /** Given candidate image hashes before bitmap decode, returns which ones already have a cached verdict. */
+  knownHashes?: (hashes: readonly string[]) => Promise<ReadonlySet<string>>;
 }
 
 export interface EditorialReviewInput {
@@ -34,7 +43,7 @@ export interface EditorialReviewInput {
   xQuotedText: string;
   xArticleText?: string;
   imageCount?: number;
-  loadImages?: () => Promise<EditorialLoadedImages>;
+  loadImages?: (opts?: EditorialLoadImagesOptions) => Promise<EditorialLoadedImages>;
   relevance: "pass" | "block" | "unknown";
   selected: boolean;
   score: number | null;

@@ -94,22 +94,23 @@ test("back to top resets scrolled article rails and outline", async () => {
         const page = await browser.newPage({ viewport: c.viewport });
         await visit(page, web.origin + "/items/back-to-top-rails");
         const nav = page.getByRole("navigation", { name: "本文目录" });
-        // The server already renders the outline. Wait for its client-side keyboard support so
-        // the router's initial scroll restoration cannot undo the test's scroll.
+        // Wait for the outline to become interactive before scrolling the article.
         await expect(nav).toHaveAttribute("tabindex", "0");
         const rails = page.locator("main aside > div:visible");
         assert.equal(await rails.count(), c.expectedRails, `${c.name}: visible rail count`);
 
-        await page.evaluate(() => window.scrollTo(0, 2000));
+        await page.getByRole("heading", { level: 1, name: item.title }).hover();
+        await page.mouse.wheel(0, 2000);
+        const backToTop = page.getByRole("button", { name: "回到顶部" });
+        await expect(backToTop, `${c.name}: back to top appears after scrolling`).toHaveCSS("opacity", "1");
+
         await rails.evaluateAll((els) => { for (const el of els) el.scrollTop = 90; });
         await nav.evaluate((n) => { n.scrollTop = 200; });
 
         const beforeRails = await rails.evaluateAll((els) => els.map((el) => el.scrollTop));
         assert.ok(beforeRails.every((top) => top > 0), `${c.name}: every visible rail scrolled before clicking back to top (${beforeRails.join(",")})`);
         assert.ok((await nav.evaluate((n) => n.scrollTop)) > 0, `${c.name}: outline scrolled before clicking back to top`);
-
-        const backToTop = page.getByRole("button", { name: "回到顶部" });
-        await expect(backToTop, `${c.name}: back to top appears after scrolling`).toHaveCSS("opacity", "1");
+        assert.ok((await page.evaluate(() => window.scrollY)) > 0, `${c.name}: article scrolled before clicking back to top`);
         await backToTop.click();
 
         await expect.poll(() => page.evaluate(() => window.scrollY), { message: `${c.name}: window returns to top` }).toBe(0);

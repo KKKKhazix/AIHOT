@@ -354,3 +354,17 @@ test("entry pages keep one accessible heading each and distinct metadata across 
   assert.equal(new Set(descriptions).size, 3, "each agent tab keeps a distinct description");
   assert.ok(structured(agentRss).some((entry) => entry["@type"] === "BreadcrumbList"));
 });
+
+test("every emitted JSON-LD script is a top-level object with a string @context (never an array)", async () => {
+  for (const path of ["/", "/hot", "/daily", `/items/${item.id}`, `/story/${severalReports.publicId}`]) {
+    const $ = await page(path);
+    const scripts = $("script[type='application/ld+json']").toArray();
+    assert.ok(scripts.length > 0, `${path}: has JSON-LD`);
+    for (const node of scripts) {
+      const parsed = JSON.parse($(node).text()) as Record<string, unknown>;
+      assert.equal(Array.isArray(parsed), false, `${path}: top-level JSON-LD must be an object, not an array`);
+      assert.equal(typeof parsed["@context"], "string", `${path}: top-level JSON-LD must carry string @context`);
+      assert.equal((parsed["@context"] as string).toLowerCase(), "https://schema.org");
+    }
+  }
+});

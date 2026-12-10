@@ -545,7 +545,7 @@ test("committed digest writes, clears and receipt releases wake the next English
   `], {timeout: 10_000, stdio: "pipe"});
 });
 
-test("analysis merges unselected structure+summary on a shared model, overlaps structure+score when split, and gates writing on structure", () => {
+test("analysis merges unselected structure+summary on a shared model, runs selected structure+understand in parallel, and overlaps structure+score when split", () => {
   execFileSync(process.execPath, ["--experimental-test-module-mocks", "--input-type=module", "-e", `
     import assert from "node:assert/strict";
     import { mock } from "node:test";
@@ -576,7 +576,7 @@ test("analysis merges unselected structure+summary on a shared model, overlaps s
       bodyStatus: "ok", bodyText: "The report explains the evaluation results.".repeat(10), media: [],
       xPost: null, source: {name: "Fixture", kind: "rss", tier: "T1", firstParty: true}};
 
-    // 1. Shared model (default): unselected merges into structure_summarize_article; selected gates understand on structure.
+    // 1. Shared model (default): unselected merges into structure_summarize_article; selected runs structure and understand in parallel.
     splitModels = false;
     for (const failure of [new Error("structure failed"), new ProviderRejectedError("content_filter", 400, false), null]) {
       score = 100;
@@ -588,11 +588,11 @@ test("analysis merges unselected structure+summary on a shared model, overlaps s
       await new Promise(resolve => setImmediate(resolve));
       assert.equal(calls.filter(p => p === "score_article").length, 1, "out-of-band score early-stops after 1 vote");
       assert.ok(calls.includes("structure_article"));
-      assert.deepEqual(calls.filter(p => p === "understand_article"), []);
+      assert.deepEqual(calls.filter(p => p === "understand_article"), ["understand_article"], "selected structure and understand run concurrently");
       if (failure) structure.reject(failure);
       else structure.resolve({data:{subjects: [], tags: [], scope: "single"}});
       await done;
-      assert.deepEqual(calls.filter(p => p === "understand_article"), failure ? [] : ["understand_article"]);
+      assert.deepEqual(calls.filter(p => p === "summarize_article"), []);
     }
     score = 0;
     calls = [];

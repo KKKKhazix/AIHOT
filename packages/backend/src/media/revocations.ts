@@ -17,7 +17,7 @@ import {
   notifyPublicCache,
   registerLocalCacheInvalidator,
 } from "../lib/cache-notify.ts";
-import { clearHotMediaCaches, evictCachedMedia } from "./images.ts";
+import { evictCachedMedia, evictHotMediaByHashes, hasHotMedia } from "./images.ts";
 import { extractRawMediaUrls, LONGEST_CACHE_SECONDS } from "./imgproxy.ts";
 
 /** Covers both the active 30-day signing window and the previous window that can still be valid. */
@@ -127,23 +127,27 @@ const revokedCache = createRevocationCache(async (nowMs) => {
     WHERE r.expires_at > ${new Date(nowMs)} AND NOT EXISTS (SELECT 1 FROM media_displays d WHERE d.url_hash = r.url_hash)`;
   const next = new Map<string, number>();
   for (const row of rows) next.set(row.url_hash, row.expires_at.getTime());
+  evictHotMediaByHashes(next.keys());
   return next;
 });
 
 registerLocalCacheInvalidator((scope) => {
   if (matchesCacheScope(scope, ["media-revocations"], false)) {
     revokedCache.invalidate();
-    clearHotMediaCaches();
+    // Refresh the active revocation set to surgically evict only revoked keys from hot media caches
+    // instead of wiping the entire 48 MB hot cache on every withdrawal or reinstatement.
+    if (hasHotMedia() && isCacheNotifyConnected()) {
+      void revokedCache.get(Date.now()).catch(() => {});
+    }
   }
 });
 
 /**
- * Checks whether an upstream media URL has been revoked at origin.
+ * Checks whether an upstream media URL (or its precomputed SHA-256 hash) has been revoked at origin.
  * Uses the LISTEN-backed in-memory set when connected (zero SQL on hot path) and falls back to a
  * direct primary-key lookup when LISTEN is unavailable so revocations never fail open.
  */
-export async function isMediaRevoked(url: string, nowMs = Date.now()): Promise<boolean> {
-  const hash = mediaUrlHash(url);
+export async function isMediaRevokedHash(hash: string, nowMs = Date.now()): Promise<boolean> {
   if (isCacheNotifyConnected()) {
     const map = await revokedCache.get(nowMs);
     return (map.get(hash) ?? 0) > nowMs;
@@ -152,6 +156,10 @@ export async function isMediaRevoked(url: string, nowMs = Date.now()): Promise<b
     SELECT 1 AS ok FROM media_revocations r WHERE r.url_hash = ${hash} AND r.expires_at > ${new Date(nowMs)}
       AND NOT EXISTS (SELECT 1 FROM media_displays d WHERE d.url_hash = r.url_hash) LIMIT 1`;
   return rows.length > 0;
+}
+
+export function isMediaRevoked(url: string, nowMs = Date.now()): Promise<boolean> {
+  return isMediaRevokedHash(mediaUrlHash(url), nowMs);
 }
 
 function revocable(urls: Iterable<string>): string[] {

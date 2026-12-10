@@ -16,9 +16,11 @@ export const CATEGORY_LABELS = Object.fromEntries(CATEGORIES.map((c) => [c.key, 
 const MERGE: Partial<Record<string, string>> = PUBLIC_CATEGORIES.merge;
 const FEED_LABELS: Partial<Record<string, string>> = PUBLIC_CATEGORIES.feedLabels;
 
+const hasOwn = (obj: object, key: PropertyKey): boolean => Object.prototype.hasOwnProperty.call(obj, key);
+
 /** The categories the public API, RSS and MCP know: a merged category is published as the one it joins. */
 export type PublicApiCategoryKey = Exclude<CategoryKey, keyof typeof PUBLIC_CATEGORIES.merge>;
-export const PUBLIC_API_CATEGORY_KEYS = CATEGORIES.filter((c) => !Object.hasOwn(MERGE, c.key)).map((c) => c.key) as unknown as readonly [PublicApiCategoryKey, ...PublicApiCategoryKey[]];
+export const PUBLIC_API_CATEGORY_KEYS = CATEGORIES.filter((c) => !hasOwn(MERGE, c.key)).map((c) => c.key) as unknown as readonly [PublicApiCategoryKey, ...PublicApiCategoryKey[]];
 
 export function toPublicApiCategory(category: string | null): PublicApiCategoryKey | null {
   const c = CATEGORIES.find((x) => x.key === category);
@@ -52,7 +54,7 @@ export function isChannelKey(value: unknown): value is ChannelKey {
 
 /** Reader-facing display label for an article tag; null hides internal-only tags from public cards and chips. */
 export function displayTag(tag: string): string | null {
-  return Object.hasOwn(TAG_DISPLAY, tag) ? TAG_DISPLAY[tag]! : tag;
+  return hasOwn(TAG_DISPLAY, tag) ? TAG_DISPLAY[tag]! : tag;
 }
 
 /** Article ids. Also the local-data import validation pattern. */

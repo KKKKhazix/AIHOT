@@ -13,8 +13,9 @@ export type ResponsiveImageKind = "avatar" | "card" | "hero";
 export const RESPONSIVE_MODES = {
   avatar: ["avatar-48", "avatar"],
   card: ["card", "thumb"],
-  hero: ["thumb", "image-1200", "full"],
+  // Shares the 1200px reading rendition with article bodies so hero covers and reading previews hit one cache entry.
+  hero: ["thumb", "reading", "full"],
 } as const satisfies Record<ResponsiveImageKind, readonly ProxyMode[]>;
 
-/** Renditions the pages also offer as AVIF (contracts' AVIF_MODE_SUFFIX): the responsive sets, not avatars. */
-export const AVIF_MODES: readonly ProxyMode[] = [...new Set([...RESPONSIVE_MODES.card, ...RESPONSIVE_MODES.hero])];
+/** Legacy AVIF-suffixed modes still accepted on verification and eviction; old -avif URLs now serve the base rendition. */
+export const AVIF_MODES: readonly ProxyMode[] = [...new Set([...RESPONSIVE_MODES.card, ...RESPONSIVE_MODES.hero, "image-1200" as const])];

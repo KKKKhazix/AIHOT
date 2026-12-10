@@ -161,7 +161,16 @@ export function pageMeta(input: PageMetaInput): MetaDescriptor[] {
     tags.push({ name: "robots", content: "max-image-preview:large" });
     if (input.googleNoindex) tags.push({ name: "googlebot", content: "noindex" });
   }
-  if (input.jsonLd) tags.push({ "script:ld+json": input.jsonLd });
+  if (input.jsonLd) {
+    // Emit one top-level JSON-LD object per <script> tag with an explicit string @context:
+    // Safari/WebKit reader and extension parsers assume top-level objects and throw when given a JSON array.
+    const nodes = Array.isArray(input.jsonLd) ? input.jsonLd : [input.jsonLd];
+    for (const node of nodes) {
+      tags.push({
+        "script:ld+json": typeof node["@context"] === "string" ? node : { "@context": "https://schema.org", ...node },
+      });
+    }
+  }
   return tags;
 }
 

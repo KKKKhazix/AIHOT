@@ -8,7 +8,7 @@ import type { z } from "zod";
 import type { MentionTarget } from "@aihot/contracts/mentions";
 import type { Brand } from "@aihot/contracts/site";
 import type { Db } from "./db.ts";
-import type { PublicCacheScope } from "@aihot/contracts/http-cache";
+import { engineL0Routes, type L0SnapshotRoute, type PublicCacheScope } from "@aihot/contracts/http-cache";
 import { notifyPublicCache } from "./lib/cache-notify.ts";
 import type { EditorialPolicy } from "./editorial/policy.ts";
 import type { QueueOptions } from "./jobs/queue.ts";
@@ -345,6 +345,8 @@ export interface ServerModule {
   feedbackGuard?: (fb: FeedbackCheck) => FeedbackGuardVerdict | null;
   /** Publication suitability review before analysis, translation or event digests are stored (editorial/analyze.ts, editorial/translate.ts, events/digest.ts). */
   editorial?: EditorialPolicy;
+  /** Canonical queryless public routes eligible for L0 pre-compressed disk snapshots. */
+  l0Routes?: readonly L0SnapshotRoute[];
 }
 
 export function editorialPolicy(): EditorialPolicy {
@@ -387,6 +389,20 @@ export function installModules(modules: readonly ServerModule[]): void {
 
 export function serverModules(): readonly ServerModule[] {
   return installed;
+}
+
+/** Canonical L0 snapshot routes: engine defaults plus every installed module's declarations. */
+export function allL0Routes(hasEnglish: boolean): L0SnapshotRoute[] {
+  const out = [...engineL0Routes(hasEnglish)];
+  const seen = new Set(out.map((r) => r.path));
+  for (const m of installed) {
+    for (const r of m.l0Routes ?? []) {
+      if (seen.has(r.path)) continue;
+      seen.add(r.path);
+      out.push(r);
+    }
+  }
+  return out;
 }
 
 /** The first installed module's reminder for the person behind a JSON request. */

@@ -20,7 +20,7 @@ assertProductionSecrets([
 ]);
 
 const enableWeb = process.env.NODE_ENV === "production" || hasWebBuild();
-const app = await buildApp({ originCache: true, web: enableWeb });
+const app = await buildApp({ originCache: true, l0Snapshots: true, web: enableWeb });
 if (!enableWeb) {
   app.log.info("web build missing; serving API only in dev (run `npm run dev:web` or `npm run build -w @aihot/web`)");
 }

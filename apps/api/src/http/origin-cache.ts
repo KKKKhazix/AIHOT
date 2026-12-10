@@ -28,6 +28,7 @@ import {
   registerLocalCacheBroadcaster,
 } from "@aihot/backend/lib/cache-notify";
 import { requestJsonNotice, serverModules } from "@aihot/backend/modules";
+import { isInternalL0Warmup, isServedByL0 } from "./l0-snapshots.ts";
 import { etagMatches, takeIfNoneMatch } from "./respond.ts";
 
 const compressBr = promisify(brotliCompress);
@@ -100,6 +101,8 @@ export interface OriginCacheOptions {
   listenDb?: boolean;
   prefreshMinTtlSec?: number;
   databaseUrl?: string;
+  onInvalidate?: (scope: string) => void;
+  onActiveChange?: (active: boolean, reconnected: boolean) => void;
 }
 
 export interface OriginCacheHandle {
@@ -165,6 +168,8 @@ function isCacheableRequest(req: FastifyRequest, pathname: string): boolean {
   for (const prefix of SKIP_PREFIXES) {
     if (pathname.startsWith(prefix)) return false;
   }
+  const accept = headerString(req.headers.accept);
+  if (accept && !isApiOwned(pathname) && /text\/markdown|application\/json/i.test(accept)) return false;
   if (requestJsonNotice(req) !== null) return false;
   return true;
 }
@@ -219,6 +224,7 @@ export function attachOriginCache(app: FastifyInstance, opts: OriginCacheOptions
   function invalidate(scope: string): void {
     const normalized = scope || "all";
     if (normalized !== "media-revocations") store.invalidate(normalized);
+    opts.onInvalidate?.(normalized);
     dispatchLocalCacheInvalidation(normalized);
   }
 
@@ -226,12 +232,14 @@ export function attachOriginCache(app: FastifyInstance, opts: OriginCacheOptions
     if (active) {
       const wasInactive = !cacheActive;
       cacheActive = true;
+      opts.onActiveChange?.(true, wasInactive);
       if (wasInactive) {
         store.invalidate("all", { preserve: isFailOpenReadPath });
         dispatchLocalCacheInvalidation("all");
       }
     } else {
       cacheActive = false;
+      opts.onActiveChange?.(false, false);
       store.invalidate("all", { preserve: isFailOpenReadPath });
       dispatchLocalCacheInvalidation("all");
     }
@@ -282,6 +290,7 @@ export function attachOriginCache(app: FastifyInstance, opts: OriginCacheOptions
   }
 
   app.addHook("preHandler", async (req, reply) => {
+    if (isInternalL0Warmup(req) || isServedByL0(req)) return;
     const routeConfig = req.routeOptions.config as { bypassOriginCache?: () => boolean | Promise<boolean> } | undefined;
     if (await routeConfig?.bypassOriginCache?.()) return;
     const rawUrl = req.raw.url ?? "/";
@@ -314,6 +323,14 @@ export function attachOriginCache(app: FastifyInstance, opts: OriginCacheOptions
   });
 
   app.addHook("onSend", async (req, reply, payload) => {
+    if (isServedByL0(req)) {
+      const state = missStates.get(req.raw);
+      if (state) {
+        missStates.delete(req.raw);
+        settleMiss(state, null);
+      }
+      return payload;
+    }
     if (servedFromCache.has(req.raw)) return payload;
     const state = missStates.get(req.raw);
     if (!state) return payload;
@@ -453,6 +470,7 @@ export function attachOriginCache(app: FastifyInstance, opts: OriginCacheOptions
           allowDegradedStart: true,
           onConnectError: (err) => {
             startedDegraded = true;
+            opts.onActiveChange?.(false, false);
             app.log.warn({ err }, "origin cache LISTEN unavailable at startup; starting paused while reconnecting");
           },
           onConnect: () => {
@@ -460,6 +478,7 @@ export function attachOriginCache(app: FastifyInstance, opts: OriginCacheOptions
             everConnected = true;
             startedDegraded = false;
             cacheActive = true;
+            opts.onActiveChange?.(true, reconnected);
             if (reconnected) {
               store.invalidate("all", { preserve: isFailOpenReadPath });
               dispatchLocalCacheInvalidation("all");
@@ -467,6 +486,7 @@ export function attachOriginCache(app: FastifyInstance, opts: OriginCacheOptions
           },
           onDisconnect: () => {
             cacheActive = false;
+            opts.onActiveChange?.(false, false);
             store.invalidate("all", { preserve: isFailOpenReadPath });
             dispatchLocalCacheInvalidation("all");
           },

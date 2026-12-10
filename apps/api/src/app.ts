@@ -15,6 +15,7 @@ import { registerMedia } from "./routes/media.ts";
 import { registerFeeds } from "./routes/feeds.ts";
 import { registerStatic } from "./routes/static.ts";
 import { registerMcp } from "./routes/mcp.ts";
+import { attachL0Snapshots, isInternalL0Warmup, type L0SnapshotsOptions } from "./http/l0-snapshots.ts";
 import { attachOriginCache, isInternalPrefresh, type OriginCacheOptions } from "./http/origin-cache.ts";
 import { sendProblem } from "./http/respond.ts";
 import { createWebSsrHandler, type WebSsrOptions } from "./http/web.ts";
@@ -31,7 +32,7 @@ class RequestLogs extends LogController {
   }
 }
 
-export async function buildApp(options: { originCache?: boolean | OriginCacheOptions; web?: boolean | WebSsrOptions } = {}): Promise<FastifyInstance> {
+export async function buildApp(options: { originCache?: boolean | OriginCacheOptions; l0Snapshots?: boolean | L0SnapshotsOptions; web?: boolean | WebSsrOptions } = {}): Promise<FastifyInstance> {
   const logs = new RequestLogs();
   const skipAnalytics = new WeakSet<IncomingMessage>();
   const app = Fastify({
@@ -76,7 +77,7 @@ export async function buildApp(options: { originCache?: boolean | OriginCacheOpt
     if (!logs.failures.has(req.raw) && (reply.statusCode >= 500 || (ms >= 1000 && path !== "/api/mcp" && !path.startsWith("/api/img-proxy")))) {
       req.log.warn({ reqId: req.id, route: req.routeOptions.url, method: req.method, path, status: reply.statusCode, ms }, "request");
     }
-    if (skipAnalytics.has(req.raw) || isInternalPrefresh(req)) return;
+    if (skipAnalytics.has(req.raw) || isInternalPrefresh(req) || isInternalL0Warmup(req)) return;
     for (const m of serverModules()) {
       try {
         m.on?.requestAnswered?.(req, reply, path);
@@ -123,8 +124,26 @@ export async function buildApp(options: { originCache?: boolean | OriginCacheOpt
   registerMcp(app);
   for (const m of serverModules()) m.http?.(app);
   registerV1Fallbacks(app);
-  if (options.originCache) {
-    attachOriginCache(app, options.originCache === true ? {} : options.originCache);
+  const cacheOpts = options.originCache ? (options.originCache === true ? {} : options.originCache) : null;
+  const waitsForDbListen = Boolean(cacheOpts && cacheOpts.listenDb !== false);
+  const l0 = options.l0Snapshots
+    ? attachL0Snapshots(app, {
+      ...(waitsForDbListen ? { initialDbAvailable: false, warmup: false } : {}),
+      ...(options.l0Snapshots === true ? {} : options.l0Snapshots),
+    })
+    : null;
+  if (cacheOpts) {
+    attachOriginCache(app, {
+      ...cacheOpts,
+      onInvalidate: (scope) => {
+        cacheOpts.onInvalidate?.(scope);
+        l0?.invalidate(scope);
+      },
+      onActiveChange: (active, reconnected) => {
+        cacheOpts.onActiveChange?.(active, reconnected);
+        l0?.setDbAvailable(active, active && (reconnected || waitsForDbListen));
+      },
+    });
   }
 
   const webHandler = options.web

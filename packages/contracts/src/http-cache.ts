@@ -1,6 +1,7 @@
 // Pure HTTP origin-cache helpers shared by apps/api and apps/web: Accept-Encoding selection,
 // remaining-TTL rewriting (so origin caching never restarts an edge or browser lifetime), and
 // scope-based invalidation matching.
+import { PUBLIC_API_CATEGORY_KEYS } from "./taxonomy.ts";
 
 export type PrecompressedEncoding = "br" | "gzip";
 
@@ -269,4 +270,52 @@ const FAIL_OPEN_READ_PATH = /^\/(?:en\/)?leaderboard(?:\/|\.data|$)/;
  */
 export function isFailOpenReadPath(pathname: string): boolean {
   return FAIL_OPEN_READ_PATH.test(canonicalCachePath(pathname));
+}
+
+export type L0SnapshotKind = "page" | "md" | "rss" | "sitemap" | "v1";
+
+/** Canonical queryless public route eligible for L0 pre-compressed disk snapshots. */
+export interface L0SnapshotRoute {
+  /** Exact canonical queryless pathname (e.g. "/", "/free-tokens.md", "/api/v1/items"). */
+  path: string;
+  /** Fixed relative path under `<AIHOT_DATA_DIR>/snapshots/slot-<port>/` (never derived from untrusted `$uri`). */
+  file: string;
+  kind: L0SnapshotKind;
+}
+
+/** Core engine canonical routes materialized into L0 disk snapshots (module routes append via ServerModule.l0Routes). */
+export function engineL0Routes(hasEnglish: boolean): L0SnapshotRoute[] {
+  const rss = (prefix: "" | "/en", slugPrefix: "" | "en-"): L0SnapshotRoute[] => [
+    { path: `${prefix}/feed.xml`, file: `xml/${slugPrefix}feed.xml`, kind: "rss" },
+    { path: `${prefix}/feed/full.xml`, file: `xml/${slugPrefix}feed-full.xml`, kind: "rss" },
+    { path: `${prefix}/feed/all.xml`, file: `xml/${slugPrefix}feed-all.xml`, kind: "rss" },
+    { path: `${prefix}/feed/daily.xml`, file: `xml/${slugPrefix}feed-daily.xml`, kind: "rss" },
+    { path: `${prefix}/feed/weekly.xml`, file: `xml/${slugPrefix}feed-weekly.xml`, kind: "rss" },
+    { path: `${prefix}/feed/monthly.xml`, file: `xml/${slugPrefix}feed-monthly.xml`, kind: "rss" },
+    ...PUBLIC_API_CATEGORY_KEYS.flatMap((cat): L0SnapshotRoute[] => [
+      { path: `${prefix}/feed/category/${cat}.xml`, file: `xml/${slugPrefix}feed-cat-${cat}.xml`, kind: "rss" },
+      { path: `${prefix}/feed/full/category/${cat}.xml`, file: `xml/${slugPrefix}feed-full-cat-${cat}.xml`, kind: "rss" },
+    ]),
+  ];
+  const routes: L0SnapshotRoute[] = [
+    { path: "/", file: "pages/index.html", kind: "page" },
+    { path: "/hot", file: "pages/hot.html", kind: "page" },
+    { path: "/all", file: "pages/all.html", kind: "page" },
+    { path: "/daily", file: "pages/daily.html", kind: "page" },
+    ...rss("", ""),
+    { path: "/sitemap.xml", file: "xml/sitemap.xml", kind: "sitemap" },
+    { path: "/api/v1/items", file: "v1/items.json", kind: "v1" },
+    { path: "/api/v1/hot-topics", file: "v1/hot-topics.json", kind: "v1" },
+    { path: "/api/v1/dailies", file: "v1/dailies.json", kind: "v1" },
+  ];
+  if (hasEnglish) {
+    routes.push(
+      { path: "/en", file: "pages/en.html", kind: "page" },
+      { path: "/en/hot", file: "pages/en-hot.html", kind: "page" },
+      { path: "/en/all", file: "pages/en-all.html", kind: "page" },
+      { path: "/en/daily", file: "pages/en-daily.html", kind: "page" },
+      ...rss("/en", "en-"),
+    );
+  }
+  return routes;
 }

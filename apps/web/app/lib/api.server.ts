@@ -1,58 +1,35 @@
-// Server-side HTTP client for route loaders, and the cache lifetimes routes give their pages. The web
-// process never touches the database; SSR reads the api over loopback with keep-alive, one or two
-// requests per page.
+// Server-side data client for route loaders, and the cache lifetimes routes give their pages.
+// In the merged server (apps/api), loaders dispatch in-process with zero TCP loopback; in Vite dev
+// or isolated web tests, they fall back to HTTP against API_BASE_URL.
 import { createContext, data, redirect, type HeadersArgs } from "react-router";
 import { isbot } from "isbot";
 import { logError } from "./errors.server.ts";
 
-/** Where the api listens (API_BASE_URL, set by the deployment); development uses the default. */
+/** Where the api listens in Vite dev or isolated tests; merged production dispatches in-process. */
 export const API_BASE_URL = process.env.API_BASE_URL || "http://127.0.0.1:3001";
-const fallback = process.env.API_FALLBACK_URL?.trim();
-export const API_UPSTREAMS: readonly string[] = fallback && fallback !== API_BASE_URL ? [API_BASE_URL, fallback] : [API_BASE_URL];
-const unhealthyUntil = new Map<string, number>();
 
-export function markApiUnhealthy(url: string) {
-  unhealthyUntil.set(url, Date.now() + 5_000);
-}
+export type ApiTransport = (path: string, init: RequestInit & { timeoutMs: number }) => Promise<Response>;
+let localApiTransport: ApiTransport | null = null;
 
-export function orderedApiUpstreams(now = Date.now()): readonly string[] {
-  const cooling = (url: string) => Number((unhealthyUntil.get(url) ?? 0) > now);
-  return API_UPSTREAMS.toSorted((a, b) => cooling(a) - cooling(b));
-}
-
-export function preferredApiBaseUrl(): string {
-  return orderedApiUpstreams()[0]!;
-}
-
-/** A write is safe to send elsewhere only if every attempted connection was refused. */
-export function isConnectRefused(error: unknown): boolean {
-  if (!error || typeof error !== "object") return false;
-  if ("errors" in error && Array.isArray(error.errors)) return error.errors.length > 0 && error.errors.every(isConnectRefused);
-  if ("cause" in error && error.cause) return isConnectRefused(error.cause);
-  return "code" in error && error.code === "ECONNREFUSED";
+/** Installs an in-process read/auth dispatcher owned by the host server (apps/api/src/http/web.ts). */
+export function setLocalApiTransport(transport: ApiTransport | null): void {
+  localApiTransport = transport;
 }
 
 export async function fetchApi(path: string, { timeoutMs, signal, ...init }: RequestInit & { timeoutMs: number }): Promise<Response> {
-  const method = init.method?.toUpperCase() ?? "GET";
-  const upstreams = method === "GET" || method === "HEAD" ? orderedApiUpstreams() : [preferredApiBaseUrl()];
-  let lastError: unknown;
-  for (const url of upstreams) {
+  signal?.throwIfAborted();
+  if (localApiTransport) {
+    const response = await localApiTransport(path, { ...init, signal, timeoutMs });
     signal?.throwIfAborted();
-    const timeout = AbortSignal.timeout(timeoutMs);
-    try {
-      const response = await fetch(url + path, { ...init, signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
-      signal?.throwIfAborted();
-      return response;
-    } catch (error) {
-      signal?.throwIfAborted();
-      markApiUnhealthy(url);
-      lastError = error;
-    }
+    return response;
   }
-  throw lastError;
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const response = await fetch(API_BASE_URL + path, { ...init, signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
+  signal?.throwIfAborted();
+  return response;
 }
 
-/** Set only by the root loader for a page a module counts. Static files, unmatched routes and proxy answers never set it. */
+/** Set only by the root loader for a matched page. Static files and unmatched routes never set it. */
 export const documentRead = createContext<Record<string, string> | null>(null);
 
 /** Document requests and React Router's data requests identify the same page. */

@@ -1,7 +1,7 @@
 import Fastify, { LogController, type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import { randomUUID } from "node:crypto";
 import type { IncomingMessage } from "node:http";
-import { OAUTH_PROBE_PATHS, resolveRedirect } from "@aihot/contracts/http-policy";
+import { isApiOwned, OAUTH_PROBE_PATHS, resolveRedirect } from "@aihot/contracts/http-policy";
 import { sql } from "@aihot/backend/db";
 import { errorSignature, logError } from "@aihot/backend/lib/log-error";
 import { notifyServerError, serverModules } from "@aihot/backend/modules";
@@ -15,26 +15,11 @@ import { registerMedia } from "./routes/media.ts";
 import { registerFeeds } from "./routes/feeds.ts";
 import { registerStatic } from "./routes/static.ts";
 import { registerMcp } from "./routes/mcp.ts";
-import { attachOriginCache, isInternalPrefresh, isLoopbackDirect, type OriginCacheOptions } from "./http/origin-cache.ts";
+import { attachOriginCache, isInternalPrefresh, type OriginCacheOptions } from "./http/origin-cache.ts";
 import { sendProblem } from "./http/respond.ts";
+import { createWebSsrHandler, type WebSsrOptions } from "./http/web.ts";
 
 const oauthProbes = new Set(OAUTH_PROBE_PATHS);
-const BOT_READS_PATH = "/api/internal/bot-reads";
-
-interface BotRead {
-  headers: Record<string, string>;
-  status: number;
-  count: number;
-}
-
-function validBotRead(item: unknown): item is BotRead {
-  if (!item || typeof item !== "object") return false;
-  const { headers, status, count } = item as Partial<BotRead>;
-  return typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599
-    && typeof count === "number" && Number.isInteger(count) && count >= 1 && count <= 100_000
-    && !!headers && typeof headers === "object" && !Array.isArray(headers)
-    && Object.values(headers).every((value) => typeof value === "string");
-}
 
 /** Quiet ordinary access logs, while keeping errors that happen after the route has returned. */
 class RequestLogs extends LogController {
@@ -46,8 +31,9 @@ class RequestLogs extends LogController {
   }
 }
 
-export async function buildApp(options: { originCache?: boolean | OriginCacheOptions } = {}): Promise<FastifyInstance> {
+export async function buildApp(options: { originCache?: boolean | OriginCacheOptions; web?: boolean | WebSsrOptions } = {}): Promise<FastifyInstance> {
   const logs = new RequestLogs();
+  const skipAnalytics = new WeakSet<IncomingMessage>();
   const app = Fastify({
     // Access logs never record query strings (tokens).
     logger: {
@@ -90,7 +76,7 @@ export async function buildApp(options: { originCache?: boolean | OriginCacheOpt
     if (!logs.failures.has(req.raw) && (reply.statusCode >= 500 || (ms >= 1000 && path !== "/api/mcp" && !path.startsWith("/api/img-proxy")))) {
       req.log.warn({ reqId: req.id, route: req.routeOptions.url, method: req.method, path, status: reply.statusCode, ms }, "request");
     }
-    if (path === BOT_READS_PATH || isInternalPrefresh(req)) return;
+    if (skipAnalytics.has(req.raw) || isInternalPrefresh(req)) return;
     for (const m of serverModules()) {
       try {
         m.on?.requestAnswered?.(req, reply, path);
@@ -100,7 +86,7 @@ export async function buildApp(options: { originCache?: boolean | OriginCacheOpt
     }
   });
 
-  // Central redirect table (shared with the web server).
+  // Central redirect table (shared across API and embedded Web SSR).
   app.addHook("onRequest", async (req, reply) => {
     const raw = req.raw.url ?? "/";
     const qi = raw.indexOf("?");
@@ -111,7 +97,9 @@ export async function buildApp(options: { originCache?: boolean | OriginCacheOpt
     }
     const decision = resolveRedirect(pathname, search);
     if (decision) {
+      if (!isApiOwned(pathname)) skipAnalytics.add(req.raw);
       for (const [k, v] of Object.entries(decision.headers)) reply.header(k, v);
+      if (pathname.endsWith(".data")) reply.header("X-Robots-Tag", "noindex");
       if (decision.location) return reply.code(decision.status).header("Location", decision.location).send();
       return reply.code(decision.status).type("text/plain; charset=utf-8").send(decision.status === 410 ? "Gone" : "Not found");
     }
@@ -121,28 +109,6 @@ export async function buildApp(options: { originCache?: boolean | OriginCacheOpt
     const started = performance.now();
     await sql`SELECT 1`;
     return reply.header("Cache-Control", "no-store").send({ ok: true, db: "ok", ms: Math.round(performance.now() - started), release: process.env.AIHOT_RELEASE ?? "dev" });
-  });
-
-  app.post<{ Body: { items?: unknown } }>(BOT_READS_PATH, {
-    onRequest: async (req, reply) => {
-      reply.header("Cache-Control", "no-store");
-      if (!isLoopbackDirect(req)) return reply.code(404).send();
-    },
-  }, async (req, reply) => {
-    const items = req.body?.items;
-    if (!Array.isArray(items) || items.length > 500 || !items.every(validBotRead)) return reply.code(400).send();
-    const answered = serverModules().flatMap((m) => m.on?.requestAnswered ? [m.on.requestAnswered] : []);
-    const result = { statusCode: 200 } as FastifyReply;
-    for (const item of items) {
-      const read = {
-        method: "GET", socket: { remoteAddress: "127.0.0.1" },
-        headers: { "user-agent": "node", "x-aihot-ssr": "1", ...item.headers, "x-aihot-ssr-status": String(item.status) },
-      } as unknown as FastifyRequest;
-      for (const hook of answered) {
-        for (let i = 0; i < item.count; i++) hook(read, result, "/api/site/meta");
-      }
-    }
-    return reply.code(204).send();
   });
 
   registerSite(app);
@@ -161,10 +127,21 @@ export async function buildApp(options: { originCache?: boolean | OriginCacheOpt
     attachOriginCache(app, options.originCache === true ? {} : options.originCache);
   }
 
+  const webHandler = options.web
+    ? await createWebSsrHandler(app, {
+      ...(options.web === true ? {} : options.web),
+      onSkipAnalytics: (raw) => {
+        skipAnalytics.add(raw);
+        if (options.web && options.web !== true) options.web.onSkipAnalytics?.(raw);
+      },
+    })
+    : null;
+
   app.setNotFoundHandler((req, reply) => {
     if ((req.raw.url ?? "").startsWith("/api/")) {
       return sendProblem(req, reply, { status: 404, code: "not_found", detail: "No such endpoint." });
     }
+    if (webHandler) return webHandler(req, reply);
     return reply.code(404).type("text/plain; charset=utf-8").header("Cache-Control", "public, max-age=60").send("Not found");
   });
 

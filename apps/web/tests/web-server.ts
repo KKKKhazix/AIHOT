@@ -1,14 +1,21 @@
-// Runs the production web server (apps/web/server.ts, after `npm run build -w @aihot/web`) in front of
-// a synthetic api, for tests that read pages over HTTP or in a browser; and that api with its reports.
+// Runs the merged Fastify + React Router SSR handler (apps/api/src/http/web.ts, after `npm run build -w @aihot/web`)
+// in front of a synthetic api, for tests that read pages over HTTP or in a browser; and provides an in-process
+// merged Fastify builder for unit tests of caching and bot-read accounting.
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { createInterface } from "node:readline";
+import { createServer, request as httpRequest, type IncomingHttpHeaders, type IncomingMessage, type OutgoingHttpHeaders, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import Fastify, { type FastifyInstance } from "fastify";
 import type { Page } from "@playwright/test";
 import type { DataRouter } from "react-router";
+import { isApiOwned, OAUTH_PROBE_PATHS, resolveRedirect } from "@aihot/contracts/http-policy";
 import type { FeedItemSummary, SiteItemDetail } from "@aihot/contracts/site";
+import { serverModules } from "@aihot/backend/modules";
+import { attachOriginCache, isInternalPrefresh, type OriginCacheHandle, type OriginCacheOptions } from "../../api/src/http/origin-cache.ts";
+import { createWebSsrHandler, type WebSsrOptions } from "../../api/src/http/web.ts";
 
 /** When the synthetic reports were published. */
 export const FIXTURE_AT = "2026-10-04T08:00:00.000Z";
@@ -41,17 +48,107 @@ export function itemDetail(fields: Partial<SiteItemDetail> & Pick<SiteItemDetail
 export function fakeApi(route: (url: URL, res: ServerResponse, req: IncomingMessage) => unknown = () => undefined): Server {
   return createServer(async (req, res) => {
     const url = new URL(req.url!, `http://${req.headers.host}`);
-    if (url.pathname === "/api/internal/cache-events") { res.statusCode = 404; return res.end(); }
     res.setHeader("Content-Type", "application/json");
     const body = await route(url, res, req);
     if (res.writableEnded) return;
     if (body !== undefined) return res.end(JSON.stringify(body));
     if (url.pathname === "/api/site/meta") return res.end(JSON.stringify({ changelogVersion: "fixture" }));
-    if (url.pathname === "/api/site/track" || url.pathname === "/api/internal/bot-reads") { res.statusCode = 204; return res.end(); }
+    if (url.pathname === "/api/site/track") { res.statusCode = 204; return res.end(); }
     if (url.pathname === "/api/health") return res.end("{}");
     res.statusCode = 404;
     res.end(JSON.stringify({ code: "not_found" }));
   });
+}
+
+const HOP_BY_HOP = ["connection", "keep-alive", "proxy-connection", "te", "transfer-encoding", "upgrade"];
+function endToEnd(headers: IncomingHttpHeaders): IncomingHttpHeaders {
+  const drop = new Set([...HOP_BY_HOP, ...String(headers.connection ?? "").toLowerCase().split(",").map((name) => name.trim())]);
+  return Object.fromEntries(Object.entries(headers).filter(([name]) => !drop.has(name)));
+}
+
+function forwardApi(req: IncomingMessage, res: ServerResponse, baseUrl: string, trustProxy: boolean): void {
+  const forwarded = String(req.headers["x-forwarded-for"] ?? "").split(",").map((v) => v.trim()).filter(Boolean);
+  const client = trustProxy && forwarded.length ? forwarded[forwarded.length - 1]! : (req.socket.remoteAddress ?? "");
+  const headers: OutgoingHttpHeaders = { ...endToEnd(req.headers), "x-forwarded-for": client, "x-real-ip": client };
+  if (req.headers["transfer-encoding"] && req.headers["content-length"] === undefined) headers["transfer-encoding"] = "chunked";
+  const url = new URL(baseUrl);
+  const upstream = httpRequest({ hostname: url.hostname, port: url.port, path: req.url, method: req.method, headers }, (up) => {
+    res.writeHead(up.statusCode ?? 502, endToEnd(up.headers));
+    up.on("error", () => res.destroy());
+    up.pipe(res);
+  });
+  upstream.on("error", () => {
+    if (res.headersSent) res.destroy();
+    else { res.statusCode = 502; res.end("api unavailable"); }
+  });
+  req.pipe(upstream);
+}
+
+const oauthProbes = new Set(OAUTH_PROBE_PATHS);
+
+/** Builds an in-process Fastify server mounting redirects, optional originCache, and real Web SSR. */
+export async function createMergedTestApp(options: {
+  originCache?: boolean | OriginCacheOptions;
+  apiBaseUrl?: string;
+  trustProxy?: boolean;
+  web?: WebSsrOptions;
+} = {}): Promise<{ app: FastifyInstance; originCache: OriginCacheHandle | null }> {
+  const skipAnalytics = new WeakSet<IncomingMessage>();
+  const app = Fastify({
+    logger: false,
+    trustProxy: options.trustProxy ?? false,
+    genReqId: (req) => {
+      const incoming = req.headers["x-request-id"];
+      return typeof incoming === "string" && /^[A-Za-z0-9._-]{8,64}$/.test(incoming) ? incoming : randomUUID();
+    },
+    routerOptions: { ignoreTrailingSlash: false, maxParamLength: 300 },
+  });
+
+  app.addHook("onResponse", async (req, reply) => {
+    const pathname = (req.raw.url ?? "").split("?")[0] ?? "/";
+    if (skipAnalytics.has(req.raw) || isInternalPrefresh(req)) return;
+    for (const m of serverModules()) {
+      m.on?.requestAnswered?.(req, reply, pathname);
+    }
+  });
+
+  app.addHook("onRequest", async (req, reply) => {
+    const raw = req.raw.url ?? "/";
+    const qi = raw.indexOf("?");
+    const pathname = qi >= 0 ? raw.slice(0, qi) : raw;
+    const search = qi >= 0 ? raw.slice(qi) : "";
+    if (oauthProbes.has(pathname)) {
+      return reply.code(404).header("Cache-Control", "public, max-age=3600").type("application/json").send('{"error":"not_found"}');
+    }
+    const decision = resolveRedirect(pathname, search);
+    if (decision) {
+      if (!isApiOwned(pathname)) skipAnalytics.add(req.raw);
+      for (const [k, v] of Object.entries(decision.headers)) reply.header(k, v);
+      if (pathname.endsWith(".data")) reply.header("X-Robots-Tag", "noindex");
+      if (decision.location) return reply.code(decision.status).header("Location", decision.location).send();
+      return reply.code(decision.status).type("text/plain; charset=utf-8").send(decision.status === 410 ? "Gone" : "Not found");
+    }
+    if (options.apiBaseUrl && isApiOwned(pathname)) {
+      reply.hijack();
+      forwardApi(req.raw, reply.raw, options.apiBaseUrl, options.trustProxy ?? false);
+      return reply;
+    }
+  });
+
+  const originCache = options.originCache
+    ? attachOriginCache(app, options.originCache === true ? { listenDb: false } : { listenDb: false, ...options.originCache })
+    : null;
+
+  const webHandler = await createWebSsrHandler(app, {
+    apiTransport: options.web?.apiTransport !== undefined ? options.web.apiTransport : null,
+    onSkipAnalytics: (raw) => {
+      skipAnalytics.add(raw);
+      options.web?.onSkipAnalytics?.(raw);
+    },
+  });
+
+  app.setNotFoundHandler((req, reply) => webHandler(req, reply));
+  return { app, originCache };
 }
 
 export interface WebServer {
@@ -63,13 +160,19 @@ export interface WebServer {
   stop: () => Promise<void>;
 }
 
-/** Starts `api` and a web server that reads it. `env` adds to or overrides the web server's environment. */
+/** Starts `api` and a merged Fastify+SSR child process that reads it. */
 export async function startWebServer(api: Server, env: NodeJS.ProcessEnv = {}): Promise<WebServer> {
   api.listen(0, "127.0.0.1");
   await once(api, "listening");
   let logs = "";
-  const web = spawn(process.execPath, [fileURLToPath(new URL("../server.ts", import.meta.url))], {
-    env: { ...process.env, WEB_PORT: "0", SITE_URL: "http://127.0.0.1:0", TRUST_PROXY: "false", API_BASE_URL: `http://127.0.0.1:${(api.address() as AddressInfo).port}`, ...env },
+  const web = spawn(process.execPath, [fileURLToPath(import.meta.url)], {
+    env: {
+      ...process.env,
+      API_PORT: "0",
+      SITE_URL: "http://127.0.0.1:0",
+      API_BASE_URL: `http://127.0.0.1:${(api.address() as AddressInfo).port}`,
+      ...env,
+    },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let stopping: Promise<void> | undefined;
@@ -103,12 +206,35 @@ export async function startWebServer(api: Server, env: NodeJS.ProcessEnv = {}): 
 }
 
 /**
- * Opens `url` for a test that acts on the page; reading the server's HTML needs only `goto`. `goto` resolves
- * at the load event, but the client entry is imported after it and can run later: a press before hydration
- * reaches no handler, and going offline before then leaves the page without its client data. The router is
- * initialized once hydration has run each route's client loader on the HTML's own result.
+ * Opens `url` for a test that acts on the page; reading the server's HTML needs only `goto`.
  */
 export async function visit(page: Page, url: string): Promise<void> {
   await page.goto(url);
   await page.waitForFunction(() => (globalThis as { __reactRouterDataRouter?: DataRouter }).__reactRouterDataRouter?.state.initialized);
+}
+
+if (import.meta.main) {
+  const { app } = await createMergedTestApp({
+    apiBaseUrl: process.env.API_BASE_URL || "http://127.0.0.1:3001",
+    trustProxy: false,
+    originCache: process.env.WEB_TEST_ORIGIN_CACHE === "true",
+  });
+  const address = await app.listen({ port: Number(process.env.API_PORT || 0), host: "127.0.0.1" });
+  const port = Number(new URL(address).port);
+  if (process.env.SITE_URL) {
+    const site = new URL(process.env.SITE_URL);
+    if (site.port === "0") { site.port = String(port); process.env.SITE_URL = site.origin; }
+  }
+  console.log(JSON.stringify({ level: "info", msg: "web started", port, pid: process.pid }));
+
+  let stopping = false;
+  const shutdown = async () => {
+    if (stopping) return;
+    stopping = true;
+    setTimeout(() => process.exit(1), 10_000).unref();
+    await app.close();
+    process.exit(0);
+  };
+  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", shutdown);
 }

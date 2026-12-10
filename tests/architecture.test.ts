@@ -90,11 +90,18 @@ test("workspace package.json dependencies form a cycle-free DAG and contracts st
   assert.deepEqual(cycles, [], `workspace package.json 存在循环依赖环：\n${cycles.join("\n")}`);
 });
 
-test("the web reaches the backend only over HTTP", () => {
+test("web routes stay isolated from backend internals and the in-process SSR bridge never reaches DB or paid providers", () => {
   const server = /^(?:packages\/backend\/|apps\/(?:api|worker)\/|modules\/[^/]+\/(?:backend\/|api\/|server(?:\.|$))|site\/modules\/server(?:\.|$))/;
-  const found = violations([...sources("apps/web"), ...moduleWeb()], (file, spec) =>
+  const webViolations = violations([...sources("apps/web/app"), ...moduleWeb()], (file, spec) =>
     spec === "postgres" || spec === "pg-boss" || server.test(workspaceImportPath(file, spec) ?? ""));
-  assert.deepEqual(found, [], "网页通过 HTTP 读取服务端数据；共享的类型和数据定义放在契约中");
+  assert.deepEqual(webViolations, [], "网页只能通过统一只读请求层获取数据，不得直接引入服务端实现或数据库；共享定义放在契约中");
+
+  const bridgeForbidden = /^(?:packages\/backend\/src\/(?:db\.ts|providers\/|admin\/|jobs\/|editorial\/|events\/|sources\/|notify\/)|apps\/worker\/|modules\/[^/]+\/(?:backend\/|api\/|server(?:\.|$)))/;
+  const bridgeViolations = violations(
+    sources("apps/api/src/http").filter(({ file }) => file === "apps/api/src/http/web.ts"),
+    (file, spec) => spec === "postgres" || spec === "pg-boss" || bridgeForbidden.test(workspaceImportPath(file, spec) ?? ""),
+  );
+  assert.deepEqual(bridgeViolations, [], "apps/api/src/http/web.ts 只负责进程内分发只读请求与渲染页面，不得直接引入数据库、写模块或付费 provider");
 });
 
 test("packages never import the apps, contracts stay pure, and nothing below the admin imports it", () => {
@@ -261,7 +268,7 @@ const PRODUCTION = ["packages/backend/src", "packages/contracts/src", "apps/api/
 const modules = (kind?: RegExp) => (existsSync(path.join(ROOT, "modules")) ? sources("modules", kind).filter(({ file }) => !/\/(tests|scripts)\//.test(file)) : []);
 /** The modules' pages: each one's web.tsx and web/ folder. */
 const moduleWeb = (kind?: RegExp) => modules(kind).filter(({ file }) => /^modules\/[^/]+\/web(?:\.|\/)/.test(file));
-const production = () => [...PRODUCTION.flatMap((dir) => sources(dir)), { file: "apps/web/server.ts", text: readFileSync(path.join(ROOT, "apps/web/server.ts"), "utf8") }, ...modules()];
+const production = () => [...PRODUCTION.flatMap((dir) => sources(dir)), ...modules()];
 const words = (text: string) => new Set(text.match(/[A-Za-z_][A-Za-z0-9_]*/g));
 
 test("article identifiers use the same format at every entry point", () => {
@@ -622,6 +629,7 @@ test("public read code never transitively imports paid providers", () => {
   const publicEntries = [
     ...sourceFiles(`${BACKEND}/publication/**/*.ts`),
     ...["v1.ts", "agent.ts", "feeds.ts", "mcp.ts", "static.ts", "media.ts"].map((f) => `apps/api/src/routes/${f}`),
+    "apps/api/src/http/web.ts",
     ...sourceFiles("apps/web/app/**/*.{ts,tsx}"),
   ].filter((f) => graph.has(f));
   const found: string[] = [];

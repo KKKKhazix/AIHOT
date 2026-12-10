@@ -6,40 +6,28 @@ import { isPrivatePage } from "@aihot/contracts/http-policy";
 import { translator } from "@aihot/contracts/i18n";
 import { renderToStaticMarkup, renderToPipeableStream, type RenderToPipeableStreamOptions } from "react-dom/server";
 import { isbot } from "isbot";
-import { enqueueDocumentRead } from "./lib/bot-reads.server.ts";
-import { randomUUID } from "node:crypto";
-import { documentRead } from "./lib/api.server.ts";
+import { documentRead, setLocalApiTransport } from "./lib/api.server.ts";
 import { handleError } from "./lib/errors.server.ts";
-import { webModules } from "./site-modules.ts";
 
-export { flushDocumentReads } from "./lib/bot-reads.server.ts";
-// The HTTP proxy shares the built loaders' upstream cooldowns, including for non-replayable writes.
-export { proxyToApi } from "./lib/api-proxy.server.ts";
-const PREFRESH_TOKEN = randomUUID();
-export function prefreshRequest(url: string, signal: AbortSignal) {
-  return new Request(url, { signal, headers: { "accept-encoding": "identity", "x-aihot-internal-prefresh": PREFRESH_TOKEN } });
+export { setLocalApiTransport };
+
+/** Per-request tracker: marks requests whose root loader ran (matched page, not an unmatched 404). */
+const matchedRequestIds = new Set<string>();
+
+export function takeMatchedDocument(matchId: string): boolean {
+  return matchedRequestIds.delete(matchId);
 }
 
-/** Reports a bot document read on SSR cache hits using the same module hooks as root.tsx. */
-export function reportDocumentRead(pathname: string, userAgent: string | undefined, statusCode: number): void {
-  if (!userAgent) return;
-  const synthetic = { url: `http://web.local${pathname}`, headers: { get: (name: string) => name.toLowerCase() === "user-agent" ? userAgent : null } } as Request;
-  let headers: Record<string, string> | undefined;
-  for (const m of webModules()) {
-    const h = m.root?.documentHeaders?.(synthetic);
-    if (h) headers = { ...headers, ...h };
-  }
-  if (headers) enqueueDocumentRead(headers, statusCode);
-}
-
-/** Count just the page reads the root loader marked, with the final wire status (including .data redirects). */
+/** Record whether this request matched an actual page route (root loader ran). */
 export const instrumentations: ServerInstrumentation[] = [{
   handler(handler) {
     handler.instrument({
       async request(handle, { context, request }) {
-        const result = await handle();
-        const headers = context?.get(documentRead);
-        if (headers && request.headers.get("x-aihot-internal-prefresh") !== PREFRESH_TOKEN) enqueueDocumentRead(headers, result.statusCode);
+        await handle();
+        if (context?.get(documentRead) !== null) {
+          const matchId = request.headers.get("x-aihot-match-id");
+          if (matchId) matchedRequestIds.add(matchId);
+        }
       },
     });
   },

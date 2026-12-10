@@ -1,13 +1,15 @@
 import { mkdir, readdir, rename } from "node:fs/promises";
+import { request as httpRequest } from "node:http";
 import path from "node:path";
 import { reactRouter } from "@react-router/dev/vite";
 import tailwindcss from "@tailwindcss/vite";
 import { defineConfig, type Plugin } from "vite";
 import { isApiOwned, resolveRedirect } from "@aihot/contracts/http-policy";
 import { DEPLOYMENT } from "@aihot/site";
-import { proxyToApi } from "./app/lib/api-proxy.server.ts";
 
-/** Development stand-in for the production web server: the shared redirect table and api-owned path routing. */
+const DEV_API_BASE = new URL(process.env.API_BASE_URL || "http://127.0.0.1:3001");
+
+/** Development stand-in for the merged server: shared redirects and api-owned path forwarding. */
 function devEdge(): Plugin {
   return {
     name: "aihot-dev-edge",
@@ -26,9 +28,25 @@ function devEdge(): Plugin {
           return res.end();
         }
         if (!isApiOwned(pathname)) return next();
+        const headers = { ...req.headers };
         // The api sees the Host it gets in production.
-        if (DEPLOYMENT.originHost) req.headers.host = DEPLOYMENT.originHost;
-        proxyToApi(req, res);
+        if (DEPLOYMENT.originHost) headers.host = DEPLOYMENT.originHost;
+        const upstream = httpRequest(
+          { hostname: DEV_API_BASE.hostname, port: DEV_API_BASE.port, path: req.url, method: req.method, headers, timeout: 60_000 },
+          (up) => {
+            res.writeHead(up.statusCode ?? 502, up.headers);
+            up.on("error", () => res.destroy());
+            up.pipe(res);
+          },
+        );
+        upstream.on("timeout", () => upstream.destroy(new Error("api proxy timeout")));
+        upstream.on("error", () => {
+          if (res.headersSent) res.destroy();
+          else { res.statusCode = 502; res.end("api unavailable"); }
+        });
+        res.once("close", () => { if (!res.writableEnded) upstream.destroy(); });
+        req.once("aborted", () => upstream.destroy());
+        req.pipe(upstream);
       });
     },
   };

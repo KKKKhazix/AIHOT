@@ -1,90 +1,51 @@
-// Verifies apps/web/server.ts pre-compressed SSR cache, fast 304, singleflight coalescing,
-// SSE-driven instant invalidation, and automatic cache clearing when the SSE stream drops.
+// Verifies unified Fastify origin-cache + embedded Web SSR: pre-compressed Brotli, fast 304,
+// singleflight coalescing, instant in-process invalidation, mid-flight race safety, and pause/resume.
 import assert from "node:assert/strict";
-import { createServer, request as httpRequest, type ServerResponse } from "node:http";
 import { after, before, test } from "node:test";
 import { brotliDecompressSync } from "node:zlib";
 import { pollFor } from "../../../tests/poll.ts";
-import { startWebServer, type WebServer } from "./web-server.ts";
+import { createMergedTestApp } from "./web-server.ts";
 
-let web: WebServer;
-let origin: string;
 let contactQr = "/qr-v1.png";
 let contactHits = 0;
-let sentinelVersion = "before-cache-race";
-let sseConnected = false;
 let contactGate: Promise<void> | null = null;
-const sseClients = new Set<ServerResponse>();
-
-const api = createServer(async (req, res) => {
-  const url = new URL(req.url!, `http://${req.headers.host}`);
-  if (url.pathname === "/api/internal/cache-events") {
-    res.writeHead(200, {
-      "Content-Type": "text/event-stream; charset=utf-8",
-      "Cache-Control": "no-store",
-      Connection: "close",
-    });
-    res.write(": connected\n\nevent: ready\ndata: 1\n\n");
-    sseClients.add(res);
-    sseConnected = true;
-    req.on("close", () => sseClients.delete(res));
-    return;
-  }
-  res.setHeader("Content-Type", "application/json");
-  if (url.pathname === "/api/site/contact") {
-    contactHits++;
-    const wechatQr = contactQr;
-    if (contactGate) await contactGate;
-    return void res.end(JSON.stringify({ wechatQr, feishuQr: "/qr.png" }));
-  }
-  if (url.pathname === "/api/site/changelog") return void res.end(JSON.stringify({ latestVersion: sentinelVersion, releases: [] }));
-  if (url.pathname === "/api/site/meta") return void res.end(JSON.stringify({ changelogVersion: "fixture" }));
-  res.statusCode = 404;
-  res.end(JSON.stringify({ code: "not_found" }));
-});
-
-// Seeing the new version on a warmed page proves the child processed this invalidation.
-async function invalidateAndWait(version: string) {
-  sentinelVersion = version;
-  for (const client of sseClients) client.write("data: all\n\n");
-  await pollFor(async () => (await rawGet("/changelog")).body.includes(version), `web cache observed ${version}`);
-}
-
-function rawGet(path: string, headers: Record<string, string> = {}): Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: Buffer }> {
-  return new Promise((resolve, reject) => {
-    const u = new URL(path, origin);
-    const req = httpRequest({ hostname: u.hostname, port: u.port, path: u.pathname + u.search, method: "GET", headers }, (res) => {
-      const chunks: Buffer[] = [];
-      res.on("data", (c: Buffer) => chunks.push(c));
-      res.on("end", () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks) }));
-    });
-    req.on("error", reject);
-    req.end();
-  });
-}
+let app!: Awaited<ReturnType<typeof createMergedTestApp>>["app"];
+let originCache!: NonNullable<Awaited<ReturnType<typeof createMergedTestApp>>["originCache"]>;
 
 before(async () => {
-  web = await startWebServer(api);
-  origin = web.origin;
-  await pollFor(async () => (sseConnected ? true : undefined), "web SSE connection to api");
-  // Wait until the web process finishes processing `: connected` and activates pre-compressed caching.
-  await pollFor(async () => {
-    const probe = await rawGet("/terms", { "accept-encoding": "br" });
-    return probe.headers["content-encoding"] === "br" ? true : undefined;
-  }, "web SSR cache activated after SSE connect");
+  const created = await createMergedTestApp({
+    originCache: { listenDb: false },
+    web: {
+      apiTransport: async (reqPath) => {
+        const url = new URL(reqPath, "http://api.local");
+        if (url.pathname === "/api/site/contact") {
+          contactHits++;
+          const wechatQr = contactQr;
+          if (contactGate) await contactGate;
+          return Response.json({ wechatQr, feishuQr: "/qr.png" });
+        }
+        if (url.pathname === "/api/site/meta") return Response.json({ changelogVersion: "fixture" });
+        return Response.json({ code: "not_found" }, { status: 404 });
+      },
+    },
+  });
+  app = created.app;
+  originCache = created.originCache!;
 });
 
-after(() => web?.stop());
+after(() => app?.close());
 
-test("SSR cache coalesces concurrent requests, serves pre-compressed br and 304 without upstream calls, and evicts on SSE", async () => {
+test("unified origin cache coalesces SSR misses, serves pre-compressed br and 304 without loader calls, and evicts synchronously", async () => {
   const beforeHits = contactHits;
   const burstGate = Promise.withResolvers<void>();
   contactGate = burstGate.promise;
 
-  // 5 concurrent misses coalesce into 1 upstream contact fetch + 1 SSR render.
-  const burstPromise = Promise.all(Array.from({ length: 5 }, () => rawGet("/about", { "accept-encoding": "br, gzip" })));
+  // 5 concurrent misses coalesce into 1 in-process loader call + 1 SSR render.
+  const burstPromise = Promise.all(
+    Array.from({ length: 5 }, () => app.inject({ method: "GET", url: "/about", headers: { "accept-encoding": "br, gzip" } })),
+  );
   try {
-    await pollFor(() => contactHits > beforeHits, "leader reached contact API");
+    await pollFor(() => contactHits > beforeHits, "leader reached contact loader");
   } finally {
     contactGate = null;
     burstGate.resolve();
@@ -93,91 +54,70 @@ test("SSR cache coalesces concurrent requests, serves pre-compressed br and 304 
   assert.equal(contactHits - beforeHits, 1, "singleflight must render /about once");
 
   for (const res of burst) {
-    assert.equal(res.status, 200);
+    assert.equal(res.statusCode, 200);
     assert.equal(res.headers["content-encoding"], "br");
-    assert.equal(Number(res.headers["content-length"]), res.body.length);
-    const html = brotliDecompressSync(res.body).toString("utf8");
+    assert.equal(Number(res.headers["content-length"]), res.rawPayload.length);
+    const html = brotliDecompressSync(res.rawPayload).toString("utf8");
     assert.match(html, /qr-v1\.png/);
   }
   const etag = String(burst[0]!.headers.etag);
   assert.match(etag, /^W\/"p-[0-9a-f]{16}"$/);
 
-  // Subsequent 200 and 304 requests hit SSR memory cache with 0 upstream API calls.
-  const cached = await rawGet("/about", { "accept-encoding": "br" });
-  assert.equal(cached.status, 200);
+  // Subsequent 200 and 304 requests hit memory cache with 0 loader calls.
+  const cached = await app.inject({ method: "GET", url: "/about", headers: { "accept-encoding": "br" } });
+  assert.equal(cached.statusCode, 200);
   assert.equal(cached.headers["content-encoding"], "br");
   assert.equal(contactHits - beforeHits, 1);
 
-  const notMod = await rawGet("/about", { "accept-encoding": "br", "if-none-match": etag });
-  assert.equal(notMod.status, 304);
-  assert.equal(notMod.body.length, 0);
+  const notMod = await app.inject({ method: "GET", url: "/about", headers: { "accept-encoding": "br", "if-none-match": etag } });
+  assert.equal(notMod.statusCode, 304);
+  assert.equal(notMod.rawPayload.length, 0);
   assert.equal(notMod.headers.etag, etag);
   assert.equal(contactHits - beforeHits, 1);
 
-  // SSE invalidation evicts /about immediately so updated content is visible right away.
+  // In-process invalidation evicts /about immediately.
   contactQr = "/qr-v2.png";
-  for (const client of sseClients) client.write("data: all\n\n");
-  const updated = await pollFor(async () => {
-    const res = await rawGet("/about", { "accept-encoding": "br", "if-none-match": etag });
-    return res.status === 200 ? res : undefined;
-  }, "SSE invalidation refreshed /about");
+  originCache.invalidate("all");
+  const updated = await app.inject({ method: "GET", url: "/about", headers: { "accept-encoding": "br", "if-none-match": etag } });
+  assert.equal(updated.statusCode, 200);
   assert.notEqual(updated.headers.etag, etag);
-  assert.match(brotliDecompressSync(updated.body).toString("utf8"), /qr-v2\.png/);
+  assert.match(brotliDecompressSync(updated.rawPayload).toString("utf8"), /qr-v2\.png/);
   assert.equal(contactHits - beforeHits, 2);
 
   // Mid-flight invalidation: a render racing with invalidation returns private, no-store to the leader,
   // while waiting followers re-render fresh content instead of receiving the pre-invalidation snapshot.
-  assert.ok((await rawGet("/changelog")).body.includes(sentinelVersion));
-  await invalidateAndWait("cold-cache-race");
+  originCache.invalidate("all");
   const hitsBeforeRace = contactHits;
   const raceGate = Promise.withResolvers<void>();
   contactGate = raceGate.promise;
   contactQr = "/qr-v2-stale.png";
-  const leaderPromise = rawGet("/about", { "accept-encoding": "identity" });
-  let followerPromise: ReturnType<typeof rawGet>;
+  const leaderPromise = app.inject({ method: "GET", url: "/about", headers: { "accept-encoding": "identity" } });
+  let followerPromise: Promise<Awaited<ReturnType<typeof app.inject>>>;
   try {
     await pollFor(() => contactHits > hitsBeforeRace, "raced SSR leader started");
-    followerPromise = rawGet("/about", { "accept-encoding": "identity" });
+    followerPromise = app.inject({ method: "GET", url: "/about", headers: { "accept-encoding": "identity" } });
     contactQr = "/qr-v2-fresh.png";
-    await invalidateAndWait("invalidated-cache-race");
+    originCache.invalidate("all");
   } finally {
     contactGate = null;
     raceGate.resolve();
   }
   const [leaderRes, followerRes] = await Promise.all([leaderPromise, followerPromise]);
   assert.equal(leaderRes.headers["cache-control"], "private, no-store");
-  assert.match(leaderRes.body.toString("utf8"), /qr-v2-stale\.png/);
-  assert.match(followerRes.body.toString("utf8"), /qr-v2-fresh\.png/);
+  assert.match(leaderRes.body, /qr-v2-stale\.png/);
+  assert.match(followerRes.body, /qr-v2-fresh\.png/);
 
-  // Upstream PG LISTEN pause event clears and disables SSR cache even while SSE heartbeats keep arriving.
+  // Pausing cache (e.g., PG LISTEN disconnect) clears and disables non-fail-open SSR caching immediately.
   contactQr = "/qr-v3-paused.png";
-  for (const client of sseClients) {
-    client.write("event: paused\ndata: 1\n\n");
-    client.write(": ping\n\n");
-  }
-  const afterPause = await pollFor(async () => {
-    const res = await rawGet("/about", { "accept-encoding": "br" });
-    const body = res.headers["content-encoding"] === "br"
-      ? brotliDecompressSync(res.body).toString("utf8")
-      : res.body.toString("utf8");
-    return body.includes("qr-v3-paused.png") && !res.headers["content-encoding"] ? res : undefined;
-  }, "paused SSE event disabled SSR cache despite heartbeat");
-  assert.equal(afterPause.status, 200);
+  originCache.setActive(false);
+  const afterPause = await app.inject({ method: "GET", url: "/about", headers: { "accept-encoding": "br" } });
+  assert.equal(afterPause.statusCode, 200);
+  assert.equal(afterPause.headers["content-encoding"], undefined);
+  assert.match(afterPause.body, /qr-v3-paused\.png/);
 
-  // Re-activating with `ready` restores pre-compressed caching, and dropping the stream clears again.
-  for (const client of sseClients) client.write("event: ready\ndata: 1\n\n");
-  await pollFor(async () => {
-    const res = await rawGet("/about", { "accept-encoding": "br" });
-    return res.headers["content-encoding"] === "br" ? true : undefined;
-  }, "ready SSE event restored SSR cache");
-
-  contactQr = "/qr-v4.png";
-  for (const client of sseClients) client.end();
-  sseClients.clear();
-  const afterDrop = await pollFor(async () => {
-    const res = await rawGet("/about", { "accept-encoding": "identity" });
-    const body = res.body.toString("utf8");
-    return body.includes("qr-v4.png") ? res : undefined;
-  }, "SSE drop cleared SSR cache");
-  assert.equal(afterDrop.status, 200);
+  // Re-activating restores pre-compressed caching.
+  originCache.setActive(true);
+  const restored = await app.inject({ method: "GET", url: "/about", headers: { "accept-encoding": "br" } });
+  assert.equal(restored.statusCode, 200);
+  assert.equal(restored.headers["content-encoding"], "br");
 });

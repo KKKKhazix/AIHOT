@@ -284,7 +284,7 @@ test("a visitor cannot name its own address to the api without a trusted proxy i
 // The real listener must own its ephemeral port; reserving and releasing one before spawn races
 // another CI process. Canonical URLs still have to identify the listener's actual address.
 test("a web server assigned port zero serves its own canonical address", async () => {
-  const ephemeral = await startWebServer(fakeApi(), { WEB_PORT: "0", SITE_URL: "http://127.0.0.1:0" });
+  const ephemeral = await startWebServer(fakeApi(), { API_PORT: "0", SITE_URL: "http://127.0.0.1:0" });
   try {
     const response = await fetch(`${ephemeral.origin}/about`);
     assert.equal(response.status, 200);

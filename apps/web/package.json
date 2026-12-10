@@ -8,7 +8,6 @@
   "scripts": {
     "dev": "react-router dev --port 3000 --host 127.0.0.1",
     "build": "react-router build",
-    "start": "node server.ts",
     "typecheck": "react-router typegen && tsc -p ."
   },
   "dependencies": {
@@ -16,7 +15,6 @@
     "@aihot/industry": "*",
     "@aihot/site": "*",
     "@react-router/node": "8.5.3",
-    "@remix-run/node-fetch-server": "0.14.1",
     "highlight.js": "11.12.0",
     "isbot": "5.2.2",
     "react": "19.3.0",

@@ -290,26 +290,19 @@ test("hot entries refresh inside the deadline and an expired entry never answers
   assert.equal((await get()).body[0], "4", "late refresh cannot overwrite a newer miss");
 });
 
-test("batched counts require direct loopback, validate the whole batch and preserve each status", async (t) => {
-  const reads: unknown[] = [];
-  installModules([{ name: "capture", on: { requestAnswered(req, reply, path) {
-    reads.push([req.method, req.headers["user-agent"], req.headers["x-aihot-ssr"], req.headers["x-aihot-ssr-status"], req.socket.remoteAddress, reply.statusCode, path]);
-  } } }]);
+test("retired internal bot-reads endpoint stays 404, central web redirects skip analytics, and app/media keep aligned HTTP timeouts", async (t) => {
+  const recorded: Array<[string, number]> = [];
+  installModules([{ name: "capture-redirect", on: { requestAnswered(_req, reply, pathname) { recorded.push([pathname, reply.statusCode]); } } }]);
   const app = await buildApp();
-  t.after(async () => { await app.close(); installModules([]); });
-  const item = { headers: {}, count: 3, status: 304 };
-  const send = (items: unknown[], headers: Record<string, string> = {}, remoteAddress = "::1") =>
-    app.inject({ method: "POST", url: "/api/internal/bot-reads", payload: { items }, headers, remoteAddress });
-  for (const ip of ["::1", "::ffff:127.0.0.1", "127.0.0.1"]) assert.equal((await send([item], {}, ip)).statusCode, 204);
-  for (const name of ["x-forwarded-for", "x-real-ip"]) assert.equal((await send([item], { [name]: "" })).statusCode, 404);
-  assert.equal((await send([item], {}, "192.0.2.1")).statusCode, 404);
-  for (const bad of [{ count: 0 }, { count: 100001 }, { count: 1.2 }, { status: 99 }, { status: 600 }, { status: "200" }, { headers: { x: 2 } }]) {
-    assert.equal((await send([item, { ...item, ...bad }])).statusCode, 400);
-  }
-  assert.equal((await send(Array(501).fill(item))).statusCode, 400);
-  assert.deepEqual(reads, Array.from({ length: 9 }, () => ["GET", "node", "1", "304", "127.0.0.1", 200, "/api/site/meta"]));
   const media = await buildMediaApp();
-  t.after(() => media.close());
+  t.after(async () => { await app.close(); await media.close(); installModules([]); });
+  const retired = await app.inject({ method: "POST", url: "/api/internal/bot-reads", payload: { items: [] } });
+  assert.equal(retired.statusCode, 404);
+  for (const path of ["/about/", "/terms/"]) {
+    const res = await app.inject({ method: "GET", url: path, headers: { "user-agent": "Googlebot/2.1" } });
+    assert.equal(res.statusCode, 301, path);
+  }
+  assert.equal(recorded.some(([p]) => p === "/about/" || p === "/terms/"), false, "central web redirects must not enter bot-read analytics");
   for (const { server } of [app, media]) assert.deepEqual([server.keepAliveTimeout, server.headersTimeout, server.requestTimeout], [65000, 66000, 65000]);
 });
 

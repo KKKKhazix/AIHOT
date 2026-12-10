@@ -252,7 +252,7 @@ export function originCacheKey(path: string, search: string): string | null {
 }
 
 export function pageCacheKey(path: string, search: string): string {
-  if (!search) return path;
+  if (!search || QUERYLESS_FILES.test(path)) return path;
   const route = path.replace(/\.data$/, "").replace(/^\/en(?=\/|$)/, "") || "/";
   if (/^\/(?:hot|about|changelog|privacy|terms|more|starred|feedback|(?:items|story)\/.+|(?:daily|weekly|monthly|topics|stories|leaderboard|free-tokens)(?:\/.*)?)$/.test(route)) return path;
   const allow = route === "/" || route === "/_" ? HOME_PARAMS : route === "/all" ? POOL_PARAMS : undefined;

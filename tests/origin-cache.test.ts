@@ -2,7 +2,6 @@ import "./setup.ts";
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
-import { request as httpRequest } from "node:http";
 import Fastify from "fastify";
 import {
   canonicalCachePath,
@@ -59,9 +58,9 @@ test("http-cache pure helpers negotiate encoding, clamp remaining TTL without re
   assert.equal(shouldEvictPath("/about", "all"), true);
 });
 
-test("origin cache pre-compresses, coalesces singleflight, short-circuits 304, handles mid-flight invalidation, PG LISTEN drops, and graceful close with active SSE", async () => {
+test("origin cache pre-compresses, coalesces singleflight, short-circuits 304, handles mid-flight invalidation, PG LISTEN drops, and graceful close", async () => {
   const app = Fastify({ logger: false });
-  attachOriginCache(app);
+  const cache = attachOriginCache(app);
 
   let onCloseRan = false;
   app.addHook("onClose", async () => {
@@ -69,6 +68,7 @@ test("origin cache pre-compresses, coalesces singleflight, short-circuits 304, h
   });
 
   let hits = 0;
+  let pageHits = 0;
   let version = 1;
   let releaseGate!: () => void;
   let gate: Promise<void> | null = new Promise<void>((r) => { releaseGate = r; });
@@ -83,6 +83,22 @@ test("origin cache pre-compresses, coalesces singleflight, short-circuits 304, h
     });
   });
 
+  app.get("/api/v1/topics", async (req, reply) => {
+    return sendJsonWithEtag(req, reply, { topics: [] }, {
+      etagPrefix: "test-topics",
+      cacheControl: "public, max-age=30, s-maxage=60, must-revalidate",
+    });
+  });
+
+  app.get("/leaderboard", async (_req, reply) => {
+    pageHits++;
+    return reply
+      .header("Content-Type", "text/html; charset=utf-8")
+      .header("Cache-Control", "public, max-age=60, s-maxage=600, must-revalidate")
+      .header("ETag", `W/"p-lb-${version}"`)
+      .send(`<html><body>${"leaderboard-".repeat(120)}${version}</body></html>`);
+  });
+
   app.get("/api/v1/private-only", async (req, reply) => {
     return sendJsonWithEtag(req, reply, { secret: version }, {
       etagPrefix: "priv",
@@ -90,54 +106,12 @@ test("origin cache pre-compresses, coalesces singleflight, short-circuits 304, h
     });
   });
 
-  const address = await app.listen({ host: "127.0.0.1", port: 0 });
-  const sseScopes: string[] = [];
-  const sseEvents: string[] = [];
-  let sseReady = false;
-  let sseEnded = false;
-  const sseUrl = new URL("/api/internal/cache-events", address);
-  const sseReq = httpRequest(
-    { hostname: sseUrl.hostname, port: sseUrl.port, path: sseUrl.pathname, headers: { accept: "text/event-stream" } },
-    (res) => {
-      assert.equal(res.statusCode, 200);
-      let buf = "";
-      res.setEncoding("utf8");
-      res.on("data", (chunk: string) => {
-        buf += chunk;
-        let idx: number;
-        while ((idx = buf.indexOf("\n\n")) >= 0) {
-          const frame = buf.slice(0, idx);
-          buf = buf.slice(idx + 2);
-          let evName = "message";
-          const data: string[] = [];
-          for (const line of frame.split("\n")) {
-            if (line.startsWith("event:")) evName = line.slice(6).trim();
-            else if (line.startsWith("data:")) data.push(line.slice(5).trim());
-          }
-          if (evName === "ready") {
-            sseReady = true;
-            sseEvents.push("ready");
-          } else if (evName === "paused") {
-            sseEvents.push("paused");
-          } else if (data.length > 0) {
-            sseScopes.push(data.join("\n"));
-          }
-        }
-      });
-      res.on("end", () => { sseEnded = true; });
-      res.on("close", () => { sseEnded = true; });
-    },
-  );
-  sseReq.end();
-  await pollFor(async () => (sseReady ? true : undefined), "SSE stream ready");
+  await app.ready();
+  await pollFor(async () => (cache.stats().active ? true : undefined), "PG LISTEN cache active");
 
-  // External/proxied callers must never reach /api/internal/cache-events.
-  const blocked = await app.inject({
-    method: "GET",
-    url: "/api/internal/cache-events",
-    headers: { "x-forwarded-for": "203.0.113.5" },
-  });
-  assert.equal(blocked.statusCode, 404);
+  // Retired loopback SSE endpoint is gone after merging web + api.
+  const retired = await app.inject({ method: "GET", url: "/api/internal/cache-events" });
+  assert.equal(retired.statusCode, 404);
 
   // 6 concurrent misses (including one with a stale If-None-Match) coalesce into 1 handler execution.
   const burstPromise = Promise.all([
@@ -197,53 +171,51 @@ test("origin cache pre-compresses, coalesces singleflight, short-circuits 304, h
   const p2 = await app.inject({ method: "GET", url: "/api/v1/private-only", headers: { "if-none-match": String(p1.headers.etag) } });
   assert.equal(p2.statusCode, 304);
 
-  // PostgreSQL NOTIFY immediately evicts matching cache entries and broadcasts over SSE.
+  // Warm a fail-open page entry in the unified cache.
+  const lb1 = await app.inject({ method: "GET", url: "/leaderboard", headers: { "accept-encoding": "br" } });
+  assert.equal(lb1.statusCode, 200);
+  assert.equal(lb1.headers["content-encoding"], "br");
+  assert.equal(pageHits, 1);
+
+  // PostgreSQL NOTIFY immediately evicts matching cache entries in-process.
   version = 2;
   await notifyPublicCache("lists");
-  await pollFor(async () => (sseScopes.includes("lists") ? true : undefined), "SSE invalidation broadcast");
+  await pollFor(async () => (cache.stats().entries === 1 ? true : undefined), "lists entry evicted while leaderboard kept");
 
   // Mid-flight invalidation: a leader racing with withdrawal returns private, no-store,
   // and waiting followers re-fetch fresh data instead of receiving the pre-withdrawal snapshot.
+  // Cache a second lists-scoped route (/api/v1/topics) so its eviction deterministically signals NOTIFY delivery.
+  const sentinel = await app.inject({ method: "GET", url: "/api/v1/topics", headers: { "accept-encoding": "identity" } });
+  assert.equal(sentinel.statusCode, 200);
+  assert.equal(cache.stats().entries, 2);
+
   let releaseRace!: () => void;
   gate = new Promise<void>((r) => { releaseRace = r; });
   const leaderPromise = app.inject({ method: "GET", url: "/api/v1/items", headers: { "accept-encoding": "identity" } });
   await pollFor(async () => (hits === 2 ? true : undefined), "raced leader entered handler");
   const followerPromise = app.inject({ method: "GET", url: "/api/v1/items", headers: { "accept-encoding": "identity" } });
   version = 3;
-  const scopesBefore = sseScopes.length;
   await notifyPublicCache("lists");
-  await pollFor(async () => (sseScopes.length > scopesBefore ? true : undefined), "mid-flight invalidation delivered");
+  await pollFor(async () => (cache.stats().entries === 1 ? true : undefined), "mid-flight invalidation delivered");
   gate = null;
   releaseRace();
   const [leaderRes, followerRes] = await Promise.all([leaderPromise, followerPromise]);
   assert.equal(leaderRes.headers["cache-control"], "private, no-store", "raced leader must not be publicly cached");
   assert.equal(JSON.parse(followerRes.body).version, 3, "waiting follower must see fresh post-invalidation content");
 
-  // Dropping the dedicated PG LISTEN backend pauses caching and broadcasts `paused`, then recovers with `ready`.
-  const eventsBeforeDrop = sseEvents.length;
+  // Dropping the dedicated PG LISTEN backend pauses fail-closed caching while retaining fail-open pages, then recovers.
   await sql`
     SELECT pg_terminate_backend(pid)
     FROM pg_stat_activity
     WHERE datname = current_database()
       AND pid <> pg_backend_pid()
       AND query ILIKE 'LISTEN %aihot_public_cache%'`;
-  await pollFor(
-    async () => (sseEvents.slice(eventsBeforeDrop).includes("paused") ? true : undefined),
-    "SSE received paused on PG LISTEN drop",
-  );
-  await pollFor(
-    async () => {
-      const tail = sseEvents.slice(eventsBeforeDrop);
-      const pausedAt = tail.indexOf("paused");
-      return pausedAt >= 0 && tail.slice(pausedAt + 1).includes("ready") ? true : undefined;
-    },
-    "PG LISTEN reconnected and broadcast ready",
-  );
+  await pollFor(async () => (!cache.stats().active ? true : undefined), "cache paused on PG LISTEN drop");
+  const lbDuringPause = await app.inject({ method: "GET", url: "/leaderboard", headers: { "accept-encoding": "identity" } });
+  assert.equal(lbDuringPause.statusCode, 200);
+  assert.equal(pageHits, 1, "fail-open /leaderboard stays cached while PG LISTEN reconnects");
+  await pollFor(async () => (cache.stats().active ? true : undefined), "PG LISTEN reconnected and reactivated cache");
 
-  // Blocking #1 regression: app.close() must NOT hang while an SSE client stays connected,
-  // and downstream onClose hooks (e.g. analytics flush) must still run.
   await app.close();
-  assert.equal(onCloseRan, true, "onClose hooks must run promptly with an active SSE client");
-  await pollFor(async () => (sseEnded ? true : undefined), "SSE client ended cleanly by preClose");
-  sseReq.destroy();
+  assert.equal(onCloseRan, true, "onClose hooks must run promptly on app.close()");
 });

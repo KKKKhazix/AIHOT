@@ -1,7 +1,34 @@
-import { matchPath } from "react-router";
 import { MODULES } from "@aihot/site/modules";
 import { ENGLISH } from "./english.ts";
 import { inLanguage, localeOf, type Locale } from "./i18n.ts";
+
+/**
+ * Matches a route pattern (e.g. `/items/:id/original`, `/topics/:slug/page/:page`) against a pathname,
+ * equivalent to React Router's `matchPath({ path: pattern, end: true }, pathname)` without pulling
+ * `react-router` into the pure contracts package.
+ */
+export function matchRoutePattern(pattern: string, pathname: string): boolean {
+  const split = (p: string) => p.replace(/^\/+|\/+$/g, "").split("/").filter(Boolean);
+  const pat = split(pattern);
+  const segs = split(pathname);
+  // Reject double slashes inside dynamic paths (e.g. `/items//original`) while still normalizing trailing `/`.
+  if (pathname.replace(/\/+$/, "").includes("//")) return false;
+  let i = 0;
+  for (; i < pat.length; i++) {
+    const p = pat[i]!;
+    if (p === "*") return true;
+    const optional = p.endsWith("?");
+    const core = optional ? p.slice(0, -1) : p;
+    if (i >= segs.length) return optional && i === pat.length - 1;
+    const s = segs[i]!;
+    if (core.startsWith(":")) {
+      if (!s) return false;
+      continue;
+    }
+    if (core.toLowerCase() !== s.toLowerCase()) return false;
+  }
+  return i === segs.length;
+}
 
 interface ReaderPage {
   path: string;
@@ -55,9 +82,14 @@ export function registeredPages(): readonly string[] {
   return registered;
 }
 
+/** Whether a pathname matches a top-level module feature page (used by feedback classification). */
+export function isModulePagePath(pathname: string): boolean {
+  return MODULES.some((m) => m.pages?.some((p) => "path" in p && `/${p.path}` === pathname));
+}
+
 /** Whether a public page path (without /en, query or hash) is registered on this site. */
 export function hasRegisteredPage(pathname: string): boolean {
-  return registeredPages().some((pattern) => matchPath({ path: pattern, end: true }, pathname));
+  return registeredPages().some((pattern) => matchRoutePattern(pattern, pathname));
 }
 
 let english: readonly string[] | null = null;
@@ -79,7 +111,7 @@ export function englishPages(): readonly string[] {
 
 /** Whether a Chinese page's path (without /en, query or hash) has an English edition. */
 export function hasEnglish(pathname: string): boolean {
-  return englishPages().some((pattern) => matchPath({ path: pattern, end: true }, pathname));
+  return englishPages().some((pattern) => matchRoutePattern(pattern, pathname));
 }
 
 /**

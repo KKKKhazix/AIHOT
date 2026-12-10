@@ -220,7 +220,7 @@ export async function runBackup(now = new Date()) {
   // key remains). Without the internal chat they stay here for good, referred to as local: files.
   let filesError: string | null = null;
   try {
-    for (const d of screenshotsForwarded() ? ["uploads"] : ["uploads", FEEDBACK_SCREENSHOTS_DIR]) {
+    for (const d of screenshotsForwarded() ? ["uploads", "page-snapshots"] : ["uploads", "page-snapshots", FEEDBACK_SCREENSHOTS_DIR]) {
       const info = await stat(path.join(config.dataDir, d)).catch((error: NodeJS.ErrnoException) => {
         if (error.code === "ENOENT") return null;
         throw error;

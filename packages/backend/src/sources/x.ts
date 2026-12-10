@@ -446,14 +446,18 @@ export interface XShard {
  * policies avoids nested OR filter clauses, keeps official (`T1`/`T1_5`) and unfiltered-use accounts
  * out of engagement filtering, and leaves room for `max_id` on delayed hot-signal shards.
  */
-export function planXShards(sources: Array<Pick<SourceRow, "id" | "kind" | "config" | "cursor" | "participation_mode"> & { tier?: string | null; uses?: readonly string[] }>): XShard[] {
+export function planXShards(sources: Array<Pick<SourceRow, "id" | "kind" | "config" | "cursor" | "participation_mode"> & { tier?: string | null; uses?: readonly string[]; interval_minutes?: number | null }>): XShard[] {
   const byGroup = new Map<string, { mode: string; selfThread: boolean; minFaves: number; list: Array<{ id: string; handle: string }> }>();
   for (const s of sources) {
     const handle = shardHandle(s);
     if (!handle) continue;
     const selfThread = !!selfThreadHandle(s);
     const minFaves = signalFilteredX(s) ? HOT_SIGNAL_MIN_FAVES : 0;
-    const groupKey = `${s.participation_mode}:${selfThread ? "1" : "0"}:${minFaves}`;
+    // Partition 30-day dormant daily accounts (>= 1440m) out of active shards so active accounts never wake them early,
+    // except while an account still carries an unread xBacklog from its prior active shard (drain first, then isolate).
+    const hasBacklog = Array.isArray(s.cursor?.xBacklog) && s.cursor.xBacklog.length > 0;
+    const dormant = !hasBacklog && (s.interval_minutes ?? 0) >= 1440;
+    const groupKey = `${s.participation_mode}:${selfThread ? "1" : "0"}:${minFaves}:${dormant ? "1" : "0"}`;
     const group = byGroup.get(groupKey) ?? { mode: s.participation_mode, selfThread, minFaves, list: [] };
     group.list.push({ id: s.id, handle });
     byGroup.set(groupKey, group);

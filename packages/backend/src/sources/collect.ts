@@ -416,7 +416,7 @@ async function recordFetch(
       last_error = ${run.error},
       health = CASE WHEN NOT enabled THEN 'paused' WHEN ${budget} THEN health WHEN fail_count + 1 >= 5 THEN 'failing' ELSE 'degraded' END,
       next_fetch_at = now() + make_interval(mins => CASE WHEN ${budget} THEN 15 WHEN ${run.cause === "provider"} THEN interval_minutes
-        ELSE LEAST(interval_minutes * (fail_count + 2), 360) END),
+        ELSE GREATEST(interval_minutes, LEAST(interval_minutes * (fail_count + 2), 360)) END),
       updated_at = now()
     WHERE id = ${sourceId}`;
 }
@@ -698,7 +698,8 @@ export async function collectXShard(key: string, sourceIds: string[]): Promise<{
     // material already committed is idempotent, and no member is left half-finished. The unread stretch
     // is written once, on the shard's first account: on every member it travelled with them when shards
     // were regrouped, and each shard then bought its own copy of the same pages.
-    const keeper = members[0]!.id;
+    // Prefer an active (non-dormant) member to hold unread shard backlog so daily dormancy never stalls active siblings.
+    const keeper = members.find((m) => m.interval_minutes < 1440)?.id ?? members[0]!.id;
     const finishedAt = Date.now();
     await sql.begin(async tx => {
       for (const m of members) {
@@ -744,8 +745,8 @@ const sharded = () => sql`kind = 'x_search' AND config->>'query' ~* ${SHARDABLE_
 
 /** Every minute: a shard is read when any of its accounts is due, all of them at once. */
 async function scheduleXShards(): Promise<number> {
-  const rows = await sql<Array<Pick<SourceRow, "id" | "kind" | "config" | "cursor" | "tier" | "participation_mode" | "uses"> & { due: boolean }>>`
-    SELECT id, kind, config, cursor, tier, participation_mode, uses, (next_fetch_at IS NULL OR next_fetch_at <= now()) AS due
+  const rows = await sql<Array<Pick<SourceRow, "id" | "kind" | "config" | "cursor" | "tier" | "participation_mode" | "uses" | "interval_minutes"> & { due: boolean }>>`
+    SELECT id, kind, config, cursor, tier, participation_mode, uses, interval_minutes, (next_fetch_at IS NULL OR next_fetch_at <= now()) AS due
     FROM sources WHERE enabled AND ${sharded()}`;
   const due = new Set(rows.filter((r) => r.due).map((r) => r.id));
   let enqueued = 0;
@@ -788,20 +789,27 @@ const shardMinutes = (s: Pick<SourceRow, "participation_mode" | "uses"> & { tier
 const paidListing = sql`coalesce(config->>'url', '') LIKE ${JINA_URL_PATTERN}`;
 /** They are not looked at more than hourly: busy ones would outrun Jina's daily budget. */
 export const PAID_LISTING_FLOOR = 60;
+/** Sources older than 30 days with strictly zero non-backfill output converge to once-daily polling. */
+export const DORMANT_30D_MINUTES = 1440;
 
 /**
- * Daily: adapt each source's interval to its recent output (active 15 min … quiet 120 min, and
- * further backoff for sources that have produced zero non-backfill articles for 14+ days).
- * hot_signal sources are allowed to be slower; the source's other uses may ask for it sooner.
+ * Daily: adapt each source's interval to its recent output (active 15 min … quiet 120 min, 14-day
+ * backoff for quiet non-T1 sources, and once-daily 1440 min convergence for sources older than 30
+ * days with strictly zero non-backfill articles and discoveries in the last 30 days).
+ * hot_signal sources are allowed to be slower; the source's other uses may ask for it sooner while active.
  */
 export async function adaptIntervals(): Promise<{ updated: number }> {
-  const rows = await sql<Array<Pick<SourceRow, "id" | "tier" | "participation_mode" | "uses" | "kind" | "config" | "cursor"> & { paid_listing: boolean; per_day: number; dormant_14d: boolean }>>`
+  const rows = await sql<Array<Pick<SourceRow, "id" | "tier" | "participation_mode" | "uses" | "kind" | "config" | "cursor"> & { paid_listing: boolean; per_day: number; dormant_14d: boolean; dormant_30d: boolean }>>`
     SELECT s.id, s.tier, s.participation_mode, s.uses, s.kind, s.config, s.cursor, ${paidListing} AS paid_listing,
       (SELECT count(*) FROM articles a WHERE a.source_id = s.id AND a.discovered_at > now() - interval '7 days' AND NOT a.backfill) / 7.0 AS per_day,
       (s.created_at < now() - interval '14 days'
         AND NOT EXISTS (SELECT 1 FROM articles a WHERE a.source_id = s.id AND a.discovered_at > now() - interval '14 days' AND NOT a.backfill)
         AND NOT EXISTS (SELECT 1 FROM article_discoveries d JOIN articles a ON a.id = d.article_id
-          WHERE d.source_id = s.id AND d.discovered_at > now() - interval '14 days' AND NOT a.backfill)) AS dormant_14d
+          WHERE d.source_id = s.id AND d.discovered_at > now() - interval '14 days' AND NOT a.backfill)) AS dormant_14d,
+      (s.created_at < now() - interval '30 days'
+        AND NOT EXISTS (SELECT 1 FROM articles a WHERE a.source_id = s.id AND a.discovered_at > now() - interval '30 days' AND NOT a.backfill)
+        AND NOT EXISTS (SELECT 1 FROM article_discoveries d JOIN articles a ON a.id = d.article_id
+          WHERE d.source_id = s.id AND d.discovered_at > now() - interval '30 days' AND NOT a.backfill)) AS dormant_30d
     FROM sources s WHERE s.enabled AND s.kind IN ('rss', 'web_list', 'json_list', 'x_search')`;
   let updated = 0;
   for (const r of rows) {
@@ -810,7 +818,8 @@ export async function adaptIntervals(): Promise<{ updated: number }> {
     // surface promptly (conditional HTTP 304 keeps unchanged checks lightweight). Paid/X T1 editorial sources keep
     // their normal 2h ceiling (never backed off to 4h). Other free editorial sites check at least hourly (backing
     // off to 3h after 14 silent days); non-T1 editorial X and paid Jina listings stop at two hours (4h after 14
-    // silent days, hourly floor for Jina); hot signals wait up to 3h (6h after 14 silent days).
+    // silent days, hourly floor for Jina); hot signals wait up to 3h (6h after 14 silent days). Sources older
+    // than 30 days with strictly zero non-backfill output over the last 30 days stay at or converge to 1440m.
     const firstPartyFast = r.tier === "T1" && r.participation_mode === "editorial" && r.kind !== "x_search" && !r.paid_listing;
     const dormant = Boolean(r.dormant_14d) && !(r.tier === "T1" && r.participation_mode === "editorial");
     const max = firstPartyFast
@@ -824,7 +833,9 @@ export async function adaptIntervals(): Promise<{ updated: number }> {
     // X accounts read by shard follow the shard's pace, whatever their own volume.
     const own = shardHandle(r) ? shardMinutes(r) : perDay <= 0.15 ? max : Math.round(Math.min(max, Math.max(min, (24 * 60) / (perDay * 3))));
     // Another use may want the source sooner, never later, and a paid listing still waits its hour.
-    const target = Math.max(r.paid_listing ? PAID_LISTING_FLOOR : 1, Math.min(own, usePace(r.uses)));
+    const target = r.dormant_30d
+      ? DORMANT_30D_MINUTES
+      : Math.max(r.paid_listing ? PAID_LISTING_FLOOR : 1, Math.min(own, usePace(r.uses)));
     const res = await sql`UPDATE sources SET interval_minutes = ${target},
       next_fetch_at = CASE WHEN ${target} < interval_minutes AND next_fetch_at IS NOT NULL
         THEN LEAST(next_fetch_at, now() + make_interval(mins => ${target})) ELSE next_fetch_at END

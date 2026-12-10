@@ -12,8 +12,8 @@ import { queueProcessing } from "@aihot/backend/jobs/content";
 import { QUEUES, stopBoss } from "@aihot/backend/jobs/queue";
 import { defineServerModule, installModules } from "@aihot/backend/modules";
 import { createSource, listSources, sourceDetail, updateSource } from "@aihot/backend/admin/sources";
-import { adaptIntervals } from "@aihot/backend/sources/collect";
-import { tweetToCandidate } from "@aihot/backend/sources/x";
+import { adaptIntervals, collectSource, scheduleDueSources } from "@aihot/backend/sources/collect";
+import { planXShards, tweetToCandidate } from "@aihot/backend/sources/x";
 
 const BASE_MODULES = [defineServerModule({
   name: "watcher",
@@ -260,7 +260,7 @@ test("adaptIntervals backs off non-T1 sources silent for 14+ days while keeping 
     const fullId = `dormant-${id}-${T}`;
     const config = kind === "rss" ? { feedUrl: url } : { url, itemSelector: "a", linkSelector: "a" };
     await sql`INSERT INTO sources (id, name, kind, config, tier, participation_mode, uses, interval_minutes, created_at, next_fetch_at)
-      VALUES (${fullId}, ${id}, ${kind}, ${sql.json(config)}, ${tier}, ${mode}, ${uses}, ${intervalMinutes},
+      VALUES (${fullId}, ${id}, ${kind}, ${sql.json(config as never)}, ${tier}, ${mode}, ${uses}, ${intervalMinutes},
         now() - make_interval(days => ${createdDaysAgo}),
         CASE WHEN ${nextFetchHours} > 0 THEN now() + make_interval(hours => ${nextFetchHours}) ELSE NULL END)`;
     return fullId;
@@ -295,4 +295,104 @@ test("adaptIntervals backs off non-T1 sources silent for 14+ days while keeping 
   assert.equal(rows[aggActive]!.interval_minutes, 60, "source with recent article_discoveries is not treated as dormant");
   assert.ok(rows[aggActive]!.next_fetch_at && rows[aggActive]!.next_fetch_at.getTime() <= Date.now() + 65 * 60_000,
     "recovering to a shorter interval pulls an existing far next_fetch_at forward");
+});
+
+test("adaptIntervals keeps and converges 30-day zero-output sources at 1440m and restores them on new output", async () => {
+  const mk = async (
+    id: string,
+    kind: "rss" | "web_list" | "x_search",
+    tier: "T1" | "T2",
+    mode: "editorial" | "hot_signal",
+    config: Record<string, unknown>,
+    createdDaysAgo: number,
+    intervalMinutes: number,
+    uses: string[] = [],
+    nextFetchHours = 0,
+  ) => {
+    const fullId = `dormant30-${id}-${T}`;
+    await sql`INSERT INTO sources (id, name, kind, config, tier, participation_mode, uses, interval_minutes, created_at, next_fetch_at)
+      VALUES (${fullId}, ${id}, ${kind}, ${sql.json(config as never)}, ${tier}, ${mode}, ${uses}, ${intervalMinutes},
+        now() - make_interval(days => ${createdDaysAgo}),
+        CASE WHEN ${nextFetchHours} > 0 THEN now() + make_interval(hours => ${nextFetchHours}) ELSE NULL END)`;
+    return fullId;
+  };
+
+  const t1Zero = await mk("t1-zero", "rss", "T1", "editorial", { feedUrl: `https://example.com/t1z-${T}.xml` }, 45, 1440, [], 20);
+  const t2Zero = await mk("t2-zero", "rss", "T2", "editorial", { feedUrl: `https://example.com/t2z-${T}.xml` }, 35, 30);
+  const jinaZero = await mk("jina-zero", "web_list", "T1", "editorial", { url: `https://r.jina.ai/https://example.com/jz-${T}`, itemSelector: "a", linkSelector: "a" }, 40, 120);
+  const xZero = await mk("x-zero", "x_search", "T2", "editorial", { query: `from:silent_${T}` }, 40, 1440);
+  const usesZero = await mk("uses-zero", "rss", "T2", "editorial", { feedUrl: `https://example.com/uz-${T}.xml` }, 40, 1440, ["watch"]);
+  const backfillOnly = await mk("backfill-only", "rss", "T2", "editorial", { feedUrl: `https://example.com/bf-${T}.xml` }, 45, 60);
+  const freshZero = await mk("fresh-zero", "rss", "T1", "editorial", { feedUrl: `https://example.com/fz-${T}.xml` }, 10, 60);
+  const discActive = await mk("disc-active", "rss", "T2", "editorial", { feedUrl: `https://example.com/da-${T}.xml` }, 45, 1440, [], 20);
+
+  // Backfill-only output in the last 30 days does not count as live output.
+  const bfArt = `d30-bf-${T}`;
+  await sql`INSERT INTO articles (id, source_id, identity_key, url, title, discovered_at, timeline_at, backfill)
+    VALUES (${bfArt}, ${backfillOnly}, ${bfArt}, ${`https://example.com/${bfArt}`}, 'Backfill', now() - interval '5 days', now() - interval '5 days', true)`;
+
+  // Discovery-active source (attributed elsewhere) must recover from 1440m.
+  const discArt = `d30-disc-${T}`;
+  await sql`INSERT INTO articles (id, source_id, identity_key, url, title, discovered_at, timeline_at, backfill)
+    VALUES (${discArt}, ${freshZero}, ${discArt}, ${`https://example.com/${discArt}`}, 'Attributed', now() - interval '20 days', now() - interval '20 days', false)`;
+  await sql`INSERT INTO article_discoveries (article_id, source_id, via, discovered_at)
+    VALUES (${discArt}, ${discActive}, 'fetch', now() - interval '20 days')`;
+
+  await adaptIntervals();
+  const ids = [t1Zero, t2Zero, jinaZero, xZero, usesZero, backfillOnly, freshZero, discActive];
+  const read = async () => Object.fromEntries((await sql<{ id: string; interval_minutes: number; next_fetch_at: Date | null }[]>`
+    SELECT id, interval_minutes, next_fetch_at FROM sources WHERE id IN ${sql(ids)}`).map((r) => [r.id, r]));
+
+  const before = await read();
+  assert.equal(before[t1Zero]!.interval_minutes, 1440, "30d-dormant T1 editorial source stays at 1440m instead of resetting to 10m");
+  assert.equal(before[t2Zero]!.interval_minutes, 1440, "30d-dormant T2 editorial source converges from 30m to 1440m");
+  assert.equal(before[jinaZero]!.interval_minutes, 1440, "30d-dormant paid Jina listing converges to 1440m");
+  assert.equal(before[xZero]!.interval_minutes, 1440, "30d-dormant sharded X source stays at 1440m");
+  assert.equal(before[usesZero]!.interval_minutes, 1440, "30d-dormant module-used source stays at 1440m");
+  assert.equal(before[backfillOnly]!.interval_minutes, 1440, "backfill-only output does not prevent 30d dormancy");
+  assert.equal(before[freshZero]!.interval_minutes, 10, "source younger than 30 days keeps normal T1 10m cadence");
+  assert.equal(before[discActive]!.interval_minutes, 180, "source with non-backfill discovery within 30d recovers from 1440m (14d-dormant T2 -> 180m)");
+
+  // Once a 30d-dormant T1 source produces a fresh non-backfill article, adaptIntervals restores 10m and pulls next_fetch_at forward.
+  const wokeArt = `d30-woke-${T}`;
+  await sql`INSERT INTO articles (id, source_id, identity_key, url, title, discovered_at, timeline_at, backfill)
+    VALUES (${wokeArt}, ${t1Zero}, ${wokeArt}, ${`https://example.com/${wokeArt}`}, 'Woke up', now() - interval '1 hour', now() - interval '1 hour', false)`;
+  await adaptIntervals();
+  const after = await read();
+  assert.equal(after[t1Zero]!.interval_minutes, 10, "30d-dormant T1 source restores to 10m on new non-backfill article");
+  assert.ok(after[t1Zero]!.next_fetch_at && after[t1Zero]!.next_fetch_at.getTime() <= Date.now() + 15 * 60_000,
+    "recovering from 1440m pulls far-out next_fetch_at forward");
+
+  // Dormant 1440m standalone source keeps >= 1440m next_fetch_at even on ordinary fetch failure (never shortened to 360m).
+  const failingDormant = await mk("fail-dormant", "rss", "T2", "editorial", { feedUrl: "http://127.0.0.1:1/unreachable.xml" }, 45, 1440);
+  const failBefore = Date.now();
+  const failRes = await collectSource(failingDormant, { force: true });
+  assert.equal(failRes.status, "failed");
+  const [failedRow] = await sql<{ next_fetch_at: Date | null }[]>`SELECT next_fetch_at FROM sources WHERE id = ${failingDormant}`;
+  assert.ok(failedRow?.next_fetch_at && failedRow.next_fetch_at.getTime() >= failBefore + 1435 * 60_000,
+    "failing 1440m dormant source must keep >= 1440m backoff instead of capping down to 360m");
+
+  // Dormant 1440m sharded X account (with watermark) is partitioned out of active shards so active accounts never wake it early.
+  const hAct = `act_${T.slice(0, 8)}`;
+  const hDor = `dor_${T.slice(0, 8)}`;
+  const xActive = await mk("x-active-shard", "x_search", "T2", "editorial", { query: `from:${hAct} -filter:replies` }, 45, 30);
+  const xDormant = await mk("x-dormant-shard", "x_search", "T2", "editorial", { query: `from:${hDor} -filter:replies` }, 45, 1440);
+  const farFuture = new Date(Date.now() + 20 * 3600_000);
+  await sql`UPDATE sources SET cursor = ${sql.json({ lastTweetId: "100" })}::jsonb, next_fetch_at = now() - interval '1 minute' WHERE id = ${xActive}`;
+  await sql`UPDATE sources SET cursor = ${sql.json({ lastTweetId: "100" })}::jsonb, next_fetch_at = ${farFuture} WHERE id = ${xDormant}`;
+  const shards = planXShards([
+    { id: xActive, kind: "x_search", config: { query: `from:${hAct} -filter:replies` }, cursor: { lastTweetId: "100" }, participation_mode: "editorial", tier: "T2", uses: [], interval_minutes: 30 },
+    { id: xDormant, kind: "x_search", config: { query: `from:${hDor} -filter:replies` }, cursor: { lastTweetId: "100" }, participation_mode: "editorial", tier: "T2", uses: [], interval_minutes: 1440 },
+  ]);
+  assert.equal(shards.length, 2, "dormant 1440m X account is placed in its own shard separate from active accounts");
+  // While a 1440m account still carries an unread xBacklog from its prior active shard, it stays in the active shard to drain promptly.
+  const backlogShards = planXShards([
+    { id: xActive, kind: "x_search", config: { query: `from:${hAct} -filter:replies` }, cursor: { lastTweetId: "100" }, participation_mode: "editorial", tier: "T2", uses: [], interval_minutes: 30 },
+    { id: xDormant, kind: "x_search", config: { query: `from:${hDor} -filter:replies` }, cursor: { lastTweetId: "100", xBacklog: [{ query: "q", sinceId: "90", cursor: "c1" }] }, participation_mode: "editorial", tier: "T2", uses: [], interval_minutes: 1440 },
+  ]);
+  assert.equal(backlogShards.length, 1, "dormant X account carrying unread xBacklog stays in active shard until backlog drains");
+  await scheduleDueSources();
+  const [dormantAfterSched] = await sql<{ next_fetch_at: Date | null }[]>`SELECT next_fetch_at FROM sources WHERE id = ${xDormant}`;
+  assert.ok(dormantAfterSched?.next_fetch_at && Math.abs(dormantAfterSched.next_fetch_at.getTime() - farFuture.getTime()) < 5_000,
+    "scheduling due active X shard leaves dormant X account's far-out next_fetch_at untouched");
 });

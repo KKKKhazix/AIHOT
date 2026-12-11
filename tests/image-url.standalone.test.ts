@@ -1,9 +1,21 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { isNonArticleImage } from "../packages/backend/src/lib/image-url.ts";
+import { isNonArticleImage, originalImageSource } from "../packages/backend/src/lib/image-url.ts";
 import { readable } from "../packages/backend/src/content/readable.ts";
 import { sanitizeBody, widestCandidate } from "../packages/backend/src/content/sanitize.ts";
 import { proxiedImage, proxyBodyImages } from "../packages/backend/src/media/imgproxy.ts";
+
+test("Baseten diagrams use the declared picture without treating other optimizers as redirects", () => {
+  const asset = "https://www.datocms-assets.com/104802/1789514247-hosted-tools_diagram-1_updated.png?auto=format&w=1200";
+  const wrap = (src: string) => `https://www.baseten.co/_next/image/?url=${encodeURIComponent(src)}&w=3840&q=75`;
+  const url = wrap(asset);
+  assert.equal(originalImageSource(url), asset);
+  for (const other of [
+    url.replace("baseten.co", "example.org"), url + "&url=second", url.replace("3840", "640"),
+    wrap(asset.replace("104802", "104803")), wrap(asset.replace("www.datocms-assets.com", "example.org")),
+    wrap(asset + "&crop=faces"), wrap(encodeURIComponent(asset)), asset,
+  ]) assert.equal(originalImageSource(other), other);
+});
 
 test("YouTube embed, /v/, and youtu.be pages are not article images", () => {
   assert.equal(isNonArticleImage("https://www.youtube.com/embed/dQw4w9WgXcQ"), true);

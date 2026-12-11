@@ -133,7 +133,7 @@ export interface EngineHooks {
    * An article's public content changed; a former event is included when its membership moved.
    * `reduced`: something public is now shown less, as publication judged it (`PublishResult`).
    */
-  articleChanged: (change: { id: string; kind: "detail" | "body" | "content"; reduced?: boolean; reason: string; previousStoryIds?: number[]; extraMediaUrls?: string[] }, tx: Db) => Promise<void>;
+  articleChanged: (change: { id: string; kind: "detail" | "body" | "content"; reduced?: boolean; reason: string; previousStoryIds?: number[]; previousTopicSlugs?: string[]; extraMediaUrls?: string[] }, tx: Db) => Promise<void>;
   /** A source's articles were published again after changing its public metadata or permissions. */
   sourceRepublished: (change: { sourceId: string }) => Promise<void>;
   /**

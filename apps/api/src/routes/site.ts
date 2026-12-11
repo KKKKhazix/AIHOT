@@ -224,7 +224,10 @@ function registerReading(app: FastifyInstance, lang: Locale, base: string) {
       }
       return sendProblem(req, reply, { status: 404, code: "not_found", detail: "topic page not found", cacheControl: "public, max-age=60" });
     }
-    return send(req, reply, data, english.topicPage, { etagPrefix: "topic", cacheControl: "public, max-age=60, s-maxage=60" });
+    return send(req, reply, data, english.topicPage, {
+      etagPrefix: "topic",
+      cacheControl: page === 1 ? "public, max-age=300, s-maxage=3600" : "public, max-age=60, s-maxage=300",
+    });
   }));
 
   app.get(`${base}/hot`, siteHandler(async (req, reply) => {

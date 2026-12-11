@@ -214,13 +214,14 @@ const api = fakeApi((url, res) => {
   }
   if (path === "/api/site/hot") return { computedAt: FIXTURE_AT, windowHours: 48, entries: [] };
   if (path === "/api/site/topics/openai") {
+    const page = Number(url.searchParams.get("page") ?? 1);
     const topic: TopicPage = {
       topic: { slug: "openai", name: "OpenAI", group: "company", groupName: "公司", definition: "OpenAI latest releases and research.", brand: null, total: 25, poolTotal: 30, recent: 3, latest: { title: "OpenAI launches o4 reasoning", at: FIXTURE_AT }, indexable: true },
       modules: {},
       items: [feedItem({ id: "en-ready", title: locale === "en" ? "OpenAI launches o4 reasoning" : "OpenAI 发布新推理模型" })],
       tagTopics: {},
-      page: 1,
-      pageCount: 1,
+      page,
+      pageCount: 2,
       pageSize: 20,
     };
     return topic;
@@ -370,6 +371,26 @@ test("Gate 4: JSON-LD, H1 hygiene and metadata uniqueness hold across home, dail
     const enTopicDesc = $enTopic('meta[name="description"]').attr("content") ?? "";
     assert.ok(enTopicDesc.includes("OpenAI launches o4 reasoning"), `EN topic meta description must include translated headline (got "${enTopicDesc}")`);
   }
+  // Topic page 1 holds edge cache for 1 hour (avoiding 5-minute origin churn on high-frequency crawlers)
+  // while keeping browser max-age within the 5-minute withdrawal window; page 2+ holds 5 minutes.
+  const [topicP1Res, topicP2Res] = await Promise.all([
+    fetch(`${web.origin}/topics/openai`),
+    fetch(`${web.origin}/topics/openai/page/2`),
+  ]);
+  assert.equal(topicP1Res.status, 200);
+  assert.equal(topicP2Res.status, 200);
+  const p1Cc = topicP1Res.headers.get("cache-control") ?? "";
+  const p2Cc = topicP2Res.headers.get("cache-control") ?? "";
+  const p1Edge = Number(p1Cc.match(/s-maxage=(\d+)/)?.[1] ?? 0);
+  const p1BrowserMatch = p1Cc.match(/(?:^|,)\s*max-age=(\d+)/);
+  const p1Browser = Number(p1BrowserMatch?.[1] ?? 0);
+  const p2Edge = Number(p2Cc.match(/s-maxage=(\d+)/)?.[1] ?? 0);
+  const p2BrowserMatch = p2Cc.match(/(?:^|,)\s*max-age=(\d+)/);
+  const p2Browser = Number(p2BrowserMatch?.[1] ?? 0);
+  assert.ok(p1Edge >= 3500 && p1Edge <= 3600, `topic page 1 s-maxage should be ~3600s (got ${p1Cc})`);
+  assert.ok(p1BrowserMatch && p1Browser >= 1 && p1Browser <= 300, `topic page 1 must explicitly cap browser max-age <=300s (got ${p1Cc})`);
+  assert.ok(p2Edge >= 250 && p2Edge <= 300, `topic page 2 s-maxage should be ~300s (got ${p2Cc})`);
+  assert.ok(p2BrowserMatch && p2Browser >= 1 && p2Browser <= 300, `topic page 2 must explicitly cap browser max-age <=300s (got ${p2Cc})`);
 });
 
 // Gate 5: HTML weight (no double-serialized article body) & SSR upstream query budget.

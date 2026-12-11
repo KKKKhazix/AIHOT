@@ -8,6 +8,7 @@ import { after, before, test } from "node:test";
 import { closeDb, sql } from "@aihot/backend/db";
 import { upsertMaterial } from "@aihot/backend/content/materials";
 import { analyzeArticle } from "@aihot/backend/editorial/analyze";
+import { selectedContent } from "@aihot/backend/notify/selected-content";
 import { publishArticle } from "@aihot/backend/publication/publish";
 import { textToHtml } from "@aihot/backend/content/sanitize";
 import { stopBoss } from "@aihot/backend/jobs/queue";
@@ -69,6 +70,26 @@ test("empty and link-only posts preserve originals without calling either writer
     assert.equal(detail.summary, text!.trim() ? text : null);
     assert.equal(detail.hasTranslation, false);
     assert.equal(detail.x.media.length, 1);
+  }
+});
+
+test("the group card needs words of its own even when the quoted announcement scores highly", async () => {
+  const quoted = { authorName: "Lab", handle: "lab", url: "https://x.com/lab/status/12345", text: "A new high-score model is available for download." };
+  const link = `${quoted.url}?a=abc&s=20`;
+  for (const [name, text, expected] of [
+    ["link", link, "skipped"],
+    ["links", `${link}\nhttps://example.org/release`, "skipped"],
+    ["unicode-path", "https://zh.wikipedia.org/wiki/人工智能", "skipped"],
+    ["dash", "https://example.org/release—LIVE!", "ready"],
+    ["comment", `${link}，现已开放下载`, "ready"],
+  ] as const) {
+    const { id } = await post(`quote-${name}`, text, source, quoted);
+    await analyzeArticle(id);
+    await sql`UPDATE articles SET grouping_status='complete',grouped_at=now(),selection_adds_value=true WHERE id=${id}`;
+    await publishArticle(id);
+    const [p] = await sql`SELECT selected FROM publications WHERE article_id=${id}`;
+    assert.equal(p!.selected, true, name);
+    assert.equal((await selectedContent(id)).status, expected, name);
   }
 });
 

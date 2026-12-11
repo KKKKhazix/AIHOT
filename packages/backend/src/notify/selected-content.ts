@@ -99,5 +99,10 @@ export async function selectedContent(articleId: string, now = new Date()): Prom
   if (!PUSH_TIERS.includes(r.source_tier)) return { status: "skipped", reason: "not a first-party source" };
   if (r.backfill || now.getTime() - r.timeline_at.getTime() > MAX_AGE_MS) return { status: "skipped", reason: "not live" };
 
+  // A post can carry media or a quoted announcement on site. Neither appears in the group card.
+  // Expanded URLs can contain Chinese paths. Stop at sentence separators, not at the first ideograph.
+  const words = `${r.title}\n${r.summary ?? ""}`.replace(/https?:\/\/[^\s<>"“”‘’、。，；：！？（）【】《》…—–]+/giu, " ");
+  if (!/[\p{L}\p{N}]/u.test(words)) return { status: "skipped", reason: "no card text" };
+
   return { status: "ready", article: r, card: card(r), dingtalk: dingtalk(r) };
 }

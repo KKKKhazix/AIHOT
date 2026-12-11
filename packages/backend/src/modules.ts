@@ -146,7 +146,7 @@ export interface EngineHooks {
   /** A report was published, or what one shows changed. */
   reportsChanged: (change: { reason: string }, tx: Db) => Promise<void>;
   /** One or more stories changed outside an article publication (digest updated/cleared, or stories merged). */
-  storyChanged: (change: { publicIds: string[]; reason: string }, tx: Db) => Promise<void>;
+  storyChanged: (change: { publicIds: string[]; reason: string; digestOnly?: true }, tx: Db) => Promise<void>;
   /** A module's public data changed and its cached surfaces need invalidation. */
   moduleChanged: (change: { module: string; target?: string; urls?: string[]; prefixes?: string[]; reason: string; secondPass?: boolean }, tx: Db) => Promise<void>;
   /** The English worker stored one or more newly translated texts in english_copy. */
@@ -467,8 +467,8 @@ export async function emit<K extends Exclude<keyof EngineHooks, "requestAnswered
     const [, tx] = args as Parameters<EngineHooks["reportsChanged"]>;
     await notifyPublicCache("reports", tx);
   } else if (hook === "storyChanged") {
-    const [, tx] = args as Parameters<EngineHooks["storyChanged"]>;
-    await notifyPublicCache("lists", tx);
+    const [change, tx] = args as Parameters<EngineHooks["storyChanged"]>;
+    await notifyPublicCache(change.digestOnly ? "story-digest" : "lists", tx);
   }
   for (const m of installed) {
     const handler = m.on?.[hook] as ((...a: Parameters<EngineHooks[K]>) => Promise<void>) | undefined;

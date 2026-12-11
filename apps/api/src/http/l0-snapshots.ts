@@ -226,34 +226,26 @@ export function attachL0Snapshots(app: FastifyInstance, opts: L0SnapshotsOptions
   }
 
   /** Immediately removes metadata pointer and all revision files (active + retired + legacy unversioned) on withdrawal/reconnect. */
-  function unlinkSnapshotSync(route: L0SnapshotRoute): void {
-    const cached = metaCache.get(route.path);
-    metaCache.delete(route.path);
-    clearRolloverTimer(route.path);
-    flushRetiredSync(route.path);
-    const metaPath = metaPathOf(route);
-    try { rmSync(metaPath, { force: true }); } catch { /* ignore ENOENT */ }
-    if (cached) removeFileFamilySync(diskPathOf(cached));
-    const baseAbs = path.join(slotDir, route.file);
-    removeFileFamilySync(baseAbs);
-    // Clean any pre-boot/orphaned immutable revisions for this route stem inside its directory.
-    const parentDir = path.dirname(baseAbs);
-    const ext = path.extname(route.file);
-    const stem = path.basename(route.file, ext);
-    const prefix = `${stem}.`;
-    try {
-      for (const name of readdirSync(parentDir)) {
-        if (!name.startsWith(prefix)) continue;
-        if (name.endsWith(".meta.json")) continue;
-        try { rmSync(path.join(parentDir, name), { force: true }); } catch { /* ignore */ }
+  function unlinkSnapshotsSync(affected: readonly L0SnapshotRoute[]): void {
+    for (const route of affected) {
+      const cached = metaCache.get(route.path);
+      metaCache.delete(route.path);
+      clearRolloverTimer(route.path);
+      flushRetiredSync(route.path);
+      try { rmSync(metaPathOf(route), { force: true }); } catch { /* ignore ENOENT */ }
+      if (cached) removeFileFamilySync(diskPathOf(cached));
+    }
+    // Sweep legacy files and orphaned revisions once per directory, even when every feed changes.
+    for (const [dir, group] of Map.groupBy(affected, (r) => path.dirname(path.join(slotDir, r.file)))) {
+      const prefixes = group.map(({ file }) => `${path.basename(file, path.extname(file))}.`);
+      try {
+        for (const name of readdirSync(dir)) {
+          if (name.endsWith(".meta.json") || !prefixes.some((prefix) => name.startsWith(prefix))) continue;
+          try { rmSync(path.join(dir, name), { force: true }); } catch { /* ignore */ }
+        }
+      } catch {
+        for (const route of group) removeFileFamilySync(path.join(slotDir, route.file));
       }
-    } catch { /* dir may not exist yet */ }
-  }
-
-  function purgeAllSnapshotsSync(): void {
-    for (const route of routes) {
-      nextGen(route.path);
-      unlinkSnapshotSync(route);
     }
   }
 
@@ -337,7 +329,7 @@ export function attachL0Snapshots(app: FastifyInstance, opts: L0SnapshotsOptions
 
       if (explicitlyPrivateOrError) {
         // Explicitly private / non-200 / cookie-bearing response: clear any stale snapshot immediately.
-        if (currentGen(route.path) === gen && !closing) unlinkSnapshotSync(route);
+        if (currentGen(route.path) === gen && !closing) unlinkSnapshotsSync([route]);
         return false;
       }
 
@@ -407,7 +399,7 @@ export function attachL0Snapshots(app: FastifyInstance, opts: L0SnapshotsOptions
       await writeAtomicFile(metaPathOf(route), JSON.stringify(meta));
       if (closing || currentGen(route.path) !== gen) {
         removeFileFamilySync(absDiskFile);
-        unlinkSnapshotSync(route);
+        unlinkSnapshotsSync([route]);
         return false;
       }
 
@@ -456,16 +448,19 @@ export function attachL0Snapshots(app: FastifyInstance, opts: L0SnapshotsOptions
   function invalidate(scope: string): void {
     const normalized = scope || "all";
     if (normalized === "media-revocations") return;
-    const affected: string[] = [];
-    for (const route of routes) {
-      if (!shouldEvictPath(route.path, normalized)) continue;
-      nextGen(route.path);
-      unlinkSnapshotSync(route);
-      affected.push(route.path);
+    const affected = routes.filter((route) => shouldEvictPath(route.path, normalized));
+    for (const route of affected) nextGen(route.path);
+    unlinkSnapshotsSync(affected);
+    const rebuild = affected.map((route) => route.path);
+    // Healthy RSS reads bypass disk. Keep the digest tick's chance to repair or refresh outage
+    // copies without unlinking them: feeds age out articles even when no new ones arrive.
+    if (normalized === "story-digest") {
+      const now = Date.now();
+      for (const route of routes) {
+        if (route.kind === "rss" && (metaCache.get(route.path)?.expiresAtMs ?? 0) <= now) rebuild.push(route.path);
+      }
     }
-    if (affected.length > 0 && dbAvailable && !closing) {
-      scheduleRebuild(affected, true);
-    }
+    if (rebuild.length) scheduleRebuild(rebuild, true);
   }
 
   function setDbAvailable(available: boolean, reconnected = false): void {
@@ -474,8 +469,7 @@ export function attachL0Snapshots(app: FastifyInstance, opts: L0SnapshotsOptions
     // On DB connect / reconnect (including rollback boot), purge pre-downtime snapshots immediately so
     // any content withdrawn while disconnected or stopped can never be re-served, then rebuild fresh.
     if (available && reconnected && !closing) {
-      purgeAllSnapshotsSync();
-      scheduleRebuild(routes.map((r) => r.path), true);
+      invalidate("all");
     }
   }
 
@@ -636,8 +630,7 @@ export function attachL0Snapshots(app: FastifyInstance, opts: L0SnapshotsOptions
   if (opts.warmup !== false) {
     app.addHook("onReady", async () => {
       if (!closing && dbAvailable) {
-        purgeAllSnapshotsSync();
-        scheduleRebuild(routes.map((r) => r.path), true);
+        invalidate("all");
       }
     });
   }

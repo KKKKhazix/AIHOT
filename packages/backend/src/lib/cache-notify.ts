@@ -32,6 +32,7 @@ const namedScopes = new Set<string>(STATIC_CACHE_SCOPES.filter((s) => s !== "all
 
 export function matchesCacheScope(scope: string, interested: ReadonlySet<string> | readonly string[], matchArticle = true): boolean {
   if ("has" in interested ? interested.has(scope) : interested.includes(scope)) return true;
+  if (scope === "story-digest") return matchesCacheScope("lists", interested, matchArticle);
   if (scope.startsWith("article:")) return matchArticle || scope === "article:";
   if (scope.startsWith("content-wide:")) return matchArticle || scope === "content-wide:";
   if (scope.startsWith("reset:")) return scope === "reset:";

@@ -41,6 +41,10 @@ test("new module migrations are checked even when untracked or named below the c
   rmSync(path.join(root, "modules/example/migrations/0055_unsafe.sql"));
   write("modules/example/migrations/0055_safe.sql", "CREATE INDEX CONCURRENTLY IF NOT EXISTS example_idx ON example (id);");
   assert.deepEqual(checkMigrations(root, "HEAD"), []);
+  rmSync(path.join(root, "modules/example/migrations/0055_safe.sql"));
+  write("modules/example/migrations/0055_blob.sql", "ALTER TABLE example ADD COLUMN IF NOT EXISTS snapshot_text text;");
+  assert.match(checkMigrations(root, "HEAD").join("\n"), /example\.snapshot_text/);
+  rmSync(path.join(root, "modules/example/migrations/0055_blob.sql"));
 });
 
 test("retired module migrations may relocate byte-identically between module directories, while engine migrations and content edits fail", () => {

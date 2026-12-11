@@ -1,7 +1,7 @@
 // Failure cases for online migrations: table scans under strong locks, unsafe retries, and hidden SQL.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { migrationPlan } from "../scripts/migration-safety.ts";
+import { migrationDataPlacementViolations, migrationPlan } from "../scripts/migration-safety.ts";
 
 test("online migrations reject writes, blocking indexes and table rewrites before execution", () => {
   for (const statement of [
@@ -157,4 +157,28 @@ test("statistics maintenance names one table and its columns without skipping wo
     "ANALYZE publications (selected); SET statement_timeout = 0;",
     "VACUUM ANALYZE publications (selected);",
   ]) assert.throws(() => migrationPlan(statement), statement);
+});
+
+test("new migration data placement rejects web snapshot and raw HTML columns while allowing drops and IDs", () => {
+  for (const statement of [
+    "CREATE TABLE page_watch (id text PRIMARY KEY, snapshot_text text);",
+    'CREATE TABLE page_watch (id text PRIMARY KEY, snapshot_text pg_catalog.text);',
+    'CREATE TABLE page_watch (id text PRIMARY KEY, snapshot_text "text");',
+    "CREATE TABLE page_watch (id text PRIMARY KEY, raw_html text NOT NULL);",
+    "ALTER TABLE page_watch ADD COLUMN IF NOT EXISTS page_html text;",
+    'ALTER TABLE page_watch ADD COLUMN IF NOT EXISTS page_html pg_catalog."text";',
+    "ALTER TABLE page_watch ADD COLUMN page_snapshot jsonb;",
+    "ALTER TABLE page_watch ADD COLUMN rendered_html bytea;",
+    "ALTER TABLE page_watch ALTER COLUMN snapshot_text SET DEFAULT 'legacy';",
+  ]) {
+    assert.ok(migrationDataPlacementViolations(statement).length > 0, statement);
+  }
+  for (const statement of [
+    "CREATE TABLE page_watch (id text PRIMARY KEY, content_hash text, snapshot_id text, source_snapshot_ids text[]);",
+    "ALTER TABLE page_watch DROP COLUMN IF EXISTS snapshot_text;",
+    "ALTER TABLE page_watch ALTER COLUMN snapshot_text SET DEFAULT NULL;",
+    "ALTER TABLE page_watch ADD COLUMN IF NOT EXISTS diff_summary text;",
+  ]) {
+    assert.deepEqual(migrationDataPlacementViolations(statement), [], statement);
+  }
 });

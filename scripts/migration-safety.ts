@@ -125,3 +125,92 @@ export function migrationPlan(text: string): MigrationPlan {
   if (new RegExp(`^alter table ${RELATION} add constraint ${IDENT} (?:check \\(.*\\)|foreign key \\(.*\\) references .*) not valid$`, "i").test(sql)) return { kind: "transaction" };
   throw new Error(`not safe for an online migration: ${sql.slice(0, 180)}. Use constant-default columns, NOT VALID then separate validation, concurrent indexes, column MCV statistics with separate column ANALYZE, bounded per-table storage parameters, or DROP TABLE IF EXISTS / DROP COLUMN IF EXISTS / DROP CONSTRAINT IF EXISTS for one object nothing uses; backfill data in bounded batches outside release migrations.`);
 }
+
+/**
+ * Column names that indicate stored web snapshots, raw HTML or large response blobs, which belong on
+ * compressed local disk (`content/web-page.ts` `writePageSnapshot`) rather than PostgreSQL TOAST.
+ * Metadata identifiers such as `snapshot_id` or `source_snapshot_ids` are intentionally excluded.
+ */
+export const LARGE_BLOB_COLUMN_PATTERN =
+  /^(?:.*_)?(?:snapshot(?:_(?:text|html|body|md|markdown|json|data|blob))?|page_snapshot|web_snapshot|dom_snapshot|html_snapshot|raw_html|page_html|full_html|html_body|body_html|rendered_html|html_content|raw_body|raw_page|page_text|page_body|page_markdown|raw_markdown|raw_response|full_response)$/i;
+
+const LARGE_BLOB_TYPES = new Set(["text", "bytea", "json", "jsonb", "varchar", "character"]);
+const TABLE_CONSTRAINT_KEYWORDS = new Set(["constraint", "primary", "unique", "check", "foreign", "exclude"]);
+
+function unquoteIdent(token: string): string {
+  return token.startsWith('"') && token.endsWith('"') ? token.slice(1, -1).replaceAll('""', '"') : token.toLowerCase();
+}
+
+function columnTypeWord(tokens: readonly string[], startIdx: number): string | null {
+  const first = tokens[startIdx];
+  if (!first) return null;
+  if (tokens[startIdx + 1] === "." && tokens[startIdx + 2]) return unquoteIdent(tokens[startIdx + 2]!);
+  return unquoteIdent(first);
+}
+
+/**
+ * Checks new migrations for non-core web snapshots / raw HTML blob columns added via CREATE TABLE or
+ * ALTER TABLE ADD COLUMN (DROP COLUMN is always allowed).
+ */
+export function migrationDataPlacementViolations(text: string): string[] {
+  const problems: string[] = [];
+  for (const tokens of statements(text)) {
+    const lower = tokens.map((t) => t.toLowerCase());
+    if (lower[0] === "create" && lower[1] === "table") {
+      let i = 2;
+      if (lower[i] === "if" && lower[i + 1] === "not" && lower[i + 2] === "exists") i += 3;
+      const open = tokens.indexOf("(", i);
+      if (open < 0) continue;
+      const table = unquoteIdent(tokens[open - 1]!);
+      let depth = 0;
+      let segment: string[] = [];
+      const flush = () => {
+        if (segment.length >= 2) {
+          const col = unquoteIdent(segment[0]!);
+          const typeWord = columnTypeWord(segment, 1);
+          if (!TABLE_CONSTRAINT_KEYWORDS.has(col) && typeWord && LARGE_BLOB_TYPES.has(typeWord) && LARGE_BLOB_COLUMN_PATTERN.test(col)) {
+            problems.push(`${table}.${col}: store web snapshots and raw HTML on local compressed disk (content/web-page.ts writePageSnapshot), not in PostgreSQL`);
+          }
+        }
+        segment = [];
+      };
+      for (let k = open + 1; k < tokens.length; k++) {
+        const tok = tokens[k]!;
+        if (tok === "(") { depth++; segment.push(tok); }
+        else if (tok === ")") {
+          if (depth === 0) { flush(); break; }
+          depth--;
+          segment.push(tok);
+        } else if (tok === "," && depth === 0) flush();
+        else segment.push(tok);
+      }
+      continue;
+    }
+    if (lower[0] === "alter" && lower[1] === "table") {
+      const addIdx = lower.indexOf("add");
+      if (addIdx >= 0 && lower[addIdx + 1] === "column") {
+        const table = unquoteIdent(tokens[addIdx - 1]!);
+        let colIdx = addIdx + 2;
+        if (lower[colIdx] === "if" && lower[colIdx + 1] === "not" && lower[colIdx + 2] === "exists") colIdx += 3;
+        const colTok = tokens[colIdx];
+        const typeWord = columnTypeWord(tokens, colIdx + 1);
+        if (!colTok || !typeWord) continue;
+        const col = unquoteIdent(colTok);
+        if (LARGE_BLOB_TYPES.has(typeWord) && LARGE_BLOB_COLUMN_PATTERN.test(col)) {
+          problems.push(`${table}.${col}: store web snapshots and raw HTML on local compressed disk (content/web-page.ts writePageSnapshot), not in PostgreSQL`);
+        }
+        continue;
+      }
+      const alterColIdx = lower.indexOf("alter", 2);
+      if (alterColIdx >= 0 && lower[alterColIdx + 1] === "column" && lower[alterColIdx + 3] === "set" && lower[alterColIdx + 4] === "default") {
+        const table = unquoteIdent(tokens[alterColIdx - 1]!);
+        const col = unquoteIdent(tokens[alterColIdx + 2]!);
+        const defTok = (lower[alterColIdx + 5] ?? "").trim();
+        if (LARGE_BLOB_COLUMN_PATTERN.test(col) && defTok !== "null") {
+          problems.push(`${table}.${col}: do not set a non-NULL DEFAULT on a large snapshot/HTML column`);
+        }
+      }
+    }
+  }
+  return problems;
+}

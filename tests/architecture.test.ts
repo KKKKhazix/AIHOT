@@ -4,7 +4,17 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { assertNoViolations, sourceFiles, stripComments, topLevelCalls } from "./source-checks.ts";
+import { assertNoViolations, sourceFiles, stripComments, topLevelCalls, type Violation } from "./source-checks.ts";
+import {
+  engineRetentionPrunedTables,
+  EPHEMERAL_TABLE_PATTERN,
+  moduleRetentionPrunedTables,
+  pendingRemovalColumnWriteViolations,
+  pgBossScheduleViolations,
+  publicCacheViolations,
+  sharedFetchAndCircuitViolations,
+} from "./arch-guards.ts";
+import { LARGE_BLOB_COLUMN_PATTERN } from "../scripts/migration-safety.ts";
 import { presentationAssertions, rawLoaderPaths } from "./lesson-checks.ts";
 import { clockViolationsByFile } from "./test-clock.ts";
 import { after, test } from "node:test";
@@ -15,7 +25,10 @@ import { cssMotionTokens, motionViolations } from "./motion.ts";
 import { routerLinkViolations, webTextViolations } from "./web-text.ts";
 import { ARTICLE_ID_PATTERN } from "@aihot/contracts/taxonomy";
 import { SITE } from "@aihot/site";
+import { SERVER_MODULES } from "@aihot/site/modules/server";
 import { closeDb, sql } from "@aihot/backend/db";
+import { QUEUE_OPTIONS } from "@aihot/backend/jobs/queue";
+import type { TableRetentionClass } from "@aihot/backend/modules";
 
 after(closeDb);
 
@@ -79,8 +92,10 @@ test("workspace package.json dependencies form a cycle-free DAG and contracts st
       name?: string;
       dependencies?: Record<string, string>;
       devDependencies?: Record<string, string>;
+      peerDependencies?: Record<string, string>;
+      optionalDependencies?: Record<string, string>;
     };
-    const deps = Object.keys({ ...pkg.dependencies, ...pkg.devDependencies });
+    const deps = Object.keys({ ...pkg.dependencies, ...pkg.devDependencies, ...pkg.peerDependencies, ...pkg.optionalDependencies });
     if (file === "packages/contracts/package.json") {
       assert.equal(deps.includes("react-router"), false, "@aihot/contracts must stay framework-free without react-router");
     }
@@ -277,12 +292,91 @@ test("article identifiers use the same format at every entry point", () => {
   assert.deepEqual(copies.map(({ file }) => file), [], "请引用 @aihot/contracts/taxonomy 的 ARTICLE_ID_PATTERN 校验文章编号");
 });
 
+// Retention and storage classification for every engine table. Site modules declare their own tables on
+// `ServerModule.tables`, keeping the open-source export free of production-only module and table names.
+const ENGINE_TABLE_RETENTION: Readonly<Record<string, TableRetentionClass>> = {
+  // Pending blue/green removal (engine web admin login retired).
+  admin_sessions: "pending_removal",
+  admin_users: "pending_removal",
+  // Automatically pruned or payload-compacted by daily retention (operations/retention.ts) / refresh.
+  articles: "bounded",
+  deliveries: "bounded",
+  delivery_leases: "bounded",
+  embeddings: "bounded",
+  feedback_bans: "bounded",
+  feedback_submission_state: "bounded",
+  fetch_runs: "bounded",
+  grouping_decisions: "bounded",
+  hot_rankings: "bounded",
+  ingest_events: "bounded",
+  job_runs: "bounded",
+  media_revocations: "bounded",
+  receipts: "bounded",
+  story_heat_hourly: "bounded",
+  // Core business truth, configuration, ledgers, and 1-to-1 projections.
+  analyses: "core",
+  article_discoveries: "core",
+  article_revisions: "core",
+  audit_log: "core",
+  budgets: "core",
+  discovery_push_state: "core",
+  editorial_overrides: "core",
+  english_copy: "core",
+  fact_articles: "core",
+  facts: "core",
+  feedback: "core",
+  grouping_overrides: "core",
+  media_displays: "core",
+  notify_targets: "core",
+  pool_search: "core",
+  publications: "core",
+  quote_translations: "core",
+  receipt_attempts: "core",
+  report_revisions: "core",
+  reports: "core",
+  selectbench_results: "core",
+  selectbench_runs: "core",
+  selected_ledger: "core",
+  selected_state: "core",
+  service_prices: "core",
+  settings: "core",
+  sources: "core",
+  stories: "core",
+  story_aliases: "core",
+  story_digests: "core",
+  story_links: "core",
+  story_signals: "core",
+  translation_attempts: "core",
+  translations: "core",
+};
+
+const CORE_ENGINE_HTML_COLUMNS = new Set(["articles.body_html", "translations.body_html"]);
+
+function allDeclaredTableRetentions(): {
+  combined: Map<string, { kind: TableRetentionClass; owner: string }>;
+  overlaps: string[];
+} {
+  const combined = new Map<string, { kind: TableRetentionClass; owner: string }>();
+  const overlaps: string[] = [];
+  for (const [table, kind] of Object.entries(ENGINE_TABLE_RETENTION)) {
+    combined.set(table, { kind, owner: "engine" });
+  }
+  for (const mod of SERVER_MODULES) {
+    for (const [table, kind] of Object.entries(mod.tables ?? {})) {
+      const prev = combined.get(table);
+      if (prev) overlaps.push(`${table} declared by both ${prev.owner} and module:${mod.name}`);
+      else combined.set(table, { kind, owner: `module:${mod.name}` });
+    }
+  }
+  return { combined, overlaps };
+}
+
 test("every table and column is used by the code that reads and writes the database", async () => {
   const files = [...["packages/backend/src", "apps/api/src", "apps/worker/src"].flatMap((dir) => sources(dir)), ...modules()].map(({ text }) => words(text));
   const columns = await sql<{ table_name: string; column_name: string }[]>`
     SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name <> 'schema_migrations'`;
-  // Engine web admin sessions are retired; a following release drops these tables after old processes stop.
-  const pendingRemovalTables = new Set(["admin_users", "admin_sessions"]);
+  const { combined } = allDeclaredTableRetentions();
+  const pendingRemovalTables = new Set([...combined.entries()].filter(([, v]) => v.kind === "pending_removal").map(([t]) => t));
   const unused = new Set<string>();
   for (const { table_name: table, column_name: column } of columns) {
     if (pendingRemovalTables.has(table)) continue;
@@ -292,6 +386,131 @@ test("every table and column is used by the code that reads and writes the datab
     else if (column !== "created_at" && !(table === "service_prices" && column === "updated_at") && !users.some((names) => names.has(column))) unused.add(`${table}.${column}`);
   }
   assert.deepEqual([...unused], [], "drop it with a migration in the same change");
+});
+
+test("every active table declares a valid retention class backed by real pruning or zero-write guarantees", async () => {
+  const { combined, overlaps } = allDeclaredTableRetentions();
+  assert.deepEqual(overlaps, [], "every PostgreSQL table must belong to either the engine or exactly one module");
+
+  const columns = await sql<{ table_name: string; column_name: string; data_type: string; column_default: string | null }[]>`
+    SELECT table_name, column_name, data_type, column_default
+    FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name <> 'schema_migrations'`;
+  const activeTables = new Set(columns.map((c) => c.table_name));
+
+  const undeclared = [...activeTables].filter((t) => !combined.has(t)).sort();
+  assert.deepEqual(
+    undeclared,
+    [],
+    "新表必须在 ENGINE_TABLE_RETENTION（引擎表）或对应模块的 ServerModule.tables 中声明留存分类（bounded / core / pending_removal）",
+  );
+
+  const stale = [...combined.keys()].filter((t) => !activeTables.has(t)).sort();
+  assert.deepEqual(stale, [], "已删除的表请同步从 ENGINE_TABLE_RETENTION 或 ServerModule.tables 移除");
+
+  const serverFiles = [...sources(BACKEND), ...sources("apps/api/src"), ...sources("apps/worker/src"), ...modules()];
+  const strippedServer = serverFiles.map(({ file, text }) => ({ file, clean: stripComments(text) }));
+
+  // Trace exact retention() AST call graphs (not whole-folder text scans) so ordinary business UPDATEs cannot masquerade as retention pruning.
+  const enginePruned = engineRetentionPrunedTables(ROOT);
+  const modulePrunedCache = new Map<string, Set<string>>();
+  const prunedForModule = (modName: string) => {
+    let set = modulePrunedCache.get(modName);
+    if (!set) {
+      set = moduleRetentionPrunedTables(ROOT, modName);
+      modulePrunedCache.set(modName, set);
+    }
+    return set;
+  };
+
+  const modByName = new Map(SERVER_MODULES.map((m) => [m.name, m]));
+  const retentionIssues: string[] = [];
+  for (const [table, { kind, owner }] of combined) {
+    if (kind === "core" && EPHEMERAL_TABLE_PATTERN.test(table)) {
+      retentionIssues.push(`${table} (${owner}): ephemeral/high-volume table name cannot be classified as unretained "core"; use local rolling files or classify "bounded" with daily retention`);
+    }
+    if (kind === "pending_removal") {
+      const insertRe = new RegExp(`\\bINSERT\\s+INTO\\s+(?:(?:"?public"?\\.)?"?${table}"?)\\b`, "i");
+      for (const { file, clean } of strippedServer) {
+        if (insertRe.test(clean)) {
+          retentionIssues.push(`${table} is pending_removal but ${file} still executes INSERT INTO ${table}`);
+        }
+      }
+    }
+    if (kind === "bounded") {
+      if (owner === "engine") {
+        if (!enginePruned.has(table)) {
+          retentionIssues.push(`engine table ${table} is declared "bounded" but is not pruned or payload-compacted in dailyRetention() call graph`);
+        }
+      } else {
+        const modName = owner.slice("module:".length);
+        const mod = modByName.get(modName);
+        if (typeof mod?.retention !== "function") {
+          retentionIssues.push(`module ${modName} declares bounded table ${table} but exposes no retention() hook on ServerModule`);
+        } else if (!prunedForModule(modName).has(table)) {
+          retentionIssues.push(`module table ${table} (${modName}) is declared "bounded" but is not pruned or payload-compacted in ${modName}'s retention() call graph`);
+        }
+      }
+    }
+  }
+  assert.deepEqual(retentionIssues, [], retentionIssues.join("\n"));
+
+  // Guard against non-core web snapshots / raw HTML blobs creeping into PostgreSQL columns.
+  const activeColDefault = new Map(columns.map((c) => [`${c.table_name}.${c.column_name}`, c.column_default]));
+  const pendingRemovalCols = new Set<string>();
+  const colIssues: string[] = [];
+  for (const mod of SERVER_MODULES) {
+    for (const ref of mod.pendingRemovalColumns ?? []) {
+      const [table, column] = ref.split(".");
+      if (!table || !column || ref.split(".").length !== 2) {
+        colIssues.push(`module ${mod.name} pendingRemovalColumns entry "${ref}" must use "table.column"`);
+        continue;
+      }
+      if (!mod.tables || !(table in mod.tables)) {
+        colIssues.push(`module ${mod.name} pendingRemovalColumns entry "${ref}" references table not owned by ${mod.name}`);
+        continue;
+      }
+      if (!activeColDefault.has(ref)) {
+        colIssues.push(`module ${mod.name} pendingRemovalColumns entry "${ref}" no longer exists in DB; remove the stale declaration`);
+        continue;
+      }
+      const def = activeColDefault.get(ref);
+      if (def !== undefined && def !== null && !/^NULL(?:::\S+)?$/i.test(def.trim())) {
+        colIssues.push(`module ${mod.name} pendingRemovalColumns entry "${ref}" must have no non-NULL database DEFAULT (got ${def})`);
+      }
+      pendingRemovalCols.add(ref);
+      for (const { file, clean } of strippedServer) {
+        for (const hit of pendingRemovalColumnWriteViolations(clean, table, column)) {
+          colIssues.push(`${file}: ${hit}`);
+        }
+      }
+    }
+  }
+  const BLOB_PG_TYPES = new Set(["text", "bytea", "json", "jsonb", "character varying"]);
+  for (const { table_name: table, column_name: column, data_type: dataType } of columns) {
+    if (!BLOB_PG_TYPES.has(dataType)) continue;
+    if (!LARGE_BLOB_COLUMN_PATTERN.test(column)) continue;
+    const ref = `${table}.${column}`;
+    if (CORE_ENGINE_HTML_COLUMNS.has(ref) || pendingRemovalCols.has(ref)) continue;
+    colIssues.push(`${ref} (${dataType}): store web page snapshots and raw HTML on local compressed disk (content/web-page.ts writePageSnapshot), not in PostgreSQL`);
+  }
+  assert.deepEqual(colIssues, [], colIssues.join("\n"));
+});
+
+test("scheduled tasks use jobs/scheduler.ts and never recreate pg-boss cron polling queues", () => {
+  const byFile = new Map<string, Violation[]>();
+  const files = [...sources(BACKEND), ...sources("apps"), ...modules(), ...sources("scripts")];
+  for (const { file, text } of files) {
+    const hits = pgBossScheduleViolations(file, text);
+    if (hits.length) byFile.set(file, hits);
+  }
+  assertNoViolations(byFile);
+
+  const cronQueues = [
+    ...Object.keys(QUEUE_OPTIONS).filter((name) => name.startsWith("cron.")),
+    ...SERVER_MODULES.flatMap((m) => (m.queues ?? []).map((q) => q.name)).filter((name) => name.startsWith("cron.")),
+  ];
+  assert.deepEqual(cronQueues, [], "cron.* queues are permanently retired; register recurring work via ServerModule.schedules / ENGINE_SCHEDULES");
 });
 
 // import.meta.env.DEV and the like are the web build's own flags, not environment variables.
@@ -402,16 +621,75 @@ test("Beijing time is converted only in contracts/time.ts", () => {
 test("modules do not import other modules", () => {
   const installed = existsSync(path.join(ROOT, "modules")) ? readdirSync(path.join(ROOT, "modules"), { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => entry.name) : [];
   const implementations = sources("modules", /\.(?:tsx?|m?js)$/).filter(({ file }) => !/\/tests?\/|\.test\./.test(file));
-  const found = violations(implementations, (file, spec) => {
+  const moduleSpecs = (text: string) => [
+    ...specifiers(text),
+    ...[...text.matchAll(/\brequire\s*\(\s*["']([^"']+)["']\s*\)/g)].map((m) => m[1]!),
+  ];
+  const found: string[] = [];
+  for (const { file, text } of implementations) {
     const owner = file.split("/")[1];
-    if (spec.startsWith(".")) {
-      const target = path.posix.join(path.posix.dirname(file), spec).split("/");
-      return target[0] === "modules" && target[1] !== owner;
+    const isScript = /^modules\/[^/]+\/scripts\//.test(file);
+    for (const spec of moduleSpecs(stripComments(text))) {
+      if (spec.startsWith(".")) {
+        const resolved = path.posix.normalize(path.posix.join(path.posix.dirname(file), spec));
+        const target = resolved.split("/");
+        if (target[0] === "modules" && target[1] !== owner) found.push(`${file} → ${spec}`);
+        else if (!isScript && /^site\/modules\/server(?:\.|$)/.test(resolved)) {
+          found.push(`${file} → ${spec} (only CLI scripts may import site/modules/server)`);
+        }
+        continue;
+      }
+      const target = /^@aihot\/([^/]+)/.exec(spec)?.[1];
+      if (target && installed.includes(target) && target !== owner) {
+        found.push(`${file} → ${spec}`);
+      } else if (!isScript && /^@aihot\/site\/modules\/server(?:\.|$)/.test(spec)) {
+        found.push(`${file} → ${spec} (only CLI scripts may import site/modules/server)`);
+      }
     }
-    const target = /^@aihot\/([^/]+)/.exec(spec)?.[1];
-    return !!target && installed.includes(target) && target !== owner;
-  });
+  }
+  for (const pkgFile of tracked("modules/*/package.json")) {
+    const owner = pkgFile.split("/")[1];
+    const pkg = JSON.parse(readFileSync(path.join(ROOT, pkgFile), "utf8")) as {
+      dependencies?: Record<string, string>;
+      devDependencies?: Record<string, string>;
+      peerDependencies?: Record<string, string>;
+      optionalDependencies?: Record<string, string>;
+    };
+    const deps = Object.keys({ ...pkg.dependencies, ...pkg.devDependencies, ...pkg.peerDependencies, ...pkg.optionalDependencies });
+    for (const dep of deps) {
+      const target = /^@aihot\/([^/]+)/.exec(dep)?.[1];
+      if (target && installed.includes(target) && target !== owner) {
+        found.push(`${pkgFile} → ${dep}`);
+      }
+    }
+  }
   assert.deepEqual(found, [], "compose modules in site/modules instead of importing their implementation");
+});
+
+test("public cache invalidation uses notifyPublicCache() scopes and restricts whole-site wipes", () => {
+  const byFile = new Map<string, Violation[]>();
+  const files = [...sources(BACKEND), ...sources("apps/api/src"), ...sources("apps/worker/src"), ...modules(), ...sources("site", /\.ts$/)];
+  for (const { file, text } of files) {
+    const hits = publicCacheViolations(file, text);
+    if (hits.length) byFile.set(file, hits);
+  }
+  assertNoViolations(byFile);
+});
+
+test("web page monitoring and circuit breakers reuse content/web-page.ts and lib/circuit.ts", () => {
+  const byFile = new Map<string, Violation[]>();
+  const serverFiles = [
+    ...sources(BACKEND),
+    ...sources("apps/api/src"),
+    ...sources("apps/worker/src"),
+    ...modules().filter(({ file }) => !/^modules\/[^/]+\/web(?:\.|\/)/.test(file)),
+  ];
+  for (const { file, text } of serverFiles) {
+    // Module-level Flight JSON allowlist lives in production-only tests/runbook.standalone.test.ts; engine files have zero exceptions.
+    const hits = sharedFetchAndCircuitViolations(file, text, { skipFlightCheck: file.startsWith("modules/") });
+    if (hits.length) byFile.set(file, hits);
+  }
+  assertNoViolations(byFile);
 });
 
 // The web's own code: the app, the modules' pages, and the site's pages and drawings, stylesheets included.

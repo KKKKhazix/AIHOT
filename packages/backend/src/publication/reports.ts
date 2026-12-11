@@ -11,6 +11,7 @@ import { isoWeekRange, monthRange } from "@aihot/contracts/time";
 import { dailyUrl, itemUrl, periodUrl } from "./links.ts";
 import { publicSourceName } from "./rules.ts";
 import { listedCondition } from "./scope.ts";
+import { COVER_IMAGE_JOIN } from "./items.ts";
 import { mentionsIn } from "./mentions.ts";
 
 export type { PeriodKind, ReportKind };
@@ -485,14 +486,11 @@ async function leadCover(itemId: string): Promise<{ url: string; srcSet?: string
   const [row] = await sql<{ m: { url: string; width?: number; height?: number } }[]>`
     SELECT img.m
     FROM publications p JOIN articles a ON a.id = p.article_id
-    CROSS JOIN LATERAL (
-      SELECT m FROM jsonb_array_elements(coalesce(a.media, '[]'::jsonb)) m
-      WHERE m->>'kind' = 'image' AND coalesce((m->>'width')::numeric, 800) >= 480
-        AND coalesce(m->>'url', '') ~* '^https?://'
-        AND NOT (btrim(m->>'url') = ANY(p.stripped_images))
-      LIMIT 1
-    ) img
-    WHERE (p.article_id = ${itemId} OR p.fact_id IN (SELECT f.id FROM facts f WHERE f.story_id = (SELECT story_id FROM publications WHERE article_id = ${itemId})))
+    ${COVER_IMAGE_JOIN}
+    -- Gather fact ids once so both sides of the OR can use their indexes.
+    WHERE (p.article_id = ${itemId} OR p.fact_id = ANY(ARRAY(
+      SELECT id FROM facts WHERE story_id = (SELECT story_id FROM publications WHERE article_id = ${itemId})
+    )))
       AND ${listedCondition(new Date())} AND p.body_mode <> 'summary'
     ORDER BY (p.article_id = ${itemId}) DESC, p.first_party DESC, coalesce(p.score, 0) DESC, p.article_id
     LIMIT 1`;

@@ -3,13 +3,14 @@
 import { tag } from './setup.ts';
 import assert from 'node:assert/strict';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { after, before, test } from 'node:test';
 import { config } from '@aihot/backend/config';
 import { closeDb, sql } from '@aihot/backend/db';
 import { sha256 } from '@aihot/backend/lib/ids';
 import { loadPool } from '@aihot/backend/publication/pool';
 import { publishArticle } from '@aihot/backend/publication/publish';
-import { getDiskBuildCountForTest, refreshDiskSearchIndex, resetSearchIndexForTest, searchV1Ids, setFullXorMaxPubsForTest } from '@aihot/backend/publication/search-index';
+import { closeSearchIndex, getDiskBuildCountForTest, refreshDiskSearchIndex, resetSearchIndexForTest, searchV1Ids, setFullXorMaxPubsForTest } from '@aihot/backend/publication/search-index';
 import { v1Items } from '@aihot/backend/publication/v1';
 import { itemFeed } from '@aihot/backend/publication/feeds';
 import { listReports } from '@aihot/backend/publication/reports';
@@ -267,7 +268,7 @@ test('worker disk index refresh throttles within cooldown, skips zero-change sna
   try {
     const buildsBeforeSkip = getDiskBuildCountForTest();
     const skippedWhileLocked = await refreshDiskSearchIndex();
-    assert.equal(skippedWhileLocked.rebuilt, false, 'active PG advisory build lock prevents duplicate background builds');
+    assert.deepEqual(skippedWhileLocked, { rebuilt: false, docs: afterCooldown.docs }, 'a busy build lock still reports the current disk size');
     assert.equal(getDiskBuildCountForTest(), buildsBeforeSkip, 'no disk build runs while another connection holds the lock');
   } finally {
     releaseHolder();
@@ -282,4 +283,12 @@ test('worker disk index refresh throttles within cooldown, skips zero-change sna
   ]);
   assert.deepEqual(coldSearch.items.map((i) => i.id), [id(7)]);
   assert.equal(getDiskBuildCountForTest() - buildsBeforeCold, 1, 'concurrent cold start serializes into strictly one disk build');
+
+  // Even a matching snapshot is unusable if the search schema is damaged.
+  closeSearchIndex();
+  const damaged = new DatabaseSync(indexPath);
+  try { damaged.exec('DROP TABLE doc_pool'); } finally { damaged.close(); }
+  const repaired = await refreshDiskSearchIndex({ minIntervalMs: 15 * 60_000 });
+  assert.deepEqual(repaired, { rebuilt: true, docs: afterCooldown.docs });
+  assert.deepEqual((await loadPool({ ...filters, tag: null, tab: 'time', q: token3, now })).items.map((i) => i.id), [id(7)]);
 });

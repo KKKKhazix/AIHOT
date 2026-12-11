@@ -56,6 +56,15 @@ export interface ItemRow {
 /** The article fields shared by the website, API, Agent tools and both RSS formats. */
 export const PUBLIC_ITEM_COLUMNS = sql`p.article_id AS id, p.title, p.summary, p.url, p.category, p.published_at, s.name AS source_name`;
 
+/** First usable picture in article order for report and hot-story covers. */
+export const COVER_IMAGE_JOIN = sql`CROSS JOIN LATERAL (
+  SELECT m FROM jsonb_array_elements(coalesce(a.media, '[]'::jsonb)) m
+  WHERE m->>'kind' = 'image' AND coalesce((m->>'width')::numeric, 800) >= 480
+    AND coalesce(m->>'url', '') ~* '^https?://'
+    AND NOT (btrim(m->>'url') = ANY(p.stripped_images))
+  LIMIT 1
+) img`;
+
 /** Columns every item listing selects. Internal judgement details never leave this layer. */
 export const ITEM_COLUMNS = sql`
   ${PUBLIC_ITEM_COLUMNS}, p.original_title, p.reason, p.tags, p.score,

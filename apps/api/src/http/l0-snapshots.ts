@@ -286,15 +286,17 @@ export function attachL0Snapshots(app: FastifyInstance, opts: L0SnapshotsOptions
       pendingRebuild.add(p);
     }
     if (pendingRebuild.size === 0 || rebuildTimer) return;
-    rebuildTimer = setTimeout(() => {
+    rebuildTimer = setTimeout(async () => {
+      // Keep one live set until the workers are free. A burst during a slow build must not
+      // leave a chain of batches that all render and compress the same latest revision.
+      if (activeRebuild) await activeRebuild;
       rebuildTimer = null;
       if (closing || !dbAvailable || pendingRebuild.size === 0) return;
       const batch = [...pendingRebuild];
       pendingRebuild.clear();
-      const run = () => materialize(batch).catch((err) => {
+      activeRebuild = materialize(batch).catch((err) => {
         if (!closing) app.log.warn({ err }, "l0 snapshot rebuild failed");
       }).then(() => undefined);
-      activeRebuild = activeRebuild ? activeRebuild.then(run) : run();
     }, debounceMs);
     rebuildTimer.unref();
   }
@@ -411,6 +413,8 @@ export function attachL0Snapshots(app: FastifyInstance, opts: L0SnapshotsOptions
 
       clearRolloverTimer(route.path);
       metaCache.set(route.path, meta);
+      // Only a committed snapshot covers a queued invalidation. A failed build leaves it pending.
+      pendingRebuild.delete(route.path);
       absDiskFile = null; // committed
       if (prevMeta && prevMeta.diskFile !== diskFile) {
         scheduleRetireFile(route.path, diskPathOf(prevMeta));
@@ -478,8 +482,10 @@ export function attachL0Snapshots(app: FastifyInstance, opts: L0SnapshotsOptions
   async function loadMeta(route: L0SnapshotRoute): Promise<SnapshotMeta | null> {
     const cached = metaCache.get(route.path);
     if (cached && cached.release === currentRelease) return cached;
+    const gen = currentGen(route.path);
     try {
       const parsed = JSON.parse(await readFile(metaPathOf(route), "utf8")) as SnapshotMeta;
+      if (gen !== currentGen(route.path)) return null;
       if (parsed?.file === route.file && parsed.path === route.path && parsed.diskFile && parsed.release === currentRelease) {
         metaCache.set(route.path, parsed);
         return parsed;

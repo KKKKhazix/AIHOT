@@ -11,6 +11,7 @@ import sharp, { type Metadata, type Sharp } from "sharp";
 import { config } from "../config.ts";
 import { guardedFetch, HttpStatusError, type GuardedResponse } from "../lib/http-fetch.ts";
 import { sha256 } from "../lib/ids.ts";
+import { originalImageSource } from "../lib/image-url.ts";
 import { AVIF_MODE_SUFFIX } from "@aihot/contracts/site";
 import { IMAGE_WIDTHS, AVIF_MODES } from "./renditions.ts";
 import { GIF_VIDEO_MODE, isGifUrl, X_VIDEO_MODE } from "./imgproxy.ts";
@@ -356,10 +357,11 @@ async function fetchOriginal(url: string, maxBytes: number, preferGif = false): 
   const accept = video ? "video/mp4"
     : preferGif ? "image/gif,image/*;q=0.8"
     : "image/avif,image/webp,image/*,*/*;q=0.8";
-  const res = await guardedFetch(url, {
+  const source = originalImageSource(url);
+  const res = await guardedFetch(source, {
     timeoutMs: 20_000, maxBytes,
     headers: { accept },
-    ...(video ? { redirectPolicy: "same-origin" as const } : {}),
+    ...(video || source !== url ? { redirectPolicy: "same-origin" as const } : {}),
   });
   recordUpstream(res.body.length);
   if (res.status !== 200) throw new HttpStatusError(res.status, `upstream ${res.status}`);

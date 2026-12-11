@@ -186,6 +186,9 @@ function queueOptionsChanged(existing: Awaited<ReturnType<PgBoss["getQueue"]>>, 
 }
 
 export async function ensureQueue(name: string, options: QueueOptions = QUEUE_OPTIONS[name as QueueName] ?? {}): Promise<void> {
+  if (name.startsWith("cron.")) {
+    throw new Error(`Refusing to create pg-boss cron queue "${name}": register scheduled tasks in packages/backend/src/jobs/scheduler.ts instead`);
+  }
   if (ensured.has(name)) return;
   const b = await getBoss();
   const existing = await b.getQueue(name);

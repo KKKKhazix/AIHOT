@@ -29,7 +29,8 @@ export function DayList({ items, rows, todayCount = null, headerAside, tagTopics
   return (
     <div>
       {days.map(({ day, entries: list }, i) => (
-        <section key={day} aria-label={day}>
+        // Relevance can split a day into several runs. Keep the key stable when a new report tops the day.
+        <section key={`${day}:${i}`} aria-label={day}>
           <DayHeader day={day} today={today} count={day === today ? todayCount : null} aside={i === 0 ? headerAside : undefined} />
           <ol className="lg:pt-1">
             {list.map(({ it, row, at }) => (

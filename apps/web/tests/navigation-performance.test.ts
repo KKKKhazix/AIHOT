@@ -15,6 +15,7 @@
 import assert from "node:assert/strict";
 import { before, after, test } from "node:test";
 import { chromium, webkit, expect, type Browser } from "@playwright/test";
+import { ENGLISH } from "@aihot/contracts/english";
 import type { ReportDetail } from "@aihot/contracts/reports";
 import { FIXTURE_AT as at, fakeApi, feedItem, itemDetail, startWebServer, visit, type WebServer } from "./web-server.ts";
 
@@ -53,7 +54,15 @@ const api=fakeApi((url,res,req)=>{
     }
     return {filters:{channel:'all',category,tag:null},cards:[{key:shown.id,anchorAt:at,item:shown,group:null}],nextCursor:null,hot:null,dayCounts:{'2026-10-04':1}};
   }
-  if(p==='/api/site/pool'){
+  if(p==='/api/site/pool'||p==='/api/site/en/pool'){
+    if(url.searchParams.get('q')==='OpenAI'){
+      const tab=url.searchParams.get('tab')==='relevance'?'relevance':'time';
+      const latest=feedItem({id:'latest',title:'Latest'});
+      const first=feedItem({id:'first',title:'First',timelineAt:'2026-09-05T07:00:00Z'});
+      const second=feedItem({id:'second',title:'Second',timelineAt:'2026-09-05T06:00:00Z'});
+      const items=tab==='relevance'?[first,latest,second]:[latest,first,second];
+      return {filters:{channel:'all',category:null,tag:null,q:'OpenAI',tab},items,page:1,pageCount:1,total:3,todayCount:0,freshness:at};
+    }
     const page=Number(url.searchParams.get('page')||1);
     return {filters:{channel:'all',category:null,tag:null,q:null,tab:'time'},items:[{...item,title:'全部第 '+page+' 页'}],page,pageCount:3,total:3,todayCount:1,freshness:at};
   }
@@ -170,6 +179,22 @@ test('a past month opened on the daily archive does not travel to the weekly pag
     // the archive column must list the week itself.
     await expect(page.getByRole('navigation',{name:'周报历史'}).locator('a[href="/weekly/2026-W40"]')).toBeVisible();
   }finally{await context.close();}
+});
+
+// Relevance splits September 5 into two runs. Switching back used to leave the first one above the latest result.
+test('search sorting keeps each report exactly once when relevance splits a day',async()=>{
+  const page=await chrome.newPage();
+  try{
+    for(const base of ENGLISH?['/all','/en/all']:['/all']){
+      await visit(page,origin+base+'?q=OpenAI');
+      const titles=page.locator('main article h3');
+      await expect(titles).toHaveText(['Latest','First','Second']);
+      await page.getByRole('link',{name:/^(按相关度|Most relevant)/}).click();
+      await expect(titles).toHaveText(['First','Latest','Second']);
+      await page.getByRole('link',{name:/^(按时间|Newest)/}).click();
+      await expect(titles).toHaveText(['Latest','First','Second']);
+    }
+  }finally{await page.close();}
 });
 
 // A prefetch of the newly selected link must not be mistaken for an explicit refresh of that page.

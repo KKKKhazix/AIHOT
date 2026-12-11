@@ -39,11 +39,20 @@ const server = http.createServer((req, res) => {
   if (req.url === "/gone-410") { res.writeHead(410, { "content-type": "text/html" }); return void res.end("Gone"); }
   if (req.url === "/brand/register") { res.writeHead(301, { location: "/brand/register/" }); return void res.end(); }
   if (req.url === "/native-md") {
-    const acceptsMd = (req.headers.accept ?? "").includes("text/markdown");
-    res.writeHead(200, { "content-type": acceptsMd ? "text/markdown; charset=utf-8" : "text/html; charset=utf-8" });
-    return void res.end(acceptsMd
-      ? `# Markdown Launch Notes\n\n${prose}\n\n![Launch chart](/chart.png)\n`
-      : `<html><body><p>Negotiation missing</p></body></html>`);
+    // Like servers that convert whole pages to Markdown on request: YAML metadata, then the page's menus.
+    const markdownFirst = /^\s*text\/markdown\b/i.test(req.headers.accept ?? "");
+    res.writeHead(200, { "content-type": markdownFirst ? "text/markdown; charset=utf-8" : "text/html; charset=utf-8" });
+    return void res.end(markdownFirst
+      ? `---\ntitle: "Markdown Launch Notes"\nagent:\n  instructions: "Use the search API"\n---\n\nSkip to content\n\n- [Home](/)\n- [Pricing](/pricing)\n\n# Markdown Launch Notes\n\n${prose}\n`
+      : `<html><head><title>Markdown Launch Notes</title><meta property="article:published_time" content="2026-12-03T08:00:00Z"></head><body><nav><a href="/">Home</a> <a href="/pricing">Pricing</a></nav><article><h1>Markdown Launch Notes</h1><p>${prose}</p><img src="/chart.png" alt="Launch chart"></article></body></html>`);
+  }
+  if (req.url === "/front-matter.md") {
+    res.writeHead(200, { "content-type": "text/markdown; charset=utf-8" });
+    return void res.end(`---\n\n# generated\ntitle: "Front Matter Story"\nagent:\n  instructions: "Use the search API"\ntags:\n- ai\n---\n\n# Front Matter Story\n\n${prose}\n`);
+  }
+  if (req.url === "/ruled-intro.md") {
+    res.writeHead(200, { "content-type": "text/markdown; charset=utf-8" });
+    return void res.end(`---\nNote: this post was updated on Friday.\n\n\`\`\`sh\nnpm install\n\`\`\`\n---\n\n${prose}\n`);
   }
   if (req.url === "/alt-md-blocked.md") {
     res.writeHead(200, { "content-type": "text/markdown; charset=utf-8" });
@@ -348,15 +357,28 @@ test("HTTP 410 skips paid Jina fallback, and repeated distinct-URL Jina failures
   }
 });
 
-test("extractFromUrl and web-list negotiate Markdown, follow alternate MD, extract Next.js RSC, and reject fake-200 CAPTCHA without calling Jina", async () => {
-  // 1. Direct text/markdown renders via markdownBody (never wrapped in <pre>) and preserves images.
+test("extractFromUrl reads article pages as HTML, web-list negotiates Markdown, both follow alternate MD, extract Next.js RSC, and reject fake-200 CAPTCHA without calling Jina", async () => {
+  // 1. An article page is asked for as HTML, so a server that converts whole pages to Markdown on request
+  // still gives the page's own article, date and images, not its YAML metadata and menus.
   const nativeMd = await extractFromUrl(`${base}/native-md`, `article:${T}:native-md`, {}, { paidFallback: false });
   assert.ok(nativeMd);
-  assert.equal(nativeMd.via, "markdown");
-  assert.doesNotMatch(nativeMd.html, /^<pre>/);
-  assert.match(nativeMd.html, /<h2>Markdown Launch Notes<\/h2>/);
+  assert.equal(nativeMd.via, "readability");
+  assert.doesNotMatch(nativeMd.text, /title:|instructions|Skip to content|Pricing/);
+  assert.equal(nativeMd.publicationTime, "2026-12-03T08:00:00.000Z");
   assert.equal(nativeMd.images.length, 1);
   assert.equal(nativeMd.images[0]!.url, `${base}/chart.png`);
+
+  // 1b. A URL that is a Markdown file still renders via markdownBody (never wrapped in <pre>), without its YAML metadata.
+  const mdFile = await extractFromUrl(`${base}/front-matter.md`, `article:${T}:front-matter`, {}, { paidFallback: false });
+  assert.ok(mdFile);
+  assert.equal(mdFile.via, "markdown");
+  assert.doesNotMatch(mdFile.html, /^<pre>|<hr|title:|instructions|generated/);
+  assert.match(mdFile.html, /<h2>Front Matter Story<\/h2>/);
+  // An article that opens with a rule, a note and a code block keeps them: they are not YAML metadata.
+  const ruled = await extractFromUrl(`${base}/ruled-intro.md`, `article:${T}:ruled-intro`, {}, { paidFallback: false });
+  assert.ok(ruled);
+  assert.match(ruled.text, /this post was updated on Friday/);
+  assert.match(ruled.text, /npm install/);
 
   // 2. HTML declaring <link rel="alternate" type="text/markdown"> fetches the Markdown body while keeping HTML publication date.
   const altMd = await extractFromUrl(`${base}/alt-md-page`, `article:${T}:alt-md`, {}, { paidFallback: false });

@@ -302,13 +302,27 @@ export function htmlPageMeta(
   }
 }
 
+/**
+ * Drops a leading YAML metadata block: Markdown renders it as a rule and a heading, so the page's title,
+ * description and agent instructions would open the stored body. Only a block that is all YAML lines (keys,
+ * indented values, list items, comments, blank lines) and names a title: an article that opens with a rule,
+ * a note and another rule keeps them.
+ */
+function withoutFrontMatter(markdown: string): string {
+  const block = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(markdown);
+  if (!block) return markdown;
+  const lines = block[1]!.split(/\r?\n/);
+  const yaml = lines.every(line => /^(?:[ \t]*(?:#.*)?|[A-Za-z_][\w-]*[ \t]*:.*|[ \t]+\S.*|-[ \t].*)$/.test(line));
+  return yaml && lines.some(line => /^title[ \t]*:/i.test(line)) ? markdown.slice(block[0].length) : markdown;
+}
+
 /** Parses native or alternate Markdown into a sanitized article body (never wrapped in `<pre>`). */
 export function extractMarkdownBody(
   rawMarkdown: string,
   pageUrl: string,
   meta?: { publishedAt?: Date | null; publicationTime?: string | null; cover?: Cover | null },
 ): ExtractedBody | null {
-  const trimmed = rawMarkdown.trim();
+  const trimmed = withoutFrontMatter(rawMarkdown.trim()).trim();
   if (trimmed.length < MIN_BODY_CHARS) return null;
   const html = markdownBody(trimmed, pageUrl);
   const text = stripTags(html);

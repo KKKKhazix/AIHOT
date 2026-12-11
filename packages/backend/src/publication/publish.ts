@@ -21,6 +21,7 @@ import {
 } from "./rules.ts";
 import { showsPost } from "./items.ts";
 import { foldableSelectionCondition, latestCompositeCondition, ownFactEvidenceCondition } from "./scope.ts";
+import { matchTopicSlugs } from "./topics.ts";
 
 interface ArticleRow {
   id: string;
@@ -252,7 +253,7 @@ export async function publishArticle(articleId: string, options: PublishOptions 
 export async function republishTx(tx: Tx, articleId: string, options: PublishOptions = {}): Promise<PublishResult | null> {
   const published = await writePublication(tx, articleId, options);
   if (!published) return null;
-  const { result, existed, previousStoryId, sourceMode, entersPublicLists, previousEligible, previousVisibility } = published;
+  const { result, existed, previousStoryId, previousTopicSlugs, sourceMode, entersPublicLists, previousEligible, previousVisibility } = published;
   // Body and translation writes announce their own changes; an unchanged projection needs no purge.
   if (existed && result.changed) {
     // Non-editorial rows already off every public surface (e.g. legacy hot_signal rows) must not
@@ -264,7 +265,9 @@ export async function republishTx(tx: Tx, articleId: string, options: PublishOpt
       || previousVisibility !== result.visibility;
     if (affectsPublic) {
       await emit("articleChanged", {
-        id: articleId, reason: "republication", kind: result.changeKind, reduced: result.reduced, previousStoryIds: previousStoryId === null ? [] : [previousStoryId],
+        id: articleId, reason: "republication", kind: result.changeKind, reduced: result.reduced,
+        previousStoryIds: previousStoryId === null ? [] : [previousStoryId],
+        previousTopicSlugs,
       }, tx);
     }
   } else if (!existed && result.changed && entersPublicLists) {
@@ -281,6 +284,7 @@ async function writePublication(tx: Tx, articleId: string, options: PublishOptio
   result: PublishResult;
   existed: boolean;
   previousStoryId: number | null;
+  previousTopicSlugs: string[];
   sourceMode: string;
   entersPublicLists: boolean;
   previousEligible: boolean;
@@ -545,10 +549,14 @@ async function writePublication(tx: Tx, articleId: string, options: PublishOptio
       (previous!.body_mode === "full" && bodyMode !== "full") ||
       (!previous!.suppress_original && suppressOriginal) ||
       newlyStripped.length > 0);
+  const previousTopicSlugs = previous?.tags?.length
+    ? matchTopicSlugs({ title: previous.title ?? "", originalTitle: previous.original_title, tags: previous.tags })
+    : [];
   return {
     result: { articleId, changed, changeKind, selected, visibility, visibleAfter, publicTitle: next.title, publicSummary: summary, ledger, reduced },
     existed: !!previous,
     previousStoryId: previous?.story_id ?? null,
+    previousTopicSlugs,
     sourceMode: source.participation_mode,
     entersPublicLists: source.participation_mode === "editorial" && visibility === "public" && eligible,
     previousEligible: previous?.eligible ?? false,

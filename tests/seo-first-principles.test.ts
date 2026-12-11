@@ -24,6 +24,7 @@ import { sha256 } from "@aihot/backend/lib/ids";
 import { proxiedImage, purgeableMediaUrls, signature } from "@aihot/backend/media/imgproxy";
 import { publishArticle, republishSource } from "@aihot/backend/publication/publish";
 import { loadSitemap } from "@aihot/backend/publication/sitemap";
+import { TOPICS } from "@aihot/backend/publication/topics";
 import { buildApp } from "../apps/api/src/app.ts";
 
 const T = `seo-gate-${tag()}`;
@@ -868,4 +869,29 @@ test("Gate 3b: closed-month EN rebuild, late-selected news, report highlight/las
   } finally {
     t.mock.timers.reset();
   }
+});
+
+test("Gate 5b: real /api/site/topics/:slug sets 1-hour edge cache on page 1 (<=5m browser) and 5-minute edge cache on page 2+", async () => {
+  const topic = TOPICS.find((t) => t.pattern === null && t.tags.length > 0) ?? TOPICS[0]!;
+  const tagName = topic.tags[0]!;
+  // Ensure the topic has at least 21 selected items across distinct timestamps so both page 1 and page 2 return 200.
+  const baseTs = Date.now() - 10 * DAY;
+  for (let i = 0; i < 21; i++) {
+    const id = `${T}-topic-cache-${i}`;
+    const ts = new Date(baseTs + i * 60_000);
+    await sql`INSERT INTO articles (id, source_id, identity_key, url, title, language, timeline_at, discovered_at, body_status, body_text, grouping_status)
+      VALUES (${id}, ${SRC_A}, ${`ik-${id}`}, ${`https://example.com/${id}`}, ${`${topic.name} item ${i}`}, 'en', ${ts}, ${ts}, 'ok', ${"Substantial topic article content. ".repeat(15)}, 'complete')`;
+    await sql`INSERT INTO analyses (article_id, input_revision, origin, relevance, category, title_zh, summary_zh, score, selected, tags)
+      VALUES (${id}, 1, 'rule', 'pass', 'ai-models', ${`${topic.name} 进展 ${i}`}, '摘要。', 85, true, ${[tagName]}::text[])`;
+    await publishArticle(id, { releasedAt: ts });
+  }
+  dispatchLocalCacheInvalidation("all");
+
+  const p1 = await app.inject({ method: "GET", url: `/api/site/topics/${encodeURIComponent(topic.slug)}?page=1` });
+  assert.equal(p1.statusCode, 200, "real topic API page 1 must return 200");
+  assert.equal(p1.headers["cache-control"], "public, max-age=300, s-maxage=3600");
+
+  const p2 = await app.inject({ method: "GET", url: `/api/site/topics/${encodeURIComponent(topic.slug)}?page=2` });
+  assert.equal(p2.statusCode, 200, "real topic API page 2 must return 200");
+  assert.equal(p2.headers["cache-control"], "public, max-age=60, s-maxage=300");
 });

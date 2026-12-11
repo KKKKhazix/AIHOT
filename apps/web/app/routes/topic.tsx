@@ -27,7 +27,7 @@ export const handle: Screen = { home: UP.tab };
 export { pageHeaders as headers } from "../lib/api.server";
 export const { clientLoader, shouldRevalidate } = pageReuse<typeof loader>();
 
-/** Selected items of a topic: shared caches keep the page as long as its api answer (one minute). */
+/** Selected items of a topic: edge caches hold page 1 for an hour (purged on withdrawals) while browsers stay within 5 min. */
 export async function loader({ params, request }: Route.LoaderArgs) {
   const upstream = new Headers();
   if (/[\u0000-\u001f\u007f]/.test(params.slug)) throw data({ message: "not_found" }, { status: 404 });
@@ -39,8 +39,8 @@ export async function loader({ params, request }: Route.LoaderArgs) {
   if (params.page === "1") throw redirect(pageAt("1"), 308);
   // A page past the end leads to the topic's last page for now (307): its pages shrink and grow back.
   const pageData = await loadOr404<TopicPage>(apiIn(`/topics/${encodeURIComponent(params.slug)}?page=${page}`, locale), { responseHeaders: upstream, signal: request.signal, merged: pageAt });
-  // Page 1 is explicitly purged by ops.purge on withdrawals; page 2+ stays at 60 s.
-  return cachedPage(page === 1 ? 300 : 60, { data: pageData }, upstream);
+  // Page 1 and paginated pages are explicitly purged by ops.purge (/topics/) on withdrawals; browsers cap at BROWSER_MAX_SECONDS (300 s).
+  return cachedPage(page === 1 ? 3600 : 300, { data: pageData }, upstream);
 }
 
 const PARTS = await loadParts((m) => m.topicPage);

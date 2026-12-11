@@ -105,6 +105,51 @@ function pastEdge(width: number): string[] {
   ];
 }
 
+/** The boxes around the open 更多 panel, below the page itself, that clip what they hold or keep a fixed box inside them. */
+function confiners(): string[] {
+  const panel = document.querySelector('[role="dialog"][aria-label="更多"]')!;
+  const out: string[] = [];
+  for (let box = panel.parentElement; box && box !== document.body; box = box.parentElement) {
+    const s = getComputedStyle(box);
+    const holds = [
+      s.overflowX !== "visible" || s.overflowY !== "visible" ? `overflow ${s.overflowX}/${s.overflowY}` : "",
+      ...["transform", "translate", "scale", "rotate", "perspective", "filter", "backdrop-filter", "contain"]
+        .map((p) => (s.getPropertyValue(p) || "none") !== "none" ? `${p} ${s.getPropertyValue(p)}` : ""),
+      /transform|filter|contain/.test(s.getPropertyValue("will-change")) ? "will-change" : "",
+      (s.getPropertyValue("container-type") || "normal") !== "normal" ? "container-type" : "",
+    ].filter(Boolean);
+    if (holds.length) out.push(`<${box.tagName.toLowerCase()} class="${box.className}"> ${holds.join(", ")}`);
+  }
+  return out;
+}
+
+// An unfolded foldable (2026-12-11): in a window short enough that the full sidebar scrolls, the reader's touch
+// browser cut the sidebar's 更多 panel at the sidebar's edge, though the panel is fixed. Desktop engines draw it
+// whole either way, so the check is on the structure: nothing between the panel and the page may clip it or hold
+// it inside itself. It also covers the timeline, whose times once drew over the panel.
+for (const engine of ["Chromium", "WebKit"] as const) test(`${engine}: the sidebar's 更多 panel opens whole over the page in a short window`, async () => {
+  const context = await (engine === "Chromium" ? chrome : safari).newContext({ viewport: { width: 950, height: 620 }, hasTouch: true, reducedMotion: "reduce" });
+  try {
+    const page = await context.newPage();
+    await visit(page, web.origin + "/");
+    await expect(page.getByRole("link", { name: "代表文章", exact: true })).toBeVisible();
+    const sidebar = page.locator("aside").filter({ has: page.getByRole("button", { name: "更多", exact: true }) });
+    assert.equal(await sidebar.evaluate((el) => getComputedStyle(el).overflowY), "auto", "the sidebar scrolls in this window");
+    // The reader scrolls down to 更多 first; a scroll after the tap would close the panel again.
+    await sidebar.evaluate((el) => new Promise((done) => { el.scrollTop = el.scrollHeight; requestAnimationFrame(() => requestAnimationFrame(done)); }));
+    await page.getByRole("button", { name: "更多", exact: true }).click();
+    const panel = page.getByRole("dialog", { name: "更多" });
+    await expect(panel).toBeVisible();
+    assert.deepEqual(await page.evaluate(confiners), []);
+    const box = (await panel.boundingBox())!;
+    const edge = (await sidebar.boundingBox())!;
+    assert.ok(box.x + box.width > edge.x + edge.width, "the panel reaches past the sidebar");
+    for (const y of [box.y + 8, box.y + box.height / 2, box.y + box.height - 8]) {
+      assert.ok(await panel.evaluate((el, [x, y]) => el.contains(document.elementFromPoint(x, y)), [box.x + box.width - 6, y]), `topmost at its right edge, ${Math.round(y)}px down`);
+    }
+  } finally { await context.close(); }
+});
+
 for (const engine of ["Chromium", "WebKit"] as const) test(`${engine}: pages stay within the screen at 320, 393, 669, 711 and 941 pixels`, async () => {
   for (const width of [393, 320, 669, 711, 941]) {
     const context = await (engine === "Chromium" ? chrome : safari).newContext({ viewport: { width, height: 873 }, isMobile: width < 941, reducedMotion: "reduce" });

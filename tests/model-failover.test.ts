@@ -16,9 +16,9 @@ import { getBoss, stopBoss } from "@aihot/backend/jobs/queue";
 
 const answer = (value: string) => ({ choices: [{ message: { content: JSON.stringify({ value }) } }] });
 let primaryAnswer: () => unknown = () => answer("primary");
-let backupAnswer: () => unknown = () => answer("backup");
+let backupAnswer: (body: string) => unknown = () => answer("backup");
 const primary = await stub(() => primaryAnswer());
-const backup = await stub(() => backupAnswer());
+const backup = await stub((_, req) => backupAnswer(req.body));
 pointModels(primary.url, ["deepseek-flash", "glm-5.3-flash"]);
 pointModels(backup.url, ["qwen3.8-flash"]);
 const T = tag();
@@ -44,6 +44,25 @@ test("a 503 uses the backup and a retry reuses its saved answer after the primar
   assert.equal(again.receiptId, first.receiptId);
   assert.equal(again.reused, true);
   assert.deepEqual([primary.hits(), backup.hits()], calls);
+});
+
+test("the backup and a retry use the image captured by the original receipt", async () => {
+  const original = [{ type: "image_url" as const, image_url: { url: "data:image/png;base64,YQ==" } }];
+  const user = structuredClone(original);
+  let sent: unknown;
+  primaryAnswer = () => {
+    user[0]!.image_url.url = "data:image/png;base64,Yg==";
+    return new Reply(503, { error: "overloaded" });
+  };
+  backupAnswer = body => {
+    sent = JSON.parse(body).messages.at(-1).content;
+    return answer("backup");
+  };
+  const first = await chatJson({ ...request("image"), user });
+  assert.deepEqual(sent, original);
+  const retry = await chatJson({ ...request("image"), user: original });
+  assert.equal(retry.receiptId, first.receiptId);
+  assert.equal(retry.reused, true);
 });
 
 test("ten consecutive failures within five minutes stop primary calls across steps and a fresh process, then one probe restores it", async () => {

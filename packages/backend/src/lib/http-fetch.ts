@@ -111,6 +111,8 @@ export interface GuardedFetchOptions {
   redirectPolicy?: "same-origin";
   /** "egress" by default; see EgressRoute. */
   route?: EgressRoute;
+  /** Revalidate work delayed behind other requests to this origin, before the first send only. */
+  afterQueue?: () => Promise<void>;
   /** Paid clients may classify a port/DNS failure only before any request to the provider started. */
   beforeSendError?: (error: unknown) => never;
   /**
@@ -232,7 +234,8 @@ async function acquireOrigin(origin: string, signal: AbortSignal) {
   signal.throwIfAborted();
   const slots = origins.get(origin) ?? { active: 0, waiting: new Set<() => void>() };
   origins.set(origin, slots);
-  if (slots.active < originConcurrencyLimit) slots.active++;
+  const queued = slots.active >= originConcurrencyLimit;
+  if (!queued) slots.active++;
   else await new Promise<void>((resolve, reject) => {
     const admit = () => {
       slots.active++;
@@ -246,11 +249,12 @@ async function acquireOrigin(origin: string, signal: AbortSignal) {
     slots.waiting.add(admit);
     signal.addEventListener("abort", abort, { once: true });
   });
-  return () => {
+  function release() {
     slots.active--;
     admitWaiting(slots);
     if (!slots.active) origins.delete(origin);
-  };
+  }
+  return { release, queued };
 }
 
 export async function guardedFetch(input: string, opts: GuardedFetchOptions = {}): Promise<GuardedResponse> {
@@ -275,7 +279,7 @@ export async function guardedFetch(input: string, opts: GuardedFetchOptions = {}
   let method = (opts.method ?? "GET").toUpperCase();
   let requestBody = opts.body;
   for (let hop = 0; ; hop++) {
-    const release = await acquireOrigin(url.origin, signal).catch((error: unknown) => {
+    const { release, queued } = await acquireOrigin(url.origin, signal).catch((error: unknown) => {
       if (hop === 0 && opts.beforeSendError && signal.aborted) {
         opts.beforeSendError(new errors.ConnectTimeoutError("Timed out waiting for a local origin request slot"));
       }
@@ -286,6 +290,12 @@ export async function guardedFetch(input: string, opts: GuardedFetchOptions = {}
         if (hop === 0 && opts.beforeSendError) opts.beforeSendError(error);
         throw error;
       });
+      if (queued && hop === 0 && opts.afterQueue) {
+        await withinDeadline(opts.afterQueue(), signal).catch(error => {
+          if (signal.aborted && opts.beforeSendError) opts.beforeSendError(new errors.ConnectTimeoutError("Timed out checking a queued request"));
+          throw error;
+        });
+      }
       const viaProxy = proxied(url, route, privateHosts);
       const privateHost = privateHosts.includes(hostOf(url));
       const primary = dispatcherFor(viaProxy, privateHost);

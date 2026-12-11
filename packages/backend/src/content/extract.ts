@@ -20,8 +20,16 @@ import {
   type ExtractedBody, type PageRules, type PreserveRule,
 } from "./readable.ts";
 import {
-  detectBlockedBody, DIRECT_ACCEPT, extractMarkdownBody, extractRscBody, fetchAlternateMarkdown, htmlPageMeta,
+  detectBlockedBody, extractMarkdownBody, extractRscBody, fetchAlternateMarkdown, htmlPageMeta,
 } from "./web-page.ts";
+
+/**
+ * An article page is asked for as HTML: a server that converts whole pages to Markdown on request answers
+ * with its menus and YAML metadata and none of the page's date or cover, and bypasses the source's page
+ * rules. A page that declares its own Markdown copy
+ * (`<link rel="alternate" type="text/markdown">`) and a URL that is a Markdown file are still read as Markdown.
+ */
+const ARTICLE_ACCEPT = "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8";
 
 export {
   isSignInRedirect, isSignInUrl, pagePublicationDate, pageRules, readable, readableDocument,
@@ -59,7 +67,7 @@ export async function extractFromUrl(url: string, subject: string, rules: PageRu
   if (rules.bodyUrlSuffix) target.pathname += rules.bodyUrlSuffix;
   let read: { body: ExtractedBody; pageUrl: string } | null = null;
   let skipPaidFallback = false;
-  const reqHeaders = { accept: DIRECT_ACCEPT, ...languageHeaders(rules.acceptLanguage) };
+  const reqHeaders = { accept: ARTICLE_ACCEPT, ...languageHeaders(rules.acceptLanguage) };
   try {
     const res = await guardedFetch(target.href, { headers: reqHeaders, timeoutMs: 20_000, maxBytes: 16 * 1024 * 1024 });
     if (isVideoPageUrl(res.url)) return null;

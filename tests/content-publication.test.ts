@@ -2,6 +2,9 @@ import { gate, stub, tag } from "./setup.ts";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { after, test } from "node:test";
+import { pollFor } from "./poll.ts";
+import { engineL0Routes, shouldEvictPath } from "@aihot/contracts/http-cache";
+import { listenPublicCache, matchesCacheScope } from "@aihot/backend/lib/cache-notify";
 import { closeDb, sql } from "@aihot/backend/db";
 import { STRUCTURE_SYSTEM } from "@aihot/backend/editorial/analyze";
 import { ENTITIES } from "@aihot/backend/editorial/vocabulary";
@@ -230,6 +233,21 @@ test("digest input excludes mentions and preserves scoped conditions", async () 
   assert.equal(provider.hits(), beforeClear, "clearing an empty story does not call a model");
   const [cleared] = await sql`SELECT digest FROM stories WHERE id=${g.storyId}`;
   assert.equal(cleared!.digest, null);
+});
+
+test("a story digest refreshes lists without discarding feed snapshots, but withdrawing its evidence clears them", async t => {
+  const g = await story();
+  const id = await report(await source("digest-cache", "T1"), g, { title: "Only the digest changes", hours: 1 });
+  const scopes: string[] = [];
+  t.after(await listenPublicCache(scope => scopes.push(scope)));
+  await composeStoryDigest(g.storyId);
+  const scope = await pollFor(() => scopes[0], "digest commit");
+  assert.ok(matchesCacheScope(scope, ["lists"]));
+  for (const { path, kind } of engineL0Routes(true)) {
+    assert.equal(shouldEvictPath(path, scope), kind !== "rss" && shouldEvictPath(path, "lists"), path);
+  }
+  await setVisibility(id, { visibility: "withdrawn", reason: "withdraw input", version: 0 }, "test");
+  await pollFor(() => scopes.includes("all"), "withdrawal clears even the feeds");
 });
 
 // A prompt change reaches a story only when its reports change; the rewrite writes it again now, from the

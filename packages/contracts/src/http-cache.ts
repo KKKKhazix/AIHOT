@@ -145,6 +145,7 @@ const TOPIC_PATH = /^\/(?:en\/)?topics(?:\/|\.data|$)|^\/api\/site\/(?:en\/)?top
 export const STATIC_CACHE_SCOPES = [
   "all",
   "lists",
+  "story-digest",
   "hot",
   "stories",
   "reports",
@@ -173,7 +174,9 @@ export function shouldEvictPath(pathname: string, scope: string): boolean {
   if (!scope || scope === "all") return true;
   if (scope === "media-revocations") return false;
   const path = canonicalCachePath(pathname);
-  if (scope === "lists") {
+  if (scope === "lists" || scope === "story-digest") {
+    // Feeds contain article and issue text, never the story title or digest.
+    if (scope === "story-digest" && /^\/(?:en\/)?feed(?:\.xml$|\/)/.test(path)) return false;
     return LIST_AND_STORY_PATH.test(path) || LIST_AND_STORY_API.test(path);
   }
   if (scope === "hot") {

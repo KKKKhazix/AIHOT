@@ -43,7 +43,10 @@ export async function loader({ request }: Route.LoaderArgs) {
   );
   // Past the last page of what there is: the last page, with the same search and filters.
   if (data.total > 0 && data.page > data.pageCount) throw redirect(localizePath(pageHref(url.searchParams, data.pageCount), locale));
-  return cachedPage(60, { data }, upstream);
+  // Only searches display the site-wide update time. An unrelated publication must not
+  // change a filtered list's validator. Searches, in turn, never show the daily count.
+  const pageData = q ? { ...data, todayCount: null } : { ...data, freshness: null };
+  return cachedPage(60, { data: pageData }, upstream);
 }
 
 export function meta({ loaderData, location }: Route.MetaArgs) {
@@ -93,7 +96,7 @@ export default function AllPage() {
   const filtered = f.channel !== "all" || !!f.category || !!f.tag;
   const clearFilters = feedListPath("/all", params, { category: null, channel: null, tag: null });
   const title = f.q ? t(`搜索“${f.q}”`, `Search: “${f.q}”`) : f.tag ? (shownTag ? `#${shownTag}` : t("标签筛选", "Tag filter")) : null;
-  const updated = beijingTime(data.freshness);
+  const updated = data.freshness && beijingTime(data.freshness);
   const found = data.total >= 2000 ? t("2000+", "2,000+") : formatCount(data.total, locale);
   // Searches are remembered in this browser for the phone search (listed in the privacy notice).
   useEffect(() => {

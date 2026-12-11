@@ -262,7 +262,7 @@ export async function composeStoryDigest(storyId: number, opts: { rewrite?: bool
     const cleared = await sql.begin(async (tx) => {
       const res = await tx`UPDATE stories SET digest = NULL, digest_updated_at = NULL, digest_version = NULL, updated_at = now()
         WHERE id = ${storyId} AND version = ${story.version} AND merged_into IS NULL AND digest IS NOT NULL`;
-      if (res.count) await emit("storyChanged", { publicIds: [story.public_id], reason: `story digest cleared: ${story.public_id}` }, tx);
+      if (res.count) await emit("storyChanged", { publicIds: [story.public_id], digestOnly: true, reason: `story digest cleared: ${story.public_id}` }, tx);
       return res;
     });
     if (cleared.count) invalidateEnglishIdleMark();
@@ -330,7 +330,7 @@ export async function composeStoryDigest(storyId: number, opts: { rewrite?: bool
                version = ${version}, updated_at = now()
              WHERE id = ${storyId}`;
     for (const rid of new Set(allReceipts)) await completeReceipt(tx, rid);
-    await emit("storyChanged", { publicIds: [story.public_id], reason: `story digest updated: ${story.public_id}` }, tx);
+    await emit("storyChanged", { publicIds: [story.public_id], digestOnly: true, reason: `story digest updated: ${story.public_id}` }, tx);
     return true;
   });
   if (updated) invalidateEnglishIdleMark();

@@ -5,7 +5,7 @@ import { test, type TestContext } from "node:test";
 import { installModules } from "@aihot/backend/modules";
 import { MODULES } from "@aihot/site/modules";
 import { pollFor } from "../../../tests/poll.ts";
-import { createMergedTestApp } from "./web-server.ts";
+import { createMergedTestApp, feedItem } from "./web-server.ts";
 
 async function site(t: TestContext, prefreshMinTtlSec?: number) {
   const { app, originCache } = await createMergedTestApp({
@@ -83,6 +83,30 @@ test("public SSR reads use the requested route regardless of the Host header", a
   assert.equal(unshared.statusCode, 200);
   assert.match(unshared.body, /hot-route-fixture/);
   assert.equal(cache.stats().entries, 0);
+});
+
+test("unrelated publications leave a filtered list reusable but advance the update time shown on searches", async (t) => {
+  const { get, cache } = await site(t);
+  const item = feedItem({ id: "cached-item", title: "First report" });
+  let freshness = "2026-12-11T02:00:00Z";
+  t.mock.method(globalThis, "fetch", async (url: string) => Response.json({
+    filters: { channel: "all", category: null, tag: "Agent", q: new URL(url).searchParams.get("q"), tab: "time" },
+    items: [item], page: 1, pageCount: 1, total: 1, todayCount: 0, freshness,
+  }));
+  const paths = ["/all?tag=Agent", "/all.data?tag=Agent", "/all?tag=Agent&q=report", "/all.data?tag=Agent&q=report"];
+  const first = await Promise.all(paths.map(path => get(path)));
+  const recheck = () => Promise.all(paths.map((path, i) => get(path, { "if-none-match": String(first[i]!.headers.etag) })));
+  freshness = "2026-12-11T02:05:00Z";
+  cache.invalidate("lists");
+  const next = await recheck();
+  assert.deepEqual(next.map(r => r.statusCode), [304, 304, 200, 200]);
+  assert.match(next[2]!.body, /10:05/);
+  item.title = "Corrected report";
+  cache.invalidate("lists");
+  for (const response of await recheck()) {
+    assert.equal(response.statusCode, 200);
+    assert.match(response.body, /Corrected report/);
+  }
 });
 
 test("SSR lazily stores exactly the requested encoding and checks validators before compression", async (t) => {

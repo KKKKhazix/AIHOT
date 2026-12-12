@@ -344,14 +344,20 @@ async function missedFacts(start: Date, end: Date, coveredStories: ReadonlySet<n
       FROM active a
       JOIN fact_articles fa ON fa.fact_id = a.fact_id
       JOIN publications p ON p.article_id = fa.article_id
-      JOIN ${currentSignals()} cs ON cs.article_id = fa.article_id
-      WHERE ${evidenceCondition()} AND cs.observed_at < ${end}
+      -- Look up heat evidence by article. Flattening this join can rescan the full signal history for each candidate.
+      JOIN LATERAL (
+        SELECT cs.participant_key, cs.observed_at FROM ${currentSignals()} cs
+        WHERE cs.article_id = fa.article_id AND cs.observed_at < ${end}
+        OFFSET 0
+      ) cs ON true
+      WHERE ${evidenceCondition()}
         AND NOT EXISTS (SELECT 1 FROM fact_articles sfa JOIN publications sp ON sp.article_id = sfa.article_id
                         WHERE sfa.fact_id = fa.fact_id AND sfa.role <> 'mention' AND sp.selected AND sp.visibility = 'public')
       GROUP BY a.fact_id, a.story_id
       HAVING min(cs.observed_at) >= ${start}::timestamptz - interval '24 hours'
     ),
-    story_stats AS (
+    -- Compute the day's story totals once instead of re-aggregating them for each candidate fact.
+    story_stats AS MATERIALIZED (
       SELECT cs.story_id, count(DISTINCT cs.participant_key)::int AS story_parts
       FROM ${currentSignals()} cs
       WHERE cs.story_id IN (

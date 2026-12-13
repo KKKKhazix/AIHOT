@@ -2,7 +2,7 @@ import { pollFor } from "./poll.ts";
 // Paid requests: an answer already received is reused, every request actually sent counts against the
 // budget (retries of one logical request included), a lost answer is bought again at most once, an
 // answer cut off at the output limit says so, and the valve stops calls before they are sent.
-import { gate, stub, tag } from "./setup.ts";
+import { gate, Reply, stub, tag } from "./setup.ts";
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { z } from "zod";
@@ -65,6 +65,58 @@ test("429 distinguishes documented spending refusals from request and token rate
       assert.equal(failureKind(error), expected, `${service}: ${JSON.stringify(response)}`);
       return true;
     });
+  }
+});
+
+test("a DashScope denial cannot extend the caller deadline or leave a phantom paid retry", async () => {
+  const denied = await stub(() => new Reply(403, { code: "AccessDenied.Unpurchased" }));
+  const env = { ...process.env };
+  const subject = `feedback:${tag()}`;
+  try {
+    process.env.DASHSCOPE_BASE_URL = denied.url;
+    process.env.DASHSCOPE_API_KEY = "test-key";
+    await assert.rejects(chatJson({ model: "qwen3.7-flash", purpose: "judge_feedback", subject,
+      promptVersion: "t1", system: "s", user: subject, schema: z.object({ noise: z.boolean() }), timeoutMs: 500 }), { name: "AbortError" });
+    assert.equal(denied.hits(), 1);
+    const [row] = await sql`SELECT status, attempts FROM receipts WHERE subject=${subject}`;
+    assert.equal(row!.status, "failed");
+    assert.equal(row!.attempts, 1);
+  } finally {
+    for (const key of ["DASHSCOPE_BASE_URL", "DASHSCOPE_API_KEY"]) {
+      if (env[key] === undefined) delete process.env[key]; else process.env[key] = env[key];
+    }
+    await denied.close();
+  }
+});
+
+test("feedback stops waiting during a delayed retry commit and returns the unused budget slot", async () => {
+  const deadline = new AbortController();
+  const request = { service: "dashscope", purpose: "judge_feedback", identity: tag(), deadline: deadline.signal };
+  const key = logicalKeyFor(request);
+  let sent = 0;
+  // Hold COMMIT only for the second reservation, after the last in-transaction deadline check.
+  await sql`CREATE FUNCTION hold_retry_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN PERFORM pg_advisory_xact_lock(3136007); RETURN NEW; END $$`;
+  try {
+    await sql`CREATE CONSTRAINT TRIGGER held_retry AFTER INSERT ON receipt_attempts DEFERRABLE INITIALLY DEFERRED
+      FOR EACH ROW WHEN (NEW.attempt = 2) EXECUTE FUNCTION hold_retry_commit()`;
+    await sql.begin(async tx => {
+      await tx`SELECT pg_advisory_xact_lock(3136007)`;
+      const pending = paidRequest(request, async () => {
+        sent++;
+        assertAccepted("dashscope", 403, '{"code":"AccessDenied.Unpurchased"}');
+        return { response: null };
+      });
+      await pollFor(async () => (await tx`SELECT 1 FROM pg_locks WHERE locktype='advisory' AND objid=3136007 AND NOT granted`)[0], "retry COMMIT", 10_000);
+      deadline.abort();
+      await assert.rejects(pending, { name: "AbortError" });
+    });
+    await sql.begin(async tx => { await tx`SELECT pg_advisory_xact_lock(3136007)`; });
+    await pollFor(async () => (await sql`SELECT 1 FROM receipts WHERE logical_key=${key} AND status='failed' AND attempts=1`)[0], "unused slot returned");
+    assert.equal(sent, 1);
+    assert.equal((await sql`SELECT 1 FROM receipt_attempts a JOIN receipts r ON r.id=a.receipt_id WHERE r.logical_key=${key}`).length, 1);
+  } finally {
+    await sql`DROP FUNCTION hold_retry_commit() CASCADE`;
   }
 });
 

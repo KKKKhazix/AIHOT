@@ -7,6 +7,8 @@
 //    caller. ops.recover releases it once after 30 minutes (operations/recover.ts), so a lost answer
 //    costs at most one repeat; after that it waits for the admin. A primary handed to a backup stays
 //    unknown for billing and is not automatically released or sent again.
+import { once } from "node:events";
+import { setTimeout as sleep } from "node:timers/promises";
 import { inBatches, sql, type Db } from "../db.ts";
 import { sha256, stableJson } from "../lib/ids.ts";
 import { shutdownSignal } from "../lib/shutdown.ts";
@@ -51,6 +53,27 @@ export class ProviderRejectedError extends Error {
     this.retryable = retryable;
     this.accessRefused = accessRefused;
   }
+}
+
+// 2026-12-14: DashScope denied an active model once, then accepted the same input unchanged.
+// Only this explicit rejection is safe to resend here. Keep the final failure a refusal, not an outage.
+class DashScopeAccessDenied extends ProviderRejectedError {}
+const ACCESS_RETRY_MS = [3_000, 10_000];
+// An earlier worker during deploy must not parse the intermediate record as a terminal HTTP 403.
+const ACCESS_RETRY_PENDING = "dashscope 403 AccessDenied.Unpurchased (retry scheduled)";
+export const ACCESS_RETRIES_EXHAUSTED = "after access retries: ";
+export const ACCESS_RETRY_INTERRUPTED = 'interrupted access retry: dashscope HTTP 403: {"code":"AccessDenied.Unpurchased"}';
+
+/** Before announcing an interrupted retry, make the rejection visible to older workers too.
+ * The next attempt may still be running, or carry the next denial itself. A transport error
+ * does not settle access. One minute allows both backoffs and a normal receipt reservation. */
+export async function settleInterruptedAccessRetries(now: number) {
+  await sql`UPDATE receipt_attempts a SET error = ${ACCESS_RETRY_INTERRUPTED}
+    WHERE service = 'dashscope' AND origin = 'live' AND status = 'failed' AND error = ${ACCESS_RETRY_PENDING}
+      AND started_at > ${new Date(now - 3600_000)} AND finished_at < ${new Date(now - 60_000)}
+      AND NOT EXISTS (SELECT 1 FROM receipt_attempts n WHERE n.receipt_id = a.receipt_id AND n.attempt = a.attempt + 1
+        AND (n.status IN ('pending', 'received') OR n.error IN (${ACCESS_RETRY_PENDING}, ${ACCESS_RETRY_INTERRUPTED})
+             OR n.error LIKE ${ACCESS_RETRIES_EXHAUSTED + "%"}))`;
 }
 
 /** Model calls are switched off (MODEL_CALLS_ENABLED=false), or the model has no address or key: nothing was sent. */
@@ -168,6 +191,9 @@ export function assertAccepted(service: string, status: number, body: string): v
   // Keep the structured code before truncating verbose text, so saved evidence classifies the same way.
   const detail = code ? JSON.stringify({ code, message: message.slice(0, 500) }) : body.slice(0, 500);
   const error = `${service} HTTP ${status}: ${detail}`;
+  if (service === "dashscope" && status === 403 && code === "AccessDenied.Unpurchased") {
+    throw new DashScopeAccessDenied(error, status, false, true);
+  }
   const accessRefused = providerAccessRefused(service, error);
   throw new ProviderRejectedError(error, status, status >= 500 || (status === 429 && !accessRefused), accessRefused);
 }
@@ -192,6 +218,8 @@ export interface ReceiptRequest {
   attemptTag?: string;
   /** A backup request continues this logical request without resending its unknown primary (marked on the primary). */
   fallbackFor?: string;
+  /** An overall caller deadline also bounds the wait between rejected attempts. */
+  deadline?: AbortSignal;
 }
 
 export interface ReceiptResult {
@@ -328,6 +356,12 @@ async function checkBudget(tx: Db, service: string, model?: string | null): Prom
  * A caller persisting business results completes the receipt in the same transaction.
  */
 export async function paidRequest(req: ReceiptRequest, call: () => Promise<CallOutcome>, beforeRequest?: (tx: Db) => Promise<void>): Promise<ReceiptResult> {
+  return paidAttempt(req, call, beforeRequest, 0);
+}
+
+async function paidAttempt(
+  req: ReceiptRequest, call: () => Promise<CallOutcome>, beforeRequest: ((tx: Db) => Promise<void>) | undefined, retry: number,
+): Promise<ReceiptResult> {
   const logicalKey = logicalKeyFor(req);
 
   const [saved] = await sql<Pick<ReceiptRow, "id" | "response">[]>`SELECT id, response FROM receipts
@@ -368,6 +402,7 @@ export async function paidRequest(req: ReceiptRequest, call: () => Promise<CallO
       const [r] = await tx<{ attempts: number }[]>`
         UPDATE receipts SET status = 'pending', attempts = attempts + 1, error = NULL, updated_at = now() WHERE id = ${existing.id} RETURNING attempts`;
       const attemptId = await startAttempt(tx, existing.id, r!.attempts, req);
+      req.deadline?.throwIfAborted(); // rolls back the reservation if admission outlasted the wait
       return { kind: "call" as const, id: existing.id, attemptId, hasStopRow };
     }
     const hasStopRow = await checkBudget(tx, req.service, req.model);
@@ -393,6 +428,16 @@ export async function paidRequest(req: ReceiptRequest, call: () => Promise<CallO
   }
 
   const { id: receiptId, attemptId, hasStopRow } = claimed;
+  if (retry && req.deadline?.aborted) {
+    // The deadline expired during COMMIT. No dispatch occurred, so return only our unused reservation.
+    await sql.begin(async tx => {
+      const [row] = await tx`UPDATE receipts SET status='failed', attempts=attempts-1, error=${ACCESS_RETRY_INTERRUPTED}, updated_at=now()
+        WHERE id=${receiptId} AND status='pending' AND attempts=(SELECT attempt FROM receipt_attempts WHERE id=${attemptId} AND status='pending')
+        RETURNING id`;
+      if (row) await tx`DELETE FROM receipt_attempts WHERE id=${attemptId}`;
+    });
+    req.deadline.throwIfAborted();
+  }
   const started = performance.now();
   let outcome: CallOutcome;
   try {
@@ -400,15 +445,29 @@ export async function paidRequest(req: ReceiptRequest, call: () => Promise<CallO
   } catch (error) {
     // The same classification the alert layer uses, narrowed to what no later request can avoid: an
     // account/spending refusal (not a throttle or a private resource) also stops new calls to the service.
+    const delay = error instanceof DashScopeAccessDenied ? ACCESS_RETRY_MS[retry] : undefined;
     const spendingRefused = error instanceof ProviderRejectedError && providerSpendingRefused(req.service, error.message);
     const status = error instanceof ProviderRejectedError ? "failed" : "unknown";
     // "unknown": the request may have reached the provider (timeout, reset): do not re-send automatically.
     const message = (error instanceof ProviderRejectedError ? error.message : String(error)).slice(0, 2000);
+    const attemptError = error instanceof DashScopeAccessDenied
+      ? (delay === undefined ? ACCESS_RETRIES_EXHAUSTED + message : ACCESS_RETRY_PENDING) : message;
     await sql.begin(async (tx) => {
       await tx`UPDATE receipts SET status = ${status}, error = ${message}, updated_at = now() WHERE id = ${receiptId}`;
-      await tx`UPDATE receipt_attempts SET status = ${status}, error = ${message}, latency_ms = ${Math.round(performance.now() - started)}, finished_at = now() WHERE id = ${attemptId}`;
+      await tx`UPDATE receipt_attempts SET status = ${status}, error = ${attemptError}, latency_ms = ${Math.round(performance.now() - started)}, finished_at = now() WHERE id = ${attemptId}`;
       if (spendingRefused) await stopForRefusal(tx, providerStopKey(req.service, req.model));
     });
+    if (delay !== undefined) {
+      // Release the transaction before sleeping. Reclaim the same key, checking reuse and budget again.
+      const signal = req.deadline ? AbortSignal.any([shutdownSignal.signal, req.deadline]) : shutdownSignal.signal;
+      await sleep(delay, undefined, { signal });
+      // The feedback caller can forward on time even if admission waits behind another transaction.
+      // The same deadline above prevents the waiting retry from ever dispatching after expiry.
+      const next = paidAttempt(req, call, beforeRequest, retry + 1);
+      if (!req.deadline) return next;
+      const deadline = req.deadline;
+      return Promise.race([next, once(deadline, "abort").then(() => { throw deadline.reason; })]);
+    }
     // The first transport failure needs the same durable identity as a later unknown-result retry.
     if (status === "unknown") throw new ReceiptUnknownError(receiptId, message, { cause: error });
     throw error;

@@ -297,12 +297,12 @@ test("adaptIntervals backs off non-T1 sources silent for 14+ days while keeping 
     "recovering to a shorter interval pulls an existing far next_fetch_at forward");
 });
 
-test("adaptIntervals keeps and converges 30-day zero-output sources at 1440m and restores them on new output", async () => {
+test("adaptIntervals preserves official channel pacing through 30 days of silence and backs off other dormant sources", async () => {
   const mk = async (
     id: string,
     kind: "rss" | "web_list" | "x_search",
-    tier: "T1" | "T2",
-    mode: "editorial" | "hot_signal",
+    tier: "T1" | "T1_5" | "T2",
+    mode: "editorial" | "hot_signal" | "isolated",
     config: Record<string, unknown>,
     createdDaysAgo: number,
     intervalMinutes: number,
@@ -318,9 +318,15 @@ test("adaptIntervals keeps and converges 30-day zero-output sources at 1440m and
   };
 
   const t1Zero = await mk("t1-zero", "rss", "T1", "editorial", { feedUrl: `https://example.com/t1z-${T}.xml` }, 45, 1440, [], 20);
+  const releaseLog = await mk("release-log", "web_list", "T1", "editorial", { url: `https://example.com/updates-${T}/`, parseMode: "docusaurus_changelog" }, 60, 10, ["watch"]);
   const t2Zero = await mk("t2-zero", "rss", "T2", "editorial", { feedUrl: `https://example.com/t2z-${T}.xml` }, 35, 30);
   const jinaZero = await mk("jina-zero", "web_list", "T1", "editorial", { url: `https://r.jina.ai/https://example.com/jz-${T}`, itemSelector: "a", linkSelector: "a" }, 40, 120);
   const xZero = await mk("x-zero", "x_search", "T2", "editorial", { query: `from:silent_${T}` }, 40, 1440);
+  const officialX = await mk("official-x", "x_search", "T1_5", "editorial", { query: "from:launch -filter:replies", publisherRole: "organization" }, 40, 1440, [], 20);
+  const personalX = await mk("personal-x", "x_search", "T1_5", "editorial", { query: "from:author -filter:replies", publisherRole: "person" }, 40, 30);
+  const moduleX = await mk("module-x", "x_search", "T1_5", "isolated", { query: "from:offers -filter:replies" }, 40, 1440, ["slow"]);
+  await sql`UPDATE sources SET cursor = ${sql.json({ lastTweetId: "100" })} WHERE id IN ${sql([officialX, personalX, moduleX])}`;
+  const devFeed = await mk("dev-feed", "rss", "T1_5", "editorial", { feedUrl: "https://example.com/api.xml", publisherRole: "organization" }, 21, 60);
   const usesZero = await mk("uses-zero", "rss", "T2", "editorial", { feedUrl: `https://example.com/uz-${T}.xml` }, 40, 1440, ["watch"]);
   const backfillOnly = await mk("backfill-only", "rss", "T2", "editorial", { feedUrl: `https://example.com/bf-${T}.xml` }, 45, 60);
   const freshZero = await mk("fresh-zero", "rss", "T1", "editorial", { feedUrl: `https://example.com/fz-${T}.xml` }, 10, 60);
@@ -339,29 +345,35 @@ test("adaptIntervals keeps and converges 30-day zero-output sources at 1440m and
     VALUES (${discArt}, ${discActive}, 'fetch', now() - interval '20 days')`;
 
   await adaptIntervals();
-  const ids = [t1Zero, t2Zero, jinaZero, xZero, usesZero, backfillOnly, freshZero, discActive];
+  const ids = [t1Zero, releaseLog, t2Zero, jinaZero, xZero, officialX, personalX, moduleX, devFeed, usesZero, backfillOnly, freshZero, discActive];
   const read = async () => Object.fromEntries((await sql<{ id: string; interval_minutes: number; next_fetch_at: Date | null }[]>`
     SELECT id, interval_minutes, next_fetch_at FROM sources WHERE id IN ${sql(ids)}`).map((r) => [r.id, r]));
 
   const before = await read();
-  assert.equal(before[t1Zero]!.interval_minutes, 1440, "30d-dormant T1 editorial source stays at 1440m instead of resetting to 10m");
+  assert.equal(before[t1Zero]!.interval_minutes, 10, "restore official feeds already slowed to daily checks");
+  assert.ok(before[t1Zero]!.next_fetch_at && before[t1Zero]!.next_fetch_at.getTime() <= Date.now() + 10 * 60_000,
+    "advance the next check even before the first new release");
+  assert.equal(before[releaseLog]!.interval_minutes, 10, "a quiet official changelog shared with another module stays fast");
   assert.equal(before[t2Zero]!.interval_minutes, 1440, "30d-dormant T2 editorial source converges from 30m to 1440m");
-  assert.equal(before[jinaZero]!.interval_minutes, 1440, "30d-dormant paid Jina listing converges to 1440m");
+  assert.equal(before[jinaZero]!.interval_minutes, 120, "quiet paid official listing stays at its two-hour ceiling");
+  assert.equal(before[officialX]!.interval_minutes, 30, "an official X account returns to half-hourly checks");
+  assert.ok(before[officialX]!.next_fetch_at && before[officialX]!.next_fetch_at.getTime() <= Date.now() + 30 * 60_000);
+  assert.equal(before[personalX]!.interval_minutes, 1440, "an employee's personal account is still eligible for daily checks");
+  assert.equal(before[moduleX]!.interval_minutes, 90, "an official X account outside the news retains the module's pace");
+  assert.equal(before[devFeed]!.interval_minutes, 60, "an official developer feed avoids the 14-day backoff");
   assert.equal(before[xZero]!.interval_minutes, 1440, "30d-dormant sharded X source stays at 1440m");
   assert.equal(before[usesZero]!.interval_minutes, 1440, "30d-dormant module-used source stays at 1440m");
   assert.equal(before[backfillOnly]!.interval_minutes, 1440, "backfill-only output does not prevent 30d dormancy");
   assert.equal(before[freshZero]!.interval_minutes, 10, "source younger than 30 days keeps normal T1 10m cadence");
   assert.equal(before[discActive]!.interval_minutes, 180, "source with non-backfill discovery within 30d recovers from 1440m (14d-dormant T2 -> 180m)");
 
-  // Once a 30d-dormant T1 source produces a fresh non-backfill article, adaptIntervals restores 10m and pulls next_fetch_at forward.
+  // Other dormant sources still return to their normal cadence on new output.
   const wokeArt = `d30-woke-${T}`;
   await sql`INSERT INTO articles (id, source_id, identity_key, url, title, discovered_at, timeline_at, backfill)
-    VALUES (${wokeArt}, ${t1Zero}, ${wokeArt}, ${`https://example.com/${wokeArt}`}, 'Woke up', now() - interval '1 hour', now() - interval '1 hour', false)`;
+    VALUES (${wokeArt}, ${t2Zero}, ${wokeArt}, ${`https://example.com/${wokeArt}`}, 'Woke up', now() - interval '1 hour', now() - interval '1 hour', false)`;
   await adaptIntervals();
   const after = await read();
-  assert.equal(after[t1Zero]!.interval_minutes, 10, "30d-dormant T1 source restores to 10m on new non-backfill article");
-  assert.ok(after[t1Zero]!.next_fetch_at && after[t1Zero]!.next_fetch_at.getTime() <= Date.now() + 15 * 60_000,
-    "recovering from 1440m pulls far-out next_fetch_at forward");
+  assert.equal(after[t2Zero]!.interval_minutes, 60, "a fresh article restores hourly checks for a quiet T2 feed");
 
   // Dormant 1440m standalone source keeps >= 1440m next_fetch_at even on ordinary fetch failure (never shortened to 360m).
   const failingDormant = await mk("fail-dormant", "rss", "T2", "editorial", { feedUrl: "http://127.0.0.1:1/unreachable.xml" }, 45, 1440);

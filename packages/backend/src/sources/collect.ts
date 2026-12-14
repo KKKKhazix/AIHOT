@@ -789,15 +789,19 @@ const shardMinutes = (s: Pick<SourceRow, "participation_mode" | "uses"> & { tier
 const paidListing = sql`coalesce(config->>'url', '') LIKE ${JINA_URL_PATTERN}`;
 /** They are not looked at more than hourly: busy ones would outrun Jina's daily budget. */
 export const PAID_LISTING_FLOOR = 60;
-/** Sources older than 30 days with strictly zero non-backfill output converge to once-daily polling. */
+/** Daily polling for sources eligible for inactivity backoff. */
 export const DORMANT_30D_MINUTES = 1440;
 
-/**
- * Daily: adapt each source's interval to its recent output (active 15 min … quiet 120 min, 14-day
- * backoff for quiet non-T1 sources, and once-daily 1440 min convergence for sources older than 30
- * days with strictly zero non-backfill articles and discoveries in the last 30 days).
- * hot_signal sources are allowed to be slower; the source's other uses may ask for it sooner while active.
- */
+/** Official publishers keep their channel's normal pace even between launches. Some official
+ * X accounts tracked by modules have no publisher role because they don't publish to the news. */
+function keepsReleasePace(s: Pick<SourceRow, "tier" | "kind" | "config" | "uses">): boolean {
+  if (s.tier === "T1") return true;
+  if (s.tier !== "T1_5") return false;
+  return s.config.publisherRole === "organization"
+    || (s.kind === "x_search" && s.config.publisherRole == null && s.uses.length > 0);
+}
+
+/** Daily: adapt to recent output. Eligible sources slow after 14 silent days and go daily after 30. */
 export async function adaptIntervals(): Promise<{ updated: number }> {
   const rows = await sql<Array<Pick<SourceRow, "id" | "tier" | "participation_mode" | "uses" | "kind" | "config" | "cursor"> & { paid_listing: boolean; per_day: number; dormant_14d: boolean; dormant_30d: boolean }>>`
     SELECT s.id, s.tier, s.participation_mode, s.uses, s.kind, s.config, s.cursor, ${paidListing} AS paid_listing,
@@ -814,14 +818,11 @@ export async function adaptIntervals(): Promise<{ updated: number }> {
   let updated = 0;
   for (const r of rows) {
     const perDay = Number(r.per_day);
-    // Free first-party (T1) editorial HTTP feeds/listings are polled every 10 minutes so official announcements
-    // surface promptly (conditional HTTP 304 keeps unchanged checks lightweight). Paid/X T1 editorial sources keep
-    // their normal 2h ceiling (never backed off to 4h). Other free editorial sites check at least hourly (backing
-    // off to 3h after 14 silent days); non-T1 editorial X and paid Jina listings stop at two hours (4h after 14
-    // silent days, hourly floor for Jina); hot signals wait up to 3h (6h after 14 silent days). Sources older
-    // than 30 days with strictly zero non-backfill output over the last 30 days stay at or converge to 1440m.
+    // Only direct first-party editorial feeds and listings use the fast HTTP cadence.
+    // X keeps its normal group pace and paid listings retain their cost floor.
     const firstPartyFast = r.tier === "T1" && r.participation_mode === "editorial" && r.kind !== "x_search" && !r.paid_listing;
-    const dormant = Boolean(r.dormant_14d) && !(r.tier === "T1" && r.participation_mode === "editorial");
+    const canBackOff = !keepsReleasePace(r);
+    const dormant = canBackOff && r.dormant_14d;
     const max = firstPartyFast
       ? 10
       : r.participation_mode === "hot_signal"
@@ -833,7 +834,7 @@ export async function adaptIntervals(): Promise<{ updated: number }> {
     // X accounts read by shard follow the shard's pace, whatever their own volume.
     const own = shardHandle(r) ? shardMinutes(r) : perDay <= 0.15 ? max : Math.round(Math.min(max, Math.max(min, (24 * 60) / (perDay * 3))));
     // Another use may want the source sooner, never later, and a paid listing still waits its hour.
-    const target = r.dormant_30d
+    const target = canBackOff && r.dormant_30d
       ? DORMANT_30D_MINUTES
       : Math.max(r.paid_listing ? PAID_LISTING_FLOOR : 1, Math.min(own, usePace(r.uses)));
     const res = await sql`UPDATE sources SET interval_minutes = ${target},

@@ -7,7 +7,9 @@
 	header ?X-Content-Type-Options "nosniff"
 	header ?Referrer-Policy "strict-origin-when-cross-origin"
 	header ?Permissions-Policy "camera=(), microphone=(), geolocation=()"
+	# The API counts per-address limits (feedback, ingest) by X-Real-IP. Behind a CDN, list its ranges
+	# in the global `servers { trusted_proxies static <ranges> }` option so {client_ip} is the reader's address.
 	reverse_proxy api:3000 {
-		header_up X-Real-IP {remote_host}
+		header_up X-Real-IP {client_ip}
 	}
 }

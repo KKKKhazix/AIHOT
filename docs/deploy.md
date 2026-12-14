@@ -57,6 +57,44 @@ docker compose --profile https up -d --build
 
 MCP 默认接受 `SITE_URL` 的主机以及 `localhost`、`127.0.0.1`、`[::1]`。额外主机用 `MCP_ALLOWED_HOSTS` 配置，以逗号分隔，例如 `extra.example:8443,[2001:db8::1]`。主机名不区分大小写，IPv6 必须加方括号；可带 0–65535 的十进制端口，匹配时忽略端口。包含路径、用户信息或非法端口的配置不会生效。`127.1` 等别名需要明确列入；此配置只影响 Host 校验，不扩大浏览器 Origin 许可。
 
+### 通知目的地
+
+飞书报告推送需要同时在 `.env` 设置 `FEISHU_CONTENT_PUSH_ENABLED=true` 和报告群机器人的 `FEISHU_REPORT_WEBHOOK_URL`，并在数据库启用报告目的地。总开关只接受小写 `true`，配置地址和总开关不会自动启用目的地。修改 `.env` 后要让 worker 重新加载配置；Docker 部署在项目目录执行 `docker compose up -d --force-recreate worker`，非 Docker 部署重启 worker。启用后只推新发布的当期报告。
+
+worker 启动时调用 `ensureContentTargets()` 建立默认目的地；报告群的键是 `feishu-reports`，新建时关闭，已有设置不会被覆盖。以下命令在项目目录执行，通过 worker 的数据库配置操作，不发送 webhook。先查询：
+
+```bash
+docker compose exec -T worker node --input-type=module -e '
+import { listTargets } from "./packages/backend/src/admin/settings.ts";
+import { closeDb } from "./packages/backend/src/db.ts";
+try { console.log(await listTargets()); } finally { await closeDb(); }
+'
+```
+
+如果列表中没有目标，先启动 worker 完成初始化，再查询。启用报告群：
+
+```bash
+docker compose exec -T worker node --input-type=module -e '
+import { setTargetEnabled } from "./packages/backend/src/admin/settings.ts";
+import { closeDb } from "./packages/backend/src/db.ts";
+try { console.log(await setTargetEnabled("feishu-reports", true, "启用报告推送", "operator")); } finally { await closeDb(); }
+'
+```
+
+把原因和操作者改成实际值；`reason` 必须有非空内容。关闭时把 `true` 改为 `false` 并填写关闭原因。目标不存在时返回 `null`。重复开启会保留原来的 `enabled_at`；关闭后重新开启会刷新该时间。每次对已有目标的操作都会写审计，动作分别是 `notify.enable` 和 `notify.disable`。
+
+再次运行查询，确认目标的 `enabled` 和 `enabled_at`；再查询审计记录，确认操作人、原因、前后状态及动作：
+
+```bash
+docker compose exec -T worker node --input-type=module -e '
+import { auditHistory } from "./packages/backend/src/audit.ts";
+import { closeDb } from "./packages/backend/src/db.ts";
+try { console.log(await auditHistory("notify-target:feishu-reports")); } finally { await closeDb(); }
+'
+```
+
+非 Docker 部署在项目目录把以上命令的 `docker compose exec -T worker node` 换成 `node --env-file=.env`，并确保 `.env` 中的 `DATABASE_URL` 指向该站数据库。其他目的地用同样方法操作：飞书内容主群 `feishu-content-main`、镜像群 `feishu-content-mirror`，钉钉内容群 `dingtalk-content-main`；查询审计时也替换 `notify-target:` 后面的键。钉钉还需设置 `DINGTALK_CONTENT_PUSH_ENABLED=true` 和 `DINGTALK_PUSH_WEBHOOK_URL`，机器人启用加签时设置 `DINGTALK_PUSH_SECRET`。
+
 前面有 Nginx、CDN 这类缓存时，要遵循应用返回的缓存期限（`Cache-Control`）：公开网页、导航数据、API、RSS、条目 Markdown、报告分享图、站点地图，以及接入说明 `/api/v1/agent` 和 `/openapi-v1.json`（五分钟到期后也要重新验证），都不要另加更长的缓存期，不要在到期后离线返回旧内容，也不要在转发旧响应时重新起算它的寿命；不要让代理和 CDN 叠加缓存动态内容。框架不代管自建站的 CDN，也不替它清缓存。
 
 ### 更新
@@ -70,7 +108,7 @@ MCP 默认接受 `SITE_URL` 的主机以及 `localhost`、`127.0.0.1`、`[::1]`�
   - 新增“大量信源抓取失败”：开着采集时，最近一次抓取失败的信源不少于 50 个、且占最近抓取过的信源 15% 以上，按“读者受影响”一级告警，多半是服务器连外网的线路或代理断了。
   - 选填的 `WEBHOOK_HUB_URL`、`WEBHOOK_HUB_KEY`（协议见 `.env.example`）：配好后（还要 `FEISHU_INTERNAL_ENABLED=true`），“读者受影响”和“今天要处理”两级的告警先交给你自己的自动处理服务，交出去 1 小时（读者受影响）或 3 小时（今天要处理）后还没恢复，或者同一个问题一天里第三次交出去，才发给你；只有你能处理的（比如模型服务拒绝调用、要核对账号或额度）照常立刻发。09:00 的系统日报被它收下就不再发给你。发给你本人的消息也先交给它的 `/tell`，没收下再走飞书。超过 30 分钟送不出去，会告警“自动处理暂时接不到任务”，这期间告警直接发给你。不配置就和原来一样。以前代码里读过、没写进文档的 `AGENT_WEBHOOK_URL`、`AGENT_WEBHOOK_KEY` 不再读取，请求格式也换了，用过的照 `.env.example` 改。
   - 告警群机器人（`FEISHU_ALERT_WEBHOOK_URL`）一次只发一条，等上一条有答复或失败后再隔 600 毫秒发下一条，不会超过飞书自定义机器人的频率限制。
-  - 飞书报告推送默认关闭。启用时在 `.env` 设置总开关 `FEISHU_CONTENT_PUSH_ENABLED=true`，填写报告群自定义机器人的 `FEISHU_REPORT_WEBHOOK_URL`，让 worker 用新配置启动（Docker 部署需重建 worker 容器），再到后台「设置 → 通知目的地」启用「飞书日报、周报、月报」。只推启用后新发布的当期报告。日报卡片列出要闻、看点和快讯的简短摘要及原文入口，超长时按新闻条目拆卡。每张卡片都提供「阅读完整报告」按钮。
+  - 飞书报告推送默认关闭，启用方法见[通知目的地](#通知目的地)。日报卡片列出要闻、看点和快讯的简短摘要及原文入口，超长时按新闻条目拆卡。每张卡片都提供「阅读完整报告」按钮。
 - **模型服务拒绝调用后的暂停**：拒绝之前已经发出的请求后来成功了，不再解除暂停（它可能用掉了最后的额度），只有拒绝之后发出的请求成功才解除。拒绝时也不再顺手删掉其他模型一天前已经过期的暂停记录：两个模型同时被拒会互相等对方的行锁，死锁后丢掉那次拒绝；过期的暂停本就不再生效，留在 `settings` 里，等那个模型下一次调用成功时删掉。
 - **图片**：网页上的图片先给 AVIF（`<picture>`，不支持的浏览器照旧用原来的格式）。AVIF 版本由 worker 在后台按需生成，比原来的格式小一成以上才保留，生成好之前先返回原来的格式；图片缓存会多占一些空间。源站拒绝或已删除（401、403、404、410）的图片，失败结果缓存 6 小时，不再每分钟回源。
 - **备份**：每个文件只上传一次，放在一个前缀下（见下方 [备份](#备份)）；原来每天都传一份到 `daily/`、周日和每月 1 日再各多传一份。按前缀设过过期规则的，核对一下。没有附件时只传 `.dump`，不再生成空的文件包。
@@ -133,7 +171,7 @@ docker compose run --rm setup && docker compose up -d
 
 #### 钉钉内容推送（2026 年 11 月 6 日）
 
-新增一个可选的推送渠道：精选卡片可以推到钉钉群（自定义机器人，markdown 消息，支持加签）。没有迁移必做事项，`setup` 启动时自动执行；已有的飞书推送部署升级后行为不变。要用的话在 `.env` 里设 `DINGTALK_CONTENT_PUSH_ENABLED=true` 和 `DINGTALK_PUSH_WEBHOOK_URL`（机器人开了加签再设 `DINGTALK_PUSH_SECRET`），然后到后台“设置 → 通知目的地”启用“钉钉内容群”，与飞书内容推送互相独立、可同时开。详见 `.env.example` 里的说明。
+新增一个可选的推送渠道：精选卡片可以推到钉钉群（自定义机器人，markdown 消息，支持加签）。没有迁移必做事项，`setup` 启动时自动执行；已有的飞书推送部署升级后行为不变。配置和启用方法见[通知目的地](#通知目的地)，与飞书内容推送互相独立、可同时开。
 
 日报缺期告警按北京时间的具体日期跟踪，跨午夜不会自动恢复；只有对应日报存在才发恢复通知。新缺期检查最近 7 个日历日（含今天），不早于最早的日报或 reports.compose 运行记录；没有历史记录时只检查今天。已告警的日期在这 7 天里一直跟踪，关闭采集/模型或 worker 启动宽限期也不会把缺期当成恢复；超出 7 天仍没有日报的，发一条“没能补出、停止提醒”后不再提醒。旧的 report.daily 状态自动按首次告警时间迁移，保留提醒间隔。出刊后两小时告警、每小时提醒及飞书开关保持不变；无需数据库迁移。自定义 responder 若按旧 `report.daily` 精确匹配，需改为识别 `report.daily:YYYY-MM-DD` 日期键。
 

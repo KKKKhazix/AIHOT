@@ -163,7 +163,7 @@ export interface EngineHooks {
 }
 
 export interface ServerErrorEvent {
-  source: "api" | "media" | "worker";
+  source: "api" | "media" | "worker" | "web";
   phase: "request" | "job";
   msg: string;
   error: unknown;

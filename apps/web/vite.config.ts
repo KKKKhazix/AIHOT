@@ -58,7 +58,8 @@ function privateClientSourcemaps(): Plugin {
     name: "aihot-private-sourcemaps",
     apply: "build",
     configEnvironment(name, config) {
-      if (name === "client") return { build: { ...config.build, sourcemap: "hidden" } };
+      // Keep logical assignment and optional chaining out of the shared chunk on older Blink shells.
+      if (name === "client") return { build: { ...config.build, target: ["chrome79", "safari16", "firefox104"], sourcemap: "hidden" } };
       return undefined;
     },
     async closeBundle() {

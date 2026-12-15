@@ -35,7 +35,16 @@ function signatureOf(type: string, message: string, top?: string): string {
   return createHash("sha256").update(`web|${type}|${norm}|${topFile}`).digest("hex").slice(0, 16);
 }
 
-export function logError(error: unknown, context: { msg: string; reqId?: string | null; method?: string; path?: string; status?: number; upstreamRequestId?: string | null }) {
+interface ErrorContext { msg: string; reqId?: string | null; method?: string; path?: string; status?: number; upstreamRequestId?: string | null }
+type Report = (error: unknown, context: ErrorContext) => void;
+let report: Report | null = null;
+
+export function setWebErrorReporter(next: Report | null) {
+  report = next;
+}
+
+export function logError(error: unknown, context: ErrorContext) {
+  report?.(error, { ...context, path: context.path?.split("?")[0] });
   const details = (value: unknown) => {
     if (value instanceof Error) {
       const top = topWebFrame(value.stack);

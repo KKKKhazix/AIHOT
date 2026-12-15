@@ -10,6 +10,7 @@ import { documentRead, setLocalApiTransport } from "./lib/api.server.ts";
 import { handleError } from "./lib/errors.server.ts";
 
 export { setLocalApiTransport };
+export { setWebErrorReporter } from "./lib/errors.server.ts";
 
 /** Per-request tracker: marks requests whose root loader ran (matched page, not an unmatched 404). */
 const matchedRequestIds = new Set<string>();

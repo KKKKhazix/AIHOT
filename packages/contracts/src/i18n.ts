@@ -70,4 +70,4 @@ export function translator(locale: Locale): Translate {
 
 /** Names in an English sentence: "A", "A and B", "A, B and C". */
 export const namesEn = (names: string[]): string =>
-  names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)}` : names.join("");
+  names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}` : names.join("");

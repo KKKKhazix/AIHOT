@@ -148,7 +148,7 @@ const ENGINE_TABS: Tab[] = [
 /** The tab bar: the engine's, the modules' before 我的. */
 export function tabs(locale: Locale): Tab[] {
   const modules = webModules().flatMap((m) => m.tabs ?? []).filter((t) => inLanguage(t.to, locale));
-  return [...ENGINE_TABS.slice(0, -1).filter((t) => inNav(t.to)), ...modules, ENGINE_TABS.at(-1)!];
+  return [...ENGINE_TABS.slice(0, -1).filter((t) => inNav(t.to)), ...modules, ENGINE_TABS[ENGINE_TABS.length - 1]!];
 }
 
 /**

@@ -27,7 +27,11 @@ export const LEAVE_MS: Record<PresenceMotion, number> = {
 };
 
 /** A drawing's dots growing in: past their size and back, as the site's confirmations do (--ease-spring). */
-export const easeOutBack = (p: number) => 1 + 2.2 * (p - 1) ** 3 + 1.2 * (p - 1) ** 2;
+export function easeOutBack(p: number): number {
+  const remaining = 1 - p;
+  // Factoring out p keeps the scale nonnegative even at the start of a frame.
+  return p * (1 + remaining + 2.2 * remaining ** 2);
+}
 
 /** Repeatable visual noise: the same source or issue keeps the same drawing. */
 export function seededRandom(seed: number) {

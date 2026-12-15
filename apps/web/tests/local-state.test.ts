@@ -142,6 +142,37 @@ test("appearance startup applies a saved browser font before rendering and safel
   }
 });
 
+test("older browsers can apply a reader's theme and return to the system colours", async (t) => {
+  const { state } = await reader();
+  const attributes = new Map<string, string>();
+  const themeTag = (scheme: string) => ({
+    getAttribute: (name: string) => name === "media" ? `(prefers-color-scheme: ${scheme})` : null,
+    content: "",
+  });
+  // Older Chrome can read the media attribute without exposing HTMLMetaElement.media.
+  const tags = [themeTag("light"), themeTag("dark")];
+  const originalDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
+  Object.defineProperty(globalThis, "document", {
+    configurable: true,
+    value: {
+      documentElement: { setAttribute: (key: string, value: string) => { attributes.set(key, value); } },
+      querySelectorAll: () => tags,
+    },
+  });
+  t.after(() => {
+    if (originalDocument) Object.defineProperty(globalThis, "document", originalDocument);
+    else Reflect.deleteProperty(globalThis, "document");
+  });
+
+  state.applyTheme("dark", false);
+  assert.equal(attributes.get("data-theme"), "dark");
+  assert.deepEqual(tags.map(tag => tag.content), [state.THEME_COLOR.dark, state.THEME_COLOR.dark]);
+
+  state.applyTheme("light", true);
+  assert.equal(attributes.get("data-theme"), "light");
+  assert.deepEqual(tags.map(tag => tag.content), [state.THEME_COLOR.light, state.THEME_COLOR.dark]);
+});
+
 test("font choices survive version-1 backups and denied writes without touching existing reader data", async () => {
   const { state, setDenied } = await reader();
   state.setFontPreference("browser");

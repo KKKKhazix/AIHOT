@@ -274,14 +274,14 @@ function fromDocusaurusChangelog(html: string, base: string, source: SourceRow):
   return out;
 }
 
-/** Markdown documentation keeps section addresses in explicit {% id="…" %} heading annotations. */
+/** Markdown documentation keeps section addresses in explicit {#…} or {% id="…" %} heading annotations. */
 function fromMarkdownChangelog(markdown: string, base: string, source: SourceRow): Candidate[] {
   const tokens = marked.lexer(markdown);
   const out: Candidate[] = [];
   for (let i = 0; i < tokens.length; i++) {
     const heading = tokens[i]!;
     if (heading.type !== "heading" || heading.depth !== 2) continue;
-    const anchor = /\s+\{%\s*id="([\w-]+)"\s*%\}\s*$/.exec(heading.text);
+    const anchor = /\s+\{(?:#([\w-]+)|%\s*id="([\w-]+)"\s*%)\}\s*$/.exec(heading.text);
     if (!anchor) continue;
     const title = heading.text.slice(0, anchor.index).trim();
     let end = i + 1;
@@ -290,7 +290,7 @@ function fromMarkdownChangelog(markdown: string, base: string, source: SourceRow
       if (next.type === "heading" && next.depth <= 2) break;
       end++;
     }
-    const url = `${base.replace(/#.*$/, "")}#${anchor[1]}`;
+    const url = `${base.replace(/#.*$/, "")}#${anchor[1] ?? anchor[2]}`;
     if (!allowed(url, source)) continue;
     const bodyHtml = sanitizeBody(marked.parser(tokens.slice(i + 1, end), { async: false }), base);
     out.push({ url, title, ...readPublicationDate(title, source.config.publishedAtUtcOffset), bodyHtml, bodyText: stripTags(bodyHtml), bodyStatus: "ok" });

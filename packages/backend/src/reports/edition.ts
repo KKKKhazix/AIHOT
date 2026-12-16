@@ -480,13 +480,13 @@ export async function dailyEdition(date: string, start: Date, end: Date): Promis
     const storyId = rep.story_id;
     const previous = storyId === null ? null : memory.stories.get(storyId) ?? null;
     const score = Math.max(rep.score ?? 0, ...fs.filter((f) => f.selected).flatMap((f) => f.rows.map((r) => r.score ?? 0)));
-    // When a product-launch post leads a headline release event whose same fact or sibling
+    // When a post of the pack's lead category (RELEASE.leadCategory) leads a headline release event whose same fact or sibling
     // official fact explicitly announces the release, keep the event in the release section and count.
     const officialReleasePriority = Math.min(
       3,
       ...fs.flatMap((f) => f.rows.filter((r) => isRelease(r.category, r.tags)).map((r) => representativePriority(r))),
     );
-    const alignedRelease = RELEASE !== null && rep.category === "ai-products" && !previous && (
+    const alignedRelease = RELEASE?.leadCategory !== undefined && rep.category === RELEASE.leadCategory && !previous && (
       (rep.fact_id !== null && releaseFacts.has(rep.fact_id)) || officialReleasePriority < 3
     );
     const category = alignedRelease ? RELEASE!.category : rep.category;

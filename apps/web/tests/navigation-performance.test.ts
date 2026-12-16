@@ -146,6 +146,27 @@ test('hover downloads nothing, a press fetches article data once for its click, 
   }finally{failing='';await context.close();}
 });
 
+test('readers can open an article from a homepage with a double slash and return to their filter', async () => {
+  const context = await chrome.newContext();
+  const page = await context.newPage();
+  const home = origin + '//?category=ai-models';
+  try {
+    await visit(page, home);
+    await expect(page).toHaveURL(home);
+    const link = page.getByRole('link', { name: '分类 ai-models', exact: true });
+    await link.hover();
+    await page.mouse.down();
+    await expect(link).toBeVisible();
+    await page.mouse.up();
+    await expect(page.getByText('固定正文', { exact: true })).toBeVisible();
+    await page.goBack();
+    await expect(page).toHaveURL(home);
+    await expect(link).toBeVisible();
+  } finally {
+    await context.close();
+  }
+});
+
 test('SSR all-pages and report kinds return offline with their own content',async()=>{
   const context=await chrome.newContext();const page=await context.newPage();
   try{

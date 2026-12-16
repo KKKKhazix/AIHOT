@@ -137,6 +137,10 @@ docker compose run --rm setup && docker compose up -d
 
 下面按时间从新到旧列出每次更新要注意的事。
 
+#### 日报发布对齐的领头分类（2026 年 12 月 16 日）
+
+没有迁移。`industry/taxonomy.ts` 的 `RELEASE` 多了可选的 `leadCategory`：这类发布常由另一类报道领头时写那一类（示例行业包是 `ai-products`，产品帖先发新模型），同一件事另有官方的发布报道，日报就把它算进发布栏和报头计数。以前这一类在引擎里固定是 `ai-products`；自己改过 `RELEASE` 的站，要保留这种对齐就补上 `leadCategory`，不填就不对齐。
+
 #### 合并网页 SSR 与 API 为单进程（2026 年 12 月 11 日）
 
 没有迁移。网页服务端渲染已直接并入 `apps/api/src/main.ts`，不再需要单独启动 `web` 容器或 `apps/web/server.ts`，也不再需要 `API_FALLBACK_URL` 与 `TRUST_PROXY`。Docker 部署更新后直接由 `api` 容器在 3000 端口对外提供网页与全部接口（`docker compose up -d --build --remove-orphans` 会自动清理旧的 `web` 容器）；自定义 Nginx / Caddy 反向代理指向原 `web:3000` 的配置请改为 `api:3000`。

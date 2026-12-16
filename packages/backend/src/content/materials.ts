@@ -539,7 +539,7 @@ export async function reviseMaterial(db: Db, articleId: string, revision: { set:
   if (needsRepublish) {
     const published = await publishArticleTx(db as Tx, articleId);
     await emit("articleChanged", {
-      id: articleId, kind: "content", reduced: published?.reduced, reason: "material revision",
+      id: articleId, kind: "content", reduced: published?.reduced, materialRevision: true, reason: "material revision",
       ...(previousMediaUrls.length ? { extraMediaUrls: previousMediaUrls } : {}),
     }, db);
   }

@@ -227,10 +227,13 @@ export async function readJsonList(source: SourceRow, opts: { force?: boolean } 
       throw new FetchError("response is not JSON");
     }
   }
-  const itemsPath = c.itemsPath || c.jsonKey || undefined;
-  let items = itemsPath ? getPath(data, itemsPath) : data;
-  if (c.itemsObjectValues && items && typeof items === "object" && !Array.isArray(items)) items = Object.values(items);
-  if (!Array.isArray(items)) throw new FetchError(notAnArray(data, items, itemsPath));
+  const paths = Array.isArray(c.itemsPath) ? c.itemsPath : [c.itemsPath || c.jsonKey || undefined];
+  const items = paths.flatMap((path) => {
+    let list = path ? getPath(data, path) : data;
+    if (c.itemsObjectValues && list && typeof list === "object" && !Array.isArray(list)) list = Object.values(list);
+    if (!Array.isArray(list)) throw new FetchError(notAnArray(data, list, path));
+    return list;
+  });
 
   const out: Candidate[] = [];
   for (const item of items) {

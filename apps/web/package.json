@@ -28,6 +28,6 @@
     "@types/react-dom": "19.3.0",
     "light-my-request": "6.6.0",
     "tailwindcss": "4.3.3",
-    "vite": "8.3.3"
+    "vite": "8.3.7"
   }
 }

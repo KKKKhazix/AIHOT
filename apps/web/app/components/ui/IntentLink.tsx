@@ -46,6 +46,9 @@ function PressedPrefetch({ to }: Pick<LinkProps, "to">) {
   const href = useHref(localizeTo(to, useLocale()));
   const context = useContext(UNSAFE_DataRouterContext);
   const framework = useContext(UNSAFE_FrameworkContext);
+  // React Router resolves the current path as a URL during prefetch. A leading double slash
+  // is treated as an authority, and the slash-only homepage aliases throw instead.
+  if (location.pathname.startsWith("//")) return null;
   // Router prefetch loads chunks but opts clientLoader routes out of data prefetch. Their
   // serverLoader still reads this same single-fetch URL; prefetch it with the same browser TTL.
   const target = new URL(href, 'http://page.local');

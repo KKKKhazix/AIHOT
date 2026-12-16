@@ -2,7 +2,7 @@
 // on-screen anchor (card key + offset), keyed by the history entry. Session-scoped, not a contract.
 
 import { useEffect } from "react";
-import { sessionCache } from "./session-cache";
+import { sessionCache } from "./session-cache.ts";
 
 const PREFIX = "aihot:list:";
 const MAX_AGE_MS = 30 * 60 * 1000;
@@ -29,8 +29,9 @@ export function isReload(): boolean {
 export function saveSnapshot<T>(historyKey: string, data: T, flush = false) {
   let anchor: ListSnapshot<T>["anchor"] = null;
   // Cards follow vertical order. A closing date still has clipped children until its animation
-  // ends; exclude them so only the visible list participates in the position search.
-  const cards = document.querySelectorAll<HTMLElement>("[data-card-key]:not(.fx-collapse.fx-exit *)");
+  // ends. Check ancestors separately because older Blink rejects a complex :not() selector.
+  const cards = Array.from(document.querySelectorAll<HTMLElement>("[data-card-key]"))
+    .filter(card => !card.parentElement?.closest(".fx-collapse.fx-exit"));
   const head = cards[0]?.getBoundingClientRect();
   let start = 0;
   // Near the top one read is enough; deep returns use a logarithmic search.

@@ -245,6 +245,7 @@ export function llmsTxtEn(opts: LlmsAvailability): string {
     ["/claude-reset", "Claude Reset Tracker"],
     ["/antigravity-reset", "Antigravity Reset Tracker"],
     ["/grok-bot-reset", "Grok Bot Reset Tracker"],
+    ["/minimax-reset", "MiniMax Reset Tracker"],
   ];
   const activeResets = resetTrackers.filter(([p]) => enAvailable(p));
   if (activeResets.length) {

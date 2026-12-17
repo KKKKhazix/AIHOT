@@ -201,6 +201,7 @@ export const REGISTERED_HUB_MENTIONS: ReadonlyArray<{ module: string; href: stri
   { module: "codex-reset", href: "/claude-reset", names: ["Claude 额度重置", "Claude quota reset"] },
   { module: "codex-reset", href: "/antigravity-reset", names: ["Antigravity 额度重置", "Antigravity quota reset"] },
   { module: "codex-reset", href: "/grok-bot-reset", names: ["Grok Bot 额度重置", "Grok Bot quota reset"] },
+  { module: "codex-reset", href: "/minimax-reset", names: ["MiniMax 额度重置", "MiniMax 重置卡", "MiniMax quota reset"] },
   { module: "free-tokens", href: "/free-tokens", names: ["Token 羊毛", "免费 Token", "免费 API 额度"] },
 ];
 

@@ -1,16 +1,10 @@
-// What a module's web.tsx (modules/<name>/web.tsx) may add to the engine's pages: navigation entries and
-// the parts of a few pages that leave room for them. Its own pages come from its module.ts (routes.ts).
-// The site's list is read through site-modules.ts.
-//
-// Every page loads web.tsx. A part only one page draws is given as its loader (`Part`), so it ships with that
-// page's code: the page waits for its parts while its own code loads (site-modules.ts `loadParts`) and then
-// renders them like any import.
+// Shared web contributions come from site/modules/web.ts. Topic and agent page parts are registered
+// in the site's web-topic.ts and web-agent.ts so their code loads with those routes.
+// A module's own routes come from its module.ts (routes.ts).
 import type { ComponentType, ReactNode } from "react";
 import type { TopicSummary } from "@aihot/contracts/site";
 import type { NavItem, Tab } from "./components/shell/nav";
 import type { Text } from "./lib/i18n";
-
-export type Part<T> = () => Promise<{ default: T }>;
 
 /** What each panel of the agent page, and each module's part drawn on it, is given (routes/agent.tsx). */
 export interface AgentPanelProps {
@@ -134,8 +128,6 @@ export interface WebModule {
     /** Headers for a counted page, sent to the API after its HTTP status is known. */
     documentHeaders?: (request: Request) => Record<string, string> | undefined;
   };
-  agent?: Part<AgentPart>;
-  topicPage?: Part<TopicPagePart>;
   /** Paths of the marks it serves that are drawn in white, for a dark tile (components/BrandMark.tsx). */
   darkMarks?: string[];
   /** The starred page (routes/starred.tsx): buttons ahead of 导入文件 that bring stars in from elsewhere, each resolving to the line it reports. */

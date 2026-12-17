@@ -18,7 +18,6 @@ import { PhoneBar } from "../components/shell/PhoneBar";
 import { navUp } from "../components/shell/nav";
 import type { Screen } from "../components/shell/screens";
 import type { TopicPagePart } from "../modules";
-import { loadParts } from "../site-modules";
 import { apiIn, localeOf, localizePath, pagePath, translator, useLocale, useT, type Locale } from "../lib/i18n";
 
 // Topics are reached from the topics page, as long as the site shows it.
@@ -43,7 +42,10 @@ export async function loader({ params, request }: Route.LoaderArgs) {
   return cachedPage(page === 1 ? 3600 : 300, { data: pageData }, upstream);
 }
 
-const PARTS = await loadParts((m) => m.topicPage);
+// These parts are needed by both meta and the first render. Load them with the route module.
+const PARTS = Object.values(import.meta.glob<readonly { name: string; part: TopicPagePart }[]>(
+  "../../../../site/modules/web-topic.ts", { eager: true, import: "topicParts" },
+)).flat();
 
 type Part = TopicPagePart & { key: string; data: unknown };
 

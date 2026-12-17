@@ -5,6 +5,7 @@
     ".react-router/types/**/*",
     "../../modules/*/web.tsx",
     "../../modules/*/web/**/*",
+    "../../site/modules/web-*.ts",
     "../../site/**/*.tsx"
   ],
   "compilerOptions": {

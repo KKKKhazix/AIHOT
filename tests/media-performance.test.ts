@@ -49,6 +49,10 @@ const server = createServer(async (req, res) => {
     res.write(animatedGif);
     return res.end(Buffer.alloc(16 * 1024 * 1024));
   }
+  if (req.url === "/oversized-source.gif" || req.url === "/oversized-error.gif") {
+    res.writeHead(req.url === "/oversized-source.gif" ? 200 : 503, { "content-type": "image/gif" });
+    return res.end(Buffer.alloc(33 * 1024 * 1024));
+  }
   if (req.url === "/gone-after-reading.gif") {
     if (goneGifReads++ === 0) { res.writeHead(200, { "content-type": "image/gif" }); return res.end(animatedGif); }
     res.writeHead(404);
@@ -869,6 +873,20 @@ test("a large GIF can become a reading preview while its raw bytes remain over t
   assert.ok(preview.body.length < 30_000);
   assert.equal(preview.pendingVideo, true);
   await assert.rejects(produceImage(url, "full"), /Response too large/);
+});
+
+test("GIFs beyond the conversion budget become unavailable while temporary upstream failures remain retryable", async () => {
+  const { locateGifVideo, prepareGifVideo, prepareMediaFile } = await import("@aihot/backend/media/images");
+  const oversized = base + "/oversized-source.gif";
+  assert.equal((await locateGifVideo(oversized)).status, "pending");
+  await prepareGifVideo(oversized);
+  assert.equal((await locateGifVideo(oversized)).status, "unavailable");
+  await prepareGifVideo(oversized);
+  await assert.rejects(prepareMediaFile(oversized, "full"), /Response too large/);
+
+  const temporary = base + "/oversized-error.gif";
+  await assert.rejects(prepareGifVideo(temporary), /Response too large/);
+  assert.equal((await locateGifVideo(temporary)).status, "pending");
 });
 
 test("still images above IMAGE_MAX_PIXELS and truncated GIFs are rejected, cached GIF reading posters keep pendingVideo, and prepareArticleMedia defers AVIF and extra body images", async () => {

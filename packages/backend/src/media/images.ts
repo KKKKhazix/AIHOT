@@ -9,7 +9,7 @@ import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import sharp, { type Metadata, type Sharp } from "sharp";
 import { config } from "../config.ts";
-import { guardedFetch, HttpStatusError, type GuardedResponse } from "../lib/http-fetch.ts";
+import { guardedFetch, HttpStatusError, ResponseTooLargeError, type GuardedResponse } from "../lib/http-fetch.ts";
 import { sha256 } from "../lib/ids.ts";
 import { originalImageSource } from "../lib/image-url.ts";
 import { AVIF_MODE_SUFFIX } from "@aihot/contracts/site";
@@ -768,6 +768,9 @@ export async function prepareGifVideo(url: string): Promise<void> {
   } catch (error) {
     if (
       (error instanceof HttpStatusError && [401, 403, 404, 410].includes(error.status))
+      // A successful source beyond the conversion budget can never become a playable cached video.
+      // Do not classify large temporary error responses as permanently unavailable.
+      || (error instanceof ResponseTooLargeError && error.status === 200)
       || (error instanceof Error && error.message === "large preview source is not GIF")
     ) {
       await markUnavailable();

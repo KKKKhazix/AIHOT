@@ -141,6 +141,15 @@ export class HttpStatusError extends Error {
   }
 }
 
+/** The body exceeded the caller's byte limit, regardless of its HTTP status. */
+export class ResponseTooLargeError extends Error {
+  readonly status: number;
+  constructor(hostname: string, status: number) {
+    super(`Response too large from ${hostname}`);
+    this.status = status;
+  }
+}
+
 /** A response that must be the resource itself: anything but 200 is an error naming the status (and `what` was asked for). */
 export function requireOk(res: GuardedResponse, what?: string): GuardedResponse {
   if (res.status !== 200) throw new HttpStatusError(res.status, what ? `HTTP ${res.status} for ${what}` : `HTTP ${res.status}`);
@@ -355,7 +364,7 @@ export async function guardedFetch(input: string, opts: GuardedFetchOptions = {}
       if (res.body) {
         for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
           if (size + chunk.byteLength > maxBytes) {
-            if (!opts.truncate) throw new Error(`Response too large from ${url.hostname}`);
+            if (!opts.truncate) throw new ResponseTooLargeError(url.hostname, res.status);
             // Leaving the loop cancels the rest of the body.
             chunks.push(Buffer.from(chunk.subarray(0, maxBytes - size)));
             truncated = true;

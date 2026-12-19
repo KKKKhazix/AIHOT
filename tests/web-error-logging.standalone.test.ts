@@ -4,8 +4,37 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { data } from "react-router";
+import { installModules, serverModules, type ServerErrorEvent } from "@aihot/backend/modules";
+import { buildApp } from "../apps/api/src/app.ts";
 import { handleError } from "../apps/web/app/lib/errors.server.ts";
 import { apiGet, loadOr404 } from "../apps/web/app/lib/api.server.ts";
+
+test("form submissions to read-only documents and data routes are refused without a server error", async (t) => {
+  const lines: string[] = [];
+  const reports: ServerErrorEvent[] = [];
+  const originalModules = serverModules();
+  installModules([{ name: "web-error-test", on: { serverError: (event) => reports.push(event) } }]);
+  t.after(() => installModules(originalModules));
+  t.mock.method(console, "error", (line: string) => lines.push(line));
+  const app = await buildApp({ web: true });
+  t.after(() => app.close());
+  app.post("/api/test-write", async () => ({ ok: true }));
+  for (const url of ["/", "/en", "/hot.data", "/unknown-page"]) {
+    for (const origin of ["https://foreign.example", "https://site.example", "null", undefined]) {
+      const response = await app.inject({
+        method: "POST", url, headers: { host: "site.example", ...(origin === undefined ? {} : { origin }) },
+      });
+      assert.equal(response.statusCode, 405, `${url} origin=${origin}`);
+      assert.equal(response.headers["allow"], "GET, HEAD");
+      assert.equal(response.headers["cache-control"], "private, no-store");
+      assert.equal(response.headers["x-accel-expires"], "0");
+      if (url.endsWith(".data")) assert.equal(response.headers["x-robots-tag"], "noindex");
+    }
+  }
+  assert.equal((await app.inject({ method: "POST", url: "/api/test-write" })).statusCode, 200);
+  assert.deepEqual(lines, []);
+  assert.deepEqual(reports, []);
+});
 
 test("expected route refusals and cancelled requests stay quiet; real errors keep request and stack", (t) => {
   const lines: string[] = [];

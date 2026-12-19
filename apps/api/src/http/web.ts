@@ -215,8 +215,17 @@ export async function createWebSsrHandler(
     }
 
     const method = req.method.toUpperCase();
-    const reading = method === "GET" || method === "HEAD";
-    if (reading && rawPathname.includes(".") && await serveStatic(rawPathname, method, req, reply)) {
+    // All site writes are registered API routes. The web fallback only serves reads, so
+    // refuse other methods before the router can report a rejected form action as a crash.
+    if (method !== "GET" && method !== "HEAD") {
+      options.onSkipAnalytics?.(req.raw);
+      if (rawPathname.endsWith(".data")) reply.header("X-Robots-Tag", "noindex");
+      return reply.code(405).type("text/plain; charset=utf-8")
+        .header("Allow", "GET, HEAD")
+        .header("Cache-Control", "private, no-store")
+        .header("X-Accel-Expires", "0").send("Method not allowed");
+    }
+    if (rawPathname.includes(".") && await serveStatic(rawPathname, method, req, reply)) {
       return reply;
     }
 
@@ -230,7 +239,7 @@ export async function createWebSsrHandler(
       return reply.code(400).type("text/plain; charset=utf-8").header("Cache-Control", "no-store").send("Bad request");
     }
 
-    const publicRead = reading && !isPrivatePage(normalizedPath);
+    const publicRead = !isPrivatePage(normalizedPath);
     if (publicRead && url.pathname.endsWith(".data")) {
       url.searchParams.delete("_routes");
     }
@@ -241,7 +250,7 @@ export async function createWebSsrHandler(
     headers.set("x-aihot-match-id", matchId);
     // Anonymous cacheable public GETs finish independently of the first reader's socket so
     // coalesced followers and origin-cache writes are never aborted by a client disconnect.
-    // Private, cookie/auth-bearing, and non-GET requests abort promptly when the response socket closes.
+    // Private and cookie/auth-bearing requests abort promptly when the response socket closes.
     const sharedPublicGet = publicRead && method === "GET" && !req.headers.cookie && !req.headers.authorization;
     let abortController: AbortController | null = null;
     let onClose: (() => void) | null = null;
@@ -254,16 +263,9 @@ export async function createWebSsrHandler(
     }
 
     try {
-      const hasBody = !reading && req.body !== undefined && req.body !== null;
-      const body = hasBody
-        ? (typeof req.body === "string"
-          ? req.body
-          : Buffer.isBuffer(req.body) ? new Uint8Array(req.body) : JSON.stringify(req.body))
-        : undefined;
       const request = new Request(url.href, {
         method,
         headers,
-        ...(body !== undefined ? { body } : {}),
         ...(abortController ? { signal: abortController.signal } : {}),
       });
 

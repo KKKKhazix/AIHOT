@@ -19,7 +19,8 @@
     "isbot": "5.2.2",
     "react": "19.3.0",
     "react-dom": "19.3.0",
-    "react-router": "8.5.3"
+    "react-router": "8.5.3",
+    "web-streams-polyfill": "4.5.1"
   },
   "devDependencies": {
     "@react-router/dev": "8.5.3",

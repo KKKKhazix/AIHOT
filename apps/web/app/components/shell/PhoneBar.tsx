@@ -28,17 +28,20 @@ export function PhoneBar({ back, title, leading, center, actions }: {
   const scrolled = useScrolled();
   const titleShown = useHeadingUnderBar(!center && !!title);
   const wideCenter = !!center && !back && !leading;
+  // Below 360px a centred switch beside a wordmark and two buttons runs under them (open-source #675): the sides
+  // take their content and the switch the rest.
+  const squeezed = center && !wideCenter ? "max-[359px]:grid-cols-[auto_minmax(0,1fr)_auto]" : "";
   return (
     <header
       data-phone-bar=""
       className={`bleed sticky top-0 z-40 bg-bg/85 backdrop-blur-xl backdrop-saturate-150 transition-shadow lg:hidden ${scrolled ? "shadow-[0_1px_0_var(--line-soft)]" : ""}`}
     >
-      <div className={`-mx-2.5 grid h-[var(--bar-h)] items-center ${wideCenter ? "grid-cols-[minmax(0,1fr)_auto]" : "grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]"}`}>
+      <div className={`-mx-2.5 grid h-[var(--bar-h)] items-center ${wideCenter ? "grid-cols-[minmax(0,1fr)_auto]" : `grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] ${squeezed}`}`}>
         {!wideCenter && <div className="flex min-w-0 items-center">{back ? <BackButton {...back} /> : leading}</div>}
         {/* A title not shown yet takes no width, so the back label is not cut short before it appears; one going
             away keeps its width until it has faded. */}
         <div
-          className={`flex min-w-0 justify-center ${wideCenter ? "" : "max-w-[calc(100vw-184px)]"}`}
+          className={`flex min-w-0 justify-center ${wideCenter ? "" : `max-w-[calc(100vw-184px)] ${squeezed && "max-[359px]:max-w-none"}`}`}
           style={!center && !titleShown ? { maxWidth: 0, transition: "max-width 0s linear var(--dur-leave)" } : undefined}
         >
           {center ?? (

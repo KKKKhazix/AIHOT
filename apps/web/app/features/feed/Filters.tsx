@@ -60,7 +60,7 @@ export function FeedBar({ base, category, channel }: { base: "/" | "/all"; categ
     <>
       <PhoneBar
         leading={
-          <Link to="/" aria-label={t(`${SITE.name} 首页`, `${SITE.name} home`)} className="flex h-11 items-center pl-2.5 pr-2 text-ink">
+          <Link to="/" aria-label={t(`${SITE.name} 首页`, `${SITE.name} home`)} className="flex h-11 items-center pl-2.5 pr-2 text-ink max-[319px]:hidden">
             <Wordmark size={17} />
           </Link>
         }

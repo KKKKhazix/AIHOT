@@ -7,6 +7,7 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { chromium, webkit, expect, type Browser, type Page } from "@playwright/test";
+import { ENGLISH } from "@aihot/contracts/english";
 import type { ReportDetail, ReportKind } from "@aihot/contracts/reports";
 import { FIXTURE_AT as at, fakeApi, feedItem, itemDetail, startWebServer, visit, type WebServer } from "./web-server.ts";
 
@@ -23,16 +24,17 @@ const article = itemDetail({
 const api = fakeApi((url) => {
   const path = url.pathname;
   if (path === "/api/site/items/fit") return article;
-  if (path === "/api/site/topics") return { groups: [], topics: [] };
-  if (path === "/api/site/hot") return { computedAt: at, windowHours: 48, entries: [] };
-  if (path === "/api/site/timeline") return { filters: { channel: "all", category: null, tag: null }, cards: [groupCard], nextCursor: null, hot: null, dayCounts: { "2026-10-04": 1 } };
+  if (/^\/api\/site(\/en)?\/topics$/.test(path)) return { groups: [], topics: [] };
+  if (/^\/api\/site(\/en)?\/hot$/.test(path)) return { computedAt: at, windowHours: 48, entries: [] };
+  if (/^\/api\/site(\/en)?\/pool$/.test(path)) return { filters: { channel: "all", category: null, tag: null, q: null, tab: null }, items: [feedItem({ id: "pool-1", title: "全部动态文章" })], tagTopics: {}, page: 1, pageCount: 1, total: 1, todayCount: 1, freshness: at };
+  if (/^\/api\/site(\/en)?\/timeline$/.test(path)) return { filters: { channel: "all", category: null, tag: null }, cards: [groupCard], nextCursor: null, hot: null, dayCounts: { "2026-10-04": 1 } };
   if (path === "/api/site/groups/f1/reports") {
     return { factId: "f1", reports: [
       { id: "rep-1", title: "代表文章", source: { name: "Fixture" }, timelineAt: at, originalUrl: "https://example.org/1" },
       { id: "other-2", title: longTitle, source: { name: "Fixture" }, timelineAt: at, originalUrl: "https://example.org/2" },
     ] };
   }
-  const match = /^\/api\/site\/reports\/(daily|weekly|monthly)\/latest-page$/.exec(path);
+  const match = /^\/api\/site(?:\/en)?\/reports\/(daily|weekly|monthly)\/latest-page$/.exec(path);
   if (match) {
     const kind = match[1] as ReportKind;
     const report: ReportDetail = {
@@ -159,6 +161,64 @@ for (const engine of ["Chromium", "WebKit"] as const) test(`${engine}: pages sta
         await visit(page, web.origin + path);
         await ready(page, width);
         assert.deepEqual(await page.evaluate(pastEdge, width), [], `${path} at ${width}px`);
+      }
+    } finally { await context.close(); }
+  }
+});
+
+// Narrow screens (open-source #675): below 360px the home top bar's 精选 | 全部 switch ran under the wordmark and
+// the filter and search buttons (280px, a folded Galaxy Z Fold; English also at 320px), and on the icon rail of an
+// upright tablet the selected English label was cut to "Top Pic…". A bar's controls must not overlap or leave the
+// screen, the tab bar's labels stay on one line, and every rail label shows whole, in a short window too.
+const homes = ["/", "/all", "/daily"].flatMap((path) => (ENGLISH ? [path, `/en${path === "/" ? "" : path}`] : [path]));
+test("top bars with a switch keep their controls apart below 360px", async () => {
+  for (const width of [280, 300, 320, 359]) {
+    const context = await chrome.newContext({ viewport: { width, height: 700 }, isMobile: true, reducedMotion: "reduce" });
+    try {
+      const page = await context.newPage();
+      for (const home of homes) {
+        await visit(page, web.origin + home);
+        const clashes = await page.evaluate((width) => {
+          const bar = document.querySelector("header[data-phone-bar]");
+          if (!bar) return [`no top bar: ${document.title}`];
+          const controls = [...bar.querySelectorAll("a, button")].filter((el) => el.getBoundingClientRect().width > 0 && !el.querySelector("a, button"));
+          const boxes = controls.map((el) => ({ name: (el.getAttribute("aria-label") || el.textContent || "").trim(), box: el.getBoundingClientRect() }));
+          const out = boxes.filter(({ box }) => box.left < -0.5 || box.right > width + 0.5).map(({ name }) => `${name} leaves the screen`);
+          for (const [i, a] of boxes.entries()) for (const b of boxes.slice(i + 1)) {
+            if (a.box.left < b.box.right - 0.5 && b.box.left < a.box.right - 0.5) out.push(`${a.name} overlaps ${b.name}`);
+          }
+          const labels = [...document.querySelectorAll('nav[aria-label="底部导航"] a > span:not([aria-label]), nav[aria-label="Tabs"] a > span:not([aria-label])')]
+            .filter((s) => !s.querySelector("svg") && s.getBoundingClientRect().height > 0);
+          const lines = labels.map((s) => s.getBoundingClientRect().height);
+          if (Math.max(...lines) - Math.min(...lines) > 1) out.push(`tab bar labels wrap: ${labels.map((s) => s.textContent).join(" / ")}`);
+          return boxes.length >= 3 && labels.length >= 4 ? out : [`only ${boxes.length} bar controls and ${labels.length} tab labels`];
+        }, width);
+        assert.deepEqual(clashes, [], `${home} at ${width}px`);
+      }
+    } finally { await context.close(); }
+  }
+});
+
+test("every rail label shows whole on upright tablets, in a short window too", async () => {
+  for (const viewport of [720, 820, 932].flatMap((width) => [{ width, height: 1000 }, { width, height: 640 }])) {
+    const context = await chrome.newContext({ viewport, reducedMotion: "reduce" });
+    try {
+      const page = await context.newPage();
+      for (const home of homes) {
+        await visit(page, web.origin + home);
+        const rail = page.locator("aside").getByRole("navigation");
+        await expect(rail).toBeVisible();
+        // Where the label's text is laid out: at most two lines, each within the label's width.
+        const cut = await rail.evaluate((nav) => [...nav.querySelectorAll("a > span:last-of-type")].flatMap((label) => {
+          const box = label.getBoundingClientRect();
+          const range = document.createRange();
+          range.selectNodeContents(label);
+          const runs = [...range.getClientRects()].filter((r) => r.width > 0);
+          const lines = new Set(runs.map((r) => Math.round(r.top))).size;
+          const outside = runs.filter((r) => r.left < box.left - 0.5 || r.right > box.right + 0.5);
+          return lines > 2 || outside.length ? [`${label.textContent}: ${lines} lines, ${runs.map((r) => `${Math.round(r.left)}–${Math.round(r.right)}`).join(" ")} in ${Math.round(box.left)}–${Math.round(box.right)}`] : [];
+        }));
+        assert.deepEqual(cut, [], `${home} at ${viewport.width}×${viewport.height}`);
       }
     } finally { await context.close(); }
   }

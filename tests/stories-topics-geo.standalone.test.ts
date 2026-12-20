@@ -322,6 +322,8 @@ test("bilingual llms.txt and /en/llms.txt cover evergreen routes cleanly and sta
     assert.ok(ossEn.includes("/api/v1/agent/latest?lang=en"));
     assert.ok(ossEn.includes("/sitemaps/en-news.xml"));
     assert.ok(!ossEn.includes("/en/leaderboard"), "OSS /en/llms.txt omits unregistered module routes");
+    // The topics line describes the site's own topics, not the AI subject (open-source #673).
+    assert.ok(ossEn.includes(`/en/topics): ${ENGLISH.topicsTitle} (1 indexed hubs listed below).`));
 
     const prodEn = llmsTxtEn({
       ...baseOpts,

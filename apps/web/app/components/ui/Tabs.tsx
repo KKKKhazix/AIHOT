@@ -58,7 +58,7 @@ export interface TabItem {
 
 const SIZES = {
   md: "h-11 px-4 text-ui-body-sm lg:h-9 touch:h-11",
-  sm: "h-11 px-3.5 text-ui-label lg:h-8 touch:h-11",
+  sm: "h-11 px-3.5 max-[359px]:px-2.5 text-ui-label lg:h-8 touch:h-11",
   xs: "h-11 px-3 text-ui-caption-lg lg:h-7 touch:h-11",
 } as const;
 

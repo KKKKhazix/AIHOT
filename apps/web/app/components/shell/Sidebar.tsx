@@ -83,7 +83,7 @@ function Rail({ dot }: { dot: boolean }) {
               <span className={on ? "text-accent" : ""}>
                 <Icon size={20} />
               </span>
-              <span className="max-w-full truncate">{t(tab.label)}</span>
+              <span className="line-clamp-2 max-w-full text-center leading-[1.15] [overflow-wrap:anywhere]">{t(tab.label)}</span>
               {dot && tab.changelog && <span className="absolute right-2 top-2 size-1.5 rounded-full bg-hot" aria-label={t("有新的更新", "New updates")} />}
             </IntentLink>
           );

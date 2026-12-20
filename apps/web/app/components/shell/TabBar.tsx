@@ -67,7 +67,8 @@ export function TabBar({ changelogVersion }: { changelogVersion: string | null }
               className={`relative flex flex-col items-center justify-center gap-[2px] text-ui-micro-8 transition-colors ${on ? "font-semibold text-accent" : "text-ink-3 active:text-ink"}`}
             >
               <Icon size={23} />
-              <span>{t(tab.label)}</span>
+              {/* A label may carry a soft hyphen for the narrow rail; the tab bar does not break at it. */}
+              <span className="hyphens-none">{t(tab.label)}</span>
               {dot && tab.changelog && <span className="absolute left-[calc(50%+9px)] top-[7px] size-1.5 rounded-full bg-hot" aria-label={t("有新的更新", "New updates")} />}
             </IntentLink>
           );

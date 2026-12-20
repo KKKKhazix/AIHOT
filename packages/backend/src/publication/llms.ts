@@ -218,7 +218,7 @@ export function llmsTxtEn(opts: LlmsAvailability): string {
   }
   if (opts.hasWeekly) lines.push(`- [${SITE.subject} Weekly](${u("/en/weekly")}): Weekly highlights and past issues.`);
   if (opts.hasMonthly) lines.push(`- [${SITE.subject} Monthly](${u("/en/monthly")}): Monthly reviews and past issues.`);
-  lines.push(`- [Topics Directory](${u("/en/topics")}): Track major AI companies, research areas and content types${opts.topics.length ? ` (${opts.topics.length} indexed hubs listed below)` : ""}.`);
+  lines.push(`- [Topics Directory](${u("/en/topics")}): ${ENGLISH?.topicsTitle ?? "Topic hubs"}${opts.topics.length ? ` (${opts.topics.length} indexed hubs listed below)` : ""}.`);
   if (enAvailable("/leaderboard")) {
     lines.push(`- [LLM Leaderboard](${u("/en/leaderboard")}): Independent third-party benchmark rankings, domain scores and official API pricing (Chinese Markdown at ${u("/leaderboard.md")}).`);
   }

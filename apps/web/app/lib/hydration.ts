@@ -25,6 +25,19 @@ export function useEntrance(): boolean {
   return entrance;
 }
 
+/**
+ * The ref for an <img> the server may render, so its fallback also covers a failure before hydration: React
+ * attaches onError only when the page hydrates, so an image that has already failed by then never reports it and
+ * the broken-image box stays (open-source #674). On mount, an image that is done loading with no width is asked
+ * to decode, and onError runs when that rejects; decode rather than the width alone decides, because an SVG with
+ * no size of its own can also report width 0 when it is fine.
+ */
+export function failedBeforeHydration(onError: () => void) {
+  return (img: HTMLImageElement | null) => {
+    if (img?.complete && img.naturalWidth === 0) img.decode().catch(onError);
+  };
+}
+
 export function useHydratedFlag() {
   useEffect(() => {
     hydrated = true;

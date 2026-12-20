@@ -14,6 +14,7 @@ import { Link } from "../../lib/link";
 import { apiIn, localizePath, pagePath, useLocale, useT, type Locale } from "../../lib/i18n";
 import { filterKeep, listPath, readFilters } from "../../lib/seo";
 import { topicName } from "@aihot/contracts/taxonomy";
+import { watchMediaQuery } from "../../lib/media-query";
 
 // One overlay for the whole site, opened from any bar.
 let overlay: HTMLDivElement | null = null;
@@ -105,10 +106,10 @@ export function SearchOverlay() {
     const desktop = window.matchMedia(DESKTOP_MEDIA);
     const onResize = () => { if (desktop.matches) close(); };
     onResize();
-    desktop.addEventListener("change", onResize);
+    const unwatch = watchMediaQuery(desktop, onResize);
     return () => {
       active = false;
-      desktop.removeEventListener("change", onResize);
+      unwatch();
     };
   }, [shown, locale]);
 

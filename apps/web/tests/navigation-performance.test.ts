@@ -352,6 +352,51 @@ test('phone suggestions load only on opening, use one small read, retry failures
   }finally{failing='';await context.close();}
 });
 
+test("Safari 13 can follow system colours and open and close mobile search", { timeout: 30_000 }, async () => {
+  const context = await safari.newContext({ viewport: { width: 390, height: 844 }, colorScheme: "light" });
+  const page = await context.newPage();
+  page.setDefaultTimeout(10_000);
+  const errors: string[] = [];
+  page.on("pageerror", error => errors.push(error.message));
+  page.on("console", message => {
+    if (message.type() === "error" && /TypeError|ReferenceError/.test(message.text())) errors.push(message.text());
+  });
+  try {
+    // Safari before 14 exposes only addListener/removeListener on its media queries.
+    await page.addInitScript(() => {
+      const matchMedia = window.matchMedia.bind(window);
+      window.matchMedia = media => {
+        const query = matchMedia(media);
+        Object.defineProperties(query, {
+          addEventListener: { value: undefined },
+          removeEventListener: { value: undefined },
+        });
+        return query;
+      };
+    });
+    await visit(page, origin + "/");
+    await expect(page.getByRole("link", { name: item.title, exact: true })).toBeVisible();
+    await page.emulateMedia({ colorScheme: "dark" });
+    await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+    await page.emulateMedia({ colorScheme: "light" });
+    await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+
+    await page.getByRole("button", { name: "搜索", exact: true }).click();
+    const dialog = page.locator('[role="dialog"][aria-label="搜索"]');
+    await expect(dialog.getByRole("searchbox")).toBeFocused();
+    await page.setViewportSize({ width: 900, height: 844 });
+    await expect(dialog).toHaveAttribute("inert", "");
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.getByRole("button", { name: "搜索", exact: true }).click();
+    await expect(dialog.getByRole("searchbox")).toBeFocused();
+    await dialog.getByRole("button", { name: "取消", exact: true }).click();
+    await expect(dialog).toHaveAttribute("inert", "");
+    assert.deepEqual(errors, []);
+  } finally {
+    await context.close();
+  }
+});
+
 test('reader enhancements wait for visible code and update only the picture that loaded',async()=>{
   const context=await safari.newContext({viewport:{width:390,height:844}});
   const page=await context.newPage();

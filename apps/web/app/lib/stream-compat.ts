@@ -1,7 +1,24 @@
 // React Router starts decoding its server handoff before the client modules load.
-// Older WebKit builds have TransformStream and TextEncoder, but no TextEncoderStream.
+// Firefox 100–101 have native readable streams (including fetch bodies), but
+// neither pipeThrough nor TransformStream. Load the same-origin classic script
+// synchronously on those browsers, before React Router's inline handoff runs.
+export function streamsLoaderScript(url: string) {
+  return `if (typeof ReadableStream !== "undefined" && typeof TransformStream === "undefined") document.write('<script id="aihot-streams-ponyfill" src="' + ${JSON.stringify(url)} + '"><\\/script>');`;
+}
+
+// Bridge the native streams used by fetch to the ponyfill's transform streams.
+// Older WebKit and Firefox 102–104 only need the text encoder.
 export const TEXT_ENCODER_STREAM_BOOT_SCRIPT = `
 (function () {
+  if (typeof TransformStream === "undefined" && window.WebStreamsPolyfill) {
+    const streams = window.WebStreamsPolyfill;
+    window.TransformStream = streams.TransformStream;
+    ReadableStream.prototype.pipeThrough = function (transform, options) {
+      return streams.ReadableStream.from(this).pipeThrough(transform, options);
+    };
+    document.getElementById("aihot-streams-ponyfill")?.remove();
+    delete window.WebStreamsPolyfill;
+  }
   if (typeof TextEncoderStream !== "undefined" || typeof TransformStream === "undefined") return;
   window.TextEncoderStream = class extends TransformStream {
     constructor() {

@@ -244,9 +244,12 @@ export interface AnalysisRun {
   structure: (ReturnType<typeof normalizeStructure> & { model: string; receiptId: number; reused: boolean }) | null;
 }
 
-/** Only a title or a feed summary, and a page to fetch: the article is judged on the page. */
+/** Only a title or a feed summary, and a page to fetch: the article is judged on the page. A page
+ * fetch that already failed ("unconfirmed") is waited for again when there is no excerpt to degrade
+ * onto — otherwise the article would be judged on nothing (extraction fails it in that case). */
 export function waitsForPage(a: AnalyzeInputArticle): boolean {
-  return a.bodyStatus === "pending" && !a.bodyText && !a.xPost && pageFetchable(a.url, a.source.kind);
+  if (a.bodyStatus === "pending") return !a.bodyText && !a.xPost && pageFetchable(a.url, a.source.kind);
+  return a.bodyStatus === "unconfirmed" && !a.bodyText && !a.excerpt && !a.xPost && pageFetchable(a.url, a.source.kind);
 }
 
 type StepOpts = { attemptTag?: string; scoreModel?: string; allVotes?: boolean };

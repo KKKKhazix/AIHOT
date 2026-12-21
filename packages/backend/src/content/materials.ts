@@ -168,7 +168,7 @@ export function isHistorical(a: { backfill: boolean; published_at: Date | null; 
 /** Not isHistorical, as a condition on the material row `a` of a query. */
 export const newsCondition = sql`(NOT a.backfill OR a.discovered_at - a.published_at <= make_interval(secs => ${STALE_ON_DISCOVERY_MS / 1000}))`;
 
-/** `processing_error` of a report whose page could not be read and that has no excerpt or post to be judged on (jobs/content.ts). */
+/** `processing_error` of a report whose page gave no body and that has no excerpt or post to be judged on (jobs/content.ts). */
 export const NOTHING_TO_JUDGE = "extract: no page body and no excerpt to judge on";
 
 /** No more of the material's text is coming: its body is in, or processing went past fetching one (row `a`). */

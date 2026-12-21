@@ -9,7 +9,7 @@ import { after, before, test } from "node:test";
 import { config } from "@aihot/backend/config";
 import { closeDb, sql } from "@aihot/backend/db";
 import { extractArticleBody, extractFromUrl, pageRules } from "@aihot/backend/content/extract";
-import { upsertMaterial } from "@aihot/backend/content/materials";
+import { NOTHING_TO_JUDGE, upsertMaterial } from "@aihot/backend/content/materials";
 import { getBoss, QUEUES, stopBoss } from "@aihot/backend/jobs/queue";
 import { queueProcessing, registerExtractionJobs } from "@aihot/backend/jobs/content";
 import { rerun } from "@aihot/backend/admin/content";
@@ -226,4 +226,27 @@ test("a post no one judges is recorded without a page, not failed", async () => 
   await pollFor(async () => (await next()).length > 0, "the post goes on to grouping", 12_000);
   const [row] = await sql`SELECT processing_state, processing_error, body_status FROM articles WHERE id = ${articleId}`;
   assert.deepEqual({ ...row }, { processing_state: "new", processing_error: null, body_status: "unconfirmed" });
+});
+
+test("a give-up after the renderer broke keeps the renderer's error", async () => {
+  const jina = await stub(async () => new Reply(500, { error: "renderer down" }));
+  const before = process.env.JINA_BASE_URL;
+  process.env.JINA_BASE_URL = jina.url;
+  await sql`UPDATE budgets SET per_minute=1000,per_hour=1000,per_day=1000 WHERE service='jina'`;
+  try {
+    const { articleId } = await upsertMaterial({ sourceId, url: `http://127.0.0.1:1/renderer-${tag()}`, title: "Renderer down", via: "fetch" });
+    await sql`UPDATE articles SET processing_attempts = 2 WHERE id = ${articleId}`;
+    await registerExtractionJobs(await getBoss());
+    await queueProcessing(articleId);
+    const row = async () => (await sql`SELECT processing_state, processing_error FROM articles WHERE id = ${articleId}`)[0]!;
+    await pollFor(async () => (await row()).processing_state === "failed", "the last failed attempt", 12_000);
+    const { processing_error: error } = await row();
+    assert.match(error, /^extract: .*jina/i);
+    assert.notEqual(error, NOTHING_TO_JUDGE);
+  } finally {
+    if (before === undefined) delete process.env.JINA_BASE_URL;
+    else process.env.JINA_BASE_URL = before;
+    await sql`UPDATE budgets SET per_minute=0,per_hour=0,per_day=0 WHERE service='jina'`;
+    await jina.close();
+  }
 });

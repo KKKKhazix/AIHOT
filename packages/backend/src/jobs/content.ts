@@ -238,10 +238,11 @@ export async function registerContentJobs(boss: PgBoss) {
  * but unjudged with no path back (an analysis of nothing commits no model call). Such an extraction
  * ends the article as a failure a requeue can retry once the page is fetchable again. Only an editorial
  * source's article is judged: discussion posts and those a module reads are recorded and grouped without.
+ * A fetch that broke, rather than a page without a body, keeps its own error.
  */
-async function failIfNothingToJudge(articleId: string, revision: number): Promise<boolean> {
+async function failIfNothingToJudge(articleId: string, revision: number, error = NOTHING_TO_JUDGE): Promise<boolean> {
   const [row] = await sql<{ failed: boolean }[]>`
-    UPDATE articles a SET processing_state = 'failed', processing_error = ${NOTHING_TO_JUDGE},
+    UPDATE articles a SET processing_state = 'failed', processing_error = ${error},
       processing_attempts = 0, processing_retry_at = NULL, processing_queued_at = NULL
     FROM sources s WHERE s.id = a.source_id AND s.participation_mode = 'editorial'
       AND a.id = ${articleId} AND a.revision = ${revision} AND a.body_status <> 'ok'
@@ -282,7 +283,7 @@ export async function registerExtractionJobs(boss: PgBoss) {
       if (a.processing_attempts < MAX_EXTRACT_FAILURES) return { state: "retrying" };
       await sql`UPDATE articles SET body_status = 'unconfirmed', processing_attempts = 0, processing_retry_at = NULL
         WHERE id = ${articleId} AND revision = ${input.revision} AND body_status = 'pending'`;
-      if (await failIfNothingToJudge(articleId, input.revision)) return { state: "failed" };
+      if (await failIfNothingToJudge(articleId, input.revision, `extract: ${message}`)) return { state: "failed" };
       await queueProcessing(articleId);
       return { state: "unconfirmed" };
     }

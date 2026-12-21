@@ -2,8 +2,8 @@
 // Every article reaches the queues through queueProcessing, which records when it was queued. A failed
 // step records when to try again, and the sweep (content.sweep) is the timer that queues it then; it
 // also queues articles whose job was never created or has waited half an hour. A provider outage makes
-// an article wait and retry with backoff; only a permanent refusal or exhausted retries end in
-// "failed", which the admin re-queues in bulk.
+// an article wait and retry with backoff; only a permanent refusal, exhausted retries or a report with
+// nothing to judge on end in "failed", which the admin re-queues in bulk.
 import type { PgBoss } from "pg-boss";
 import { ENGLISH } from "@aihot/contracts/english";
 import { sql, type Db } from "../db.ts";
@@ -11,7 +11,7 @@ import { extractArticleBody, pageFetchable } from "../content/extract.ts";
 import { analyzeArticle } from "../editorial/analyze.ts";
 import { translateEnglishDemand } from "../editorial/english.ts";
 import { ANALYSIS_PURPOSES } from "../editorial/models.ts";
-import { isHistorical } from "../content/materials.ts";
+import { isHistorical, NOTHING_TO_JUDGE } from "../content/materials.ts";
 import { publishArticle } from "../publication/publish.ts";
 import { BudgetExceededError, failedReceiptId, failureKind } from "../providers/receipts.ts";
 import { editorialPolicy } from "../modules.ts";
@@ -236,14 +236,16 @@ export async function registerContentJobs(boss: PgBoss) {
  * Graceful degradation onto the excerpt needs an excerpt: with no body, no excerpt and no post there
  * is nothing left to judge the article on, and completing it "unconfirmed" would strand it analyzed
  * but unjudged with no path back (an analysis of nothing commits no model call). Such an extraction
- * ends the article as a failure a requeue can retry once the page is fetchable again.
+ * ends the article as a failure a requeue can retry once the page is fetchable again. Only an editorial
+ * source's article is judged: discussion posts and those a module reads are recorded and grouped without.
  */
 async function failIfNothingToJudge(articleId: string, revision: number): Promise<boolean> {
   const [row] = await sql<{ failed: boolean }[]>`
-    UPDATE articles SET processing_state = 'failed', processing_error = 'extract: no page body and no excerpt to judge on',
+    UPDATE articles a SET processing_state = 'failed', processing_error = ${NOTHING_TO_JUDGE},
       processing_attempts = 0, processing_retry_at = NULL, processing_queued_at = NULL
-    WHERE id = ${articleId} AND revision = ${revision} AND body_status <> 'ok'
-      AND coalesce(body_text, '') = '' AND coalesce(excerpt, '') = '' AND x_post IS NULL
+    FROM sources s WHERE s.id = a.source_id AND s.participation_mode = 'editorial'
+      AND a.id = ${articleId} AND a.revision = ${revision} AND a.body_status <> 'ok'
+      AND coalesce(a.body_text, '') = '' AND coalesce(a.excerpt, '') = '' AND a.x_post IS NULL
     RETURNING true AS failed`;
   return !!row?.failed;
 }

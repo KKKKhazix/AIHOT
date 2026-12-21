@@ -4,7 +4,7 @@ import { tag } from "./setup.ts";
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { closeDb, sql } from "@aihot/backend/db";
-import { upsertMaterial } from "@aihot/backend/content/materials";
+import { NOTHING_TO_JUDGE, upsertMaterial } from "@aihot/backend/content/materials";
 import { getBoss, stopBoss } from "@aihot/backend/jobs/queue";
 import { checkAlerts, collectFindings, providerStops, sendDigest } from "@aihot/backend/operations/alerts";
 import { CAPABILITIES, invalidateModelCache, modelFor, modelRoute, stepsOnService } from "@aihot/backend/editorial/models";
@@ -239,11 +239,11 @@ test("content incidents survive restarts, pauses, aging failures and partial rec
     assert.deepEqual(sent(await checkAlerts(now + 2 * 3600_000)), ["content.process"], "unresolved failures do not age out");
     await sql`UPDATE articles SET processing_state='analyzed' WHERE id IN ${sql(stuckIds.slice(1))}`;
     assert.deepEqual(sent(await checkAlerts(now + 2 * 3600_000 + 60_000)), [], "one unfinished article still blocks recovery");
-    await sql`UPDATE articles SET processing_state='analyzed' WHERE id=${stuckIds[0]!}`;
-    assert.deepEqual(sent(await checkAlerts(now + 2 * 3600_000 + 2 * 60_000)), ["content.process:recovered"]);
+    await sql`UPDATE articles SET processing_error=${NOTHING_TO_JUDGE} WHERE id=${stuckIds[0]!}`;
+    assert.deepEqual(sent(await checkAlerts(now + 2 * 3600_000 + 2 * 60_000)), ["content.process:recovered"], "a page that may never open does not");
   } finally {
     await sql`DELETE FROM settings WHERE key='heartbeat.worker'`;
-    await sql`UPDATE articles SET processing_state='analyzed' WHERE id IN ${sql(stuckIds)}`;
+    await sql`UPDATE articles SET processing_state='analyzed',processing_error=NULL WHERE id IN ${sql(stuckIds)}`;
     process.env.COLLECT_ENABLED = "false";
     process.env.MODEL_CALLS_ENABLED = "false";
   }

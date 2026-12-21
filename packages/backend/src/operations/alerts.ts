@@ -20,6 +20,7 @@ import { randomUUID } from "node:crypto";
 import { addDays, beijingAt, beijingDate, beijingDay, beijingStamp, isValidDate } from "@aihot/contracts/time";
 import { ALERTS, EDITION_TIMES } from "@aihot/site";
 import { audit } from "../audit.ts";
+import { NOTHING_TO_JUDGE } from "../content/materials.ts";
 import { sql } from "../db.ts";
 import { agentConfigured, agentTransportFindings, flushAgentEvents, handoffs, wakeAgent, wakeDigest } from "../notify/agent.ts";
 import { duration, formatAlert, formatRecovery, formatReturn, type Finding, type FollowUp, type Level } from "../lib/alerts.ts";
@@ -252,12 +253,15 @@ async function contentProcessing(now: number, open: AlertState): Promise<Finding
   const failedAfter = new Date(detectedAt - 3 * 3600_000);
   const unfinished = sql`(processing_state = 'new' AND discovered_at > ${waitingAfter} AND discovered_at < ${waitingBefore})
     OR (processing_state = 'failed' AND discovered_at > ${failedAfter})`;
-  const [p] = await sql<{ waiting: number; failed: number; oldest: Date | null }[]>`
+  const [p] = await sql<{ waiting: number; failed: number; unreadable: number; oldest: Date | null }[]>`
     SELECT count(*) FILTER (WHERE processing_state = 'new')::int AS waiting,
            count(*) FILTER (WHERE processing_state = 'failed')::int AS failed,
+           count(*) FILTER (WHERE processing_state = 'failed' AND processing_error = ${NOTHING_TO_JUDGE})::int AS unreadable,
            min(discovered_at) FILTER (WHERE processing_state = 'new') AS oldest
     FROM articles WHERE ${unfinished}`;
-  if (p!.waiting < 10 && p!.failed < 20 && !(incident && p!.waiting + p!.failed > 0)) return [];
+  // Many pages unreadable at once are an outage; the odd one (a paywall) may never open, so on its own it
+  // does not keep an incident from closing.
+  if (p!.waiting < 10 && p!.failed < 20 && !(incident && p!.waiting + p!.failed > p!.unreadable)) return [];
   const errors = await sql<{ error: string; n: number }[]>`
     SELECT left(coalesce(processing_error, '（无）'), 120) AS error, count(*)::int AS n FROM articles
     WHERE (${unfinished}) AND processing_error IS NOT NULL

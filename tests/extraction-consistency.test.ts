@@ -10,7 +10,7 @@ import { config } from "@aihot/backend/config";
 import { closeDb, sql } from "@aihot/backend/db";
 import { extractArticleBody, extractFromUrl, pageRules } from "@aihot/backend/content/extract";
 import { upsertMaterial } from "@aihot/backend/content/materials";
-import { getBoss, stopBoss } from "@aihot/backend/jobs/queue";
+import { getBoss, QUEUES, stopBoss } from "@aihot/backend/jobs/queue";
 import { queueProcessing, registerExtractionJobs } from "@aihot/backend/jobs/content";
 import { rerun } from "@aihot/backend/admin/content";
 import { fetchDetail } from "@aihot/backend/sources/web-list";
@@ -214,4 +214,16 @@ test("a give-up with nothing to judge on fails the article; an excerpt keeps the
   await pollFor(async () => (await sql`SELECT body_status FROM articles WHERE id=${withSummary}`)[0]?.body_status === "unconfirmed", "extraction give-up with summary", 12_000);
   const [degraded] = await sql`SELECT processing_state, body_status FROM articles WHERE id = ${withSummary}`;
   assert.deepEqual({ ...degraded }, { processing_state: "new", body_status: "unconfirmed" });
+});
+
+test("a post no one judges is recorded without a page, not failed", async () => {
+  const signals = `${sourceId}-signals`;
+  await sql`INSERT INTO sources(id,name,kind,participation_mode) VALUES (${signals},'Discussion','rss','hot_signal')`;
+  const { articleId } = await upsertMaterial({ sourceId: signals, url: `http://127.0.0.1:1/unreachable-${tag()}`, title: "Only a title", via: "fetch" });
+  await registerExtractionJobs(await getBoss());
+  await queueProcessing(articleId, { step: "extract" });
+  const next = () => sql`SELECT 1 FROM pgboss.job WHERE name=${QUEUES.groupSignal} AND singleton_key=${articleId}`;
+  await pollFor(async () => (await next()).length > 0, "the post goes on to grouping", 12_000);
+  const [row] = await sql`SELECT processing_state, processing_error, body_status FROM articles WHERE id = ${articleId}`;
+  assert.deepEqual({ ...row }, { processing_state: "new", processing_error: null, body_status: "unconfirmed" });
 });

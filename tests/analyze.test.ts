@@ -31,7 +31,7 @@ const CLASSED_SOURCE = `test-analyze-classed-${T}`;
 
 interface Req { step: AnalysisStep; marker: string; user: string }
 const requests: Req[] = [];
-const MARKERS = ["OUTAGE_SHORT", "OUTAGE_ARTICLE", "OUTAGE_TITLEONLY", "CLEAR", "EARLY_HIGH", "EARLY_LOW", "NEAR_UNSEL", "LOW", "OFFTOPIC", "BARE", "VAGUE", "THIN", "SENSITIVE", "推文", "WORDY", "REFUSAL", "RENUMBER", "UNMENDED", "ECOSYS", "CLASS_RAISE_BAND", "BAD_STRUCT", "BAD_MERGED_KEY", "BAD_MERGED_EMPTY", "SPLIT_MODEL"];
+const MARKERS = ["OUTAGE_SHORT", "OUTAGE_ARTICLE", "OUTAGE_TITLEONLY", "CLEAR", "EARLY_HIGH", "EARLY_LOW", "NEAR_UNSEL", "LOW", "OFFTOPIC", "BARE", "VAGUE", "THIN", "SENSITIVE", "推文", "WORDY", "REFUSAL", "RENUMBER", "UNMENDED", "ECOSYS", "CLASS_RAISE_BAND", "BAD_STRUCT", "BAD_MERGED_KEY", "BAD_MERGED_EMPTY", "SPLIT_MODEL", "UNCONFIRMED_EMPTY", "UNCONFIRMED_SUMMARY"];
 // The scores sit around the pack's T1 threshold and critical band, so each case means the same
 // after a site recalibrates them: in-band scores take two votes, out-of-band scores early-stop after one,
 // selected items run content understanding and unselected items run merged structure+summary.
@@ -63,6 +63,7 @@ const scoreAnswers: Record<string, number[]> = {
   OUTAGE_SHORT: [Math.max(0, T1 - SCORE_CRITICAL_BAND - 7)],
   OUTAGE_ARTICLE: [Math.max(0, T1 - SCORE_CRITICAL_BAND - 7)],
   OUTAGE_TITLEONLY: [Math.max(0, T1 - SCORE_CRITICAL_BAND - 7)],
+  UNCONFIRMED_SUMMARY: [Math.max(0, T1 - SCORE_CRITICAL_BAND - 9)],
 };
 
 const WORDY = ["WORDY", "REFUSAL", "RENUMBER", "UNMENDED"];
@@ -358,6 +359,20 @@ test("the prefilter's BLOCK stops everything; UNKNOWN with material goes on like
   const bare = await analyzeArticle(await article("BARE", { bodyText: null, excerpt: null, bodyStatus: "none" }));
   assert.deepEqual([bare!.output!.relevance, bare!.output!.selected, bare!.output!.score], ["unknown", false, null]);
   assert.deepEqual(calls("BARE"), []);
+});
+
+test("an unconfirmed fetch with nothing to fall back on still waits for the page; with an excerpt it is judged on that", async () => {
+  // No body and no excerpt: a judgement would run on the title alone and strand the article unjudged.
+  const empty = await article("UNCONFIRMED_EMPTY", { bodyText: null, excerpt: null, bodyStatus: "unconfirmed" });
+  const first = await analyzeArticle(empty);
+  assert.deepEqual([first!.needsBody, first!.output], [true, null], "waits for the page again");
+  assert.deepEqual(calls("UNCONFIRMED_EMPTY"), [], "no model call on an empty basis");
+  // The excerpt is the floor the degradation needs: the article is judged on it.
+  const judged = await article("UNCONFIRMED_SUMMARY", { bodyText: null, bodyStatus: "unconfirmed", excerpt: `UNCONFIRMED_SUMMARY: a feed summary to judge on (${T}).` });
+  const second = await analyzeArticle(judged);
+  assert.equal(second!.output!.relevance, "pass");
+  assert.equal(second!.output!.selected, false);
+  assert.deepEqual(calls("UNCONFIRMED_SUMMARY").sort(), ["prefilter", "score", "structure_summarize"]);
 });
 
 test("a feed summary alone: the article page is fetched first, then the whole article is judged", async () => {

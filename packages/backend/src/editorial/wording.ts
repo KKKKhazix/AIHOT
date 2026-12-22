@@ -9,7 +9,7 @@ export interface ReaderCopy {
   reasonZh: string | null;
 }
 
-const FIELDS: Array<[keyof ReaderCopy, string]> = [["titleZh", "标题"], ["summaryZh", "摘要"], ["reasonZh", ITEM_COPY.reasonLabel]];
+export const COPY_FIELDS: Array<[keyof ReaderCopy, string]> = [["titleZh", "标题"], ["summaryZh", "摘要"], ["reasonZh", ITEM_COPY.reasonLabel]];
 
 /**
  * Every use of a word of the list in a copy, each as a line the model can act on: where, the words around it,
@@ -17,7 +17,7 @@ const FIELDS: Array<[keyof ReaderCopy, string]> = [["titleZh", "标题"], ["summ
  */
 export function wordingProblems(copy: ReaderCopy): string[] {
   const problems: string[] = [];
-  for (const [field, name] of FIELDS) {
+  for (const [field, name] of COPY_FIELDS) {
     const text = copy[field];
     if (!text) continue;
     for (const [pattern, fix] of READER_WORDING) {

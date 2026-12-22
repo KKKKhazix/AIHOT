@@ -26,6 +26,7 @@ import { sql } from "../db.ts";
 import { agentConfigured, agentTransportFindings, flushAgentEvents, handoffs, wakeAgent, wakeDigest } from "../notify/agent.ts";
 import { duration, formatAlert, formatRecovery, formatReturn, type Finding, type FollowUp, type Level } from "../lib/alerts.ts";
 import { sendAlert } from "../notify/feishu.ts";
+import { wrongFigures } from "../editorial/figures.ts";
 import { stepsOnService } from "../editorial/models.ts";
 import { backupConfigured, lastBackupStatus } from "./backup.ts";
 import { GROUPING_WARN_AFTER_MS, waitingSelectedNews } from "./grouping.ts";
@@ -85,6 +86,7 @@ const ALL_CHECKS: Check[] = [
   ...INCIDENT_CHECKS,
   sourceFollowUps,
   missedHotStories,
+  wrongFigures,
   baiduPushFailing,
   unknownOutcomes,
   waitingQueues,

@@ -82,6 +82,13 @@ export function selectionThreshold(source: { tier: string; selectionClass?: stri
   return Math.max(tier, (source.selectionClass && SELECTION.classes[source.selectionClass]?.threshold) || 0);
 }
 
+/**
+ * How far below its threshold an article already in 精选 may score when it is judged again and still stay. Two
+ * votes on one text differ by about 5 points, so a small gap is mostly chance; it leaves at 6 points or more.
+ * The mean of two votes moves in half points: 5.5 is the largest gap under 6.
+ */
+export const STANDING_ALLOWANCE = 5.5;
+
 /** Kept exported for callers reading the industry pack's missed-story score floor; writing itself uses `scoresSelect`. */
 export const UNDERSTAND_FLOOR = SELECTION.understandFloor;
 
@@ -223,8 +230,9 @@ export interface AnalysisRun {
   /** Absent when there is nothing to judge yet: only a title, and no displayable original post. */
   prefilter: { label: "PASS" | "BLOCK" | "UNKNOWN"; reason: string; model: string; receiptId: number; reused: boolean } | null;
   /**
-   * The independent score calls and the source's threshold they are held against; absent when the material
-   * is not scored. `refused`: the model's content filter declined it, so it is not selected.
+   * The independent score calls and the threshold they are held against (the source's, less STANDING_ALLOWANCE
+   * for an article already in 精选); absent when the material is not scored. `refused`: the model's content
+   * filter declined it, so it is not selected.
    */
   scores: { model: string; threshold: number; values: number[]; receiptIds: number[]; reused: boolean; refused?: boolean } | null;
   /** The reader-facing copy: `understand` (selected, near-selected), `summarize`, `verbatim` (a Chinese short post), `none`. */
@@ -345,7 +353,8 @@ export async function runSelectionScores(
   onReceipt?: ReceiptObserver,
 ): Promise<AnalysisRun["scores"]> {
   const threshold = selectionThreshold(a.source);
-  return threshold === null ? null : runScores(a, threshold, opts, onReceipt);
+  // The critical band moves with it: the second vote is asked where it can still change this article's outcome.
+  return threshold === null ? null : runScores(a, a.standing ? threshold - STANDING_ALLOWANCE : threshold, opts, onReceipt);
 }
 
 export async function runStructure(a: AnalyzeInputArticle, opts: StepOpts = {}): Promise<NonNullable<AnalysisRun["structure"]>> {

@@ -139,6 +139,8 @@ before(async () => {
     (${SOURCE}, 'Test analyze source', 'rss', 'T1', 'editorial', '2100-01-01'),
     (${X_SOURCE}, 'Test X account', 'x_search', 'T1', 'editorial', '2100-01-01'),
     (${CLASSED_SOURCE}, 'Test official source that gets a class', 'rss', 'T1', 'editorial', '2100-01-01')`;
+  // The whole file runs within a minute, and an edition may send every step to one service.
+  await sql`UPDATE budgets SET per_minute = 10000`;
 });
 after(async () => {
   active?.scoreAnswer.open(); active?.structureAnswer.open(); active?.writingAnswer?.open();
@@ -466,6 +468,38 @@ test("after the admin gives a source a class, analysing again reuses paid scores
   assert.equal(created.created && created.source.selection_class, CLASS, "a new source can start with a class");
   assert.equal(created.created && created.source.owner_entity_id, "qwen", "a new source can start with its owner entity");
   await assert.rejects(updateSource(CLASSED_SOURCE, { patch: { owner_entity_id: "   " }, version: await version() }, "test"), "blank owner entity is rejected");
+});
+
+// Failure cases: a small edit's new scores take a published selection down over a point or two; the allowance
+// admits an article readers never had in 精选, or brings back one that already left.
+test("a published selection leaves only at 6 points or more under the threshold; any other article needs the threshold", async () => {
+  const revise = async (name: string, revision: number, scores: number[]) => {
+    scoreAnswers.CLEAR = [...scores];
+    const id = await article("CLEAR", { url: `https://example.com/standing-${name}-${T}`, title: `CLEAR ${name} ${T} edit ${revision}`, bodyText: `CLEAR ${name} edit ${revision}: ${LONG} (${T})` });
+    await processArticle(id);
+    assert.equal(scoreAnswers.CLEAR.length, 0, `${name}@${revision}: every vote that can change the outcome is asked for`);
+    return id;
+  };
+  // Grouping settles; the publication then follows the judgement.
+  const settle = async (id: string) => {
+    await sql`UPDATE articles SET grouping_status = 'complete', grouped_at = now(), selection_adds_value = true WHERE id = ${id}`;
+    await publishArticle(id);
+    return (await sql<{ selected: boolean; reason: string | null }[]>`SELECT selected, reason FROM publications WHERE article_id = ${id}`)[0]!;
+  };
+
+  const id = await revise("published", 1, [T1, T1]);
+  assert.equal((await settle(id)).selected, true);
+  await revise("published", 2, [T1 - 14, T1 + 3]);
+  assert.deepEqual({ ...(await settle(id)) }, { selected: true, reason: "理由 CLEAR" }, "5.5 under stays, written as a selected article, though the first vote alone is far below");
+  assert.equal((await analyzeArticle(id))!.output!.selected, true, "a repeated job reaches the same verdict");
+  await revise("published", 3, [T1, T1 - 12]);
+  assert.equal((await settle(id)).selected, false, "6 under leaves");
+  await revise("published", 4, [T1 - 1, T1 - 1]);
+  assert.equal((await settle(id)).selected, false, "once out, it needs the threshold again");
+
+  const unpublished = await revise("unpublished", 1, [T1, T1]);
+  await revise("unpublished", 2, [T1 - 1, T1 - 1]);
+  assert.equal((await row(unpublished)).selected, false, "a selection readers never saw gets no allowance");
 });
 
 test("analysing the same revision again reuses every paid answer", async () => {

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { test } from "node:test";
-import Fastify from "fastify";
+import Fastify, { type InjectOptions } from "fastify";
 import { z } from "zod";
 import { gunzipSync, brotliDecompressSync } from "node:zlib";
 import { originCacheKey, pageCacheKey, PREFIXED_CACHE_SCOPES, shouldEvictPath, STATIC_CACHE_SCOPES } from "@aihot/contracts/http-cache";
@@ -288,6 +288,39 @@ test("hot entries refresh inside the deadline and an expired entry never answers
   gate.resolve();
   await new Promise<void>((r) => setImmediate(r));
   assert.equal((await get()).body[0], "4", "late refresh cannot overwrite a newer miss");
+});
+
+test("every refresh has its own abort signal, so a finished page can be collected, and closing aborts the one in flight", async (t) => {
+  let now = 1_800_000_000_000;
+  t.mock.method(Date, "now", () => now);
+  const app = Fastify();
+  const inject = app.inject.bind(app) as (options: InjectOptions) => ReturnType<typeof app.inject>;
+  const signals: AbortSignal[] = [];
+  t.mock.method(app, "inject", (options: InjectOptions) => {
+    if (options.signal) signals.push(options.signal as AbortSignal);
+    return inject(options);
+  });
+  attachOriginCache(app, { listenDb: false, prefreshMinTtlSec: 2 });
+  let hits = 0;
+  const gate = Promise.withResolvers<void>();
+  app.get("/test", async (req, reply) => {
+    const body = String(++hits);
+    if (isInternalPrefresh(req) && signals.length === 2) await gate.promise;
+    return reply.header("cache-control", "public, max-age=5").send(body);
+  });
+  const get = () => inject({ url: "/test" });
+  await get();
+  for (const round of [1, 2]) {
+    await get();
+    now += 4_000;
+    await get();
+    await pollFor(() => hits === round + 1, `refresh ${round}`);
+    await pollFor(async () => round === 2 || (await get()).body === "2", "replacement visible");
+  }
+  assert.equal(signals.length, 2);
+  assert.notEqual(signals[0], signals[1]);
+  await Promise.all([app.close(), pollFor(() => signals[1]!.aborted, "refresh in flight aborted").then(() => gate.resolve())]);
+  assert.equal(signals[0]!.aborted, false);
 });
 
 test("retired internal bot-reads endpoint stays 404, central web redirects skip analytics, and app/media keep aligned HTTP timeouts", async (t) => {

@@ -33,7 +33,7 @@ if (process.env.SITE_URL) {
     process.env.SITE_URL = site.origin;
   }
 }
-startHeartbeat(`api:${config.apiPort}`);
+const stopHeartbeat = startHeartbeat(`api:${config.apiPort}`);
 startWorkerWatchdog();
 
 process.on("unhandledRejection", (reason) => {
@@ -46,6 +46,7 @@ const shutdown = async () => {
   stopping = true;
   setTimeout(() => process.exit(1), 10_000).unref();
   await app.close();
+  await stopHeartbeat();
   closeSearchIndex();
   await closeDb();
   process.exit(0);

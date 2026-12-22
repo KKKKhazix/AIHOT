@@ -39,7 +39,7 @@ await registerNotifyJobs(boss);
 await registerPublicationJobs(boss);
 await workModuleQueues(boss);
 await registerSchedules(boss);
-const heartbeat = startHeartbeat("worker");
+const stopHeartbeat = startHeartbeat("worker");
 await startModules();
 const release = process.env.AIHOT_RELEASE ?? "dev";
 const stopSearchIndex = startSearchIndexMaintainer((err) => {
@@ -53,12 +53,12 @@ const shutdown = async () => {
   stopping = true;
   const started = performance.now();
   console.log(JSON.stringify({ level: "info", svc: "worker", release, msg: "worker stopping" }));
-  clearInterval(heartbeat);
   const searchIndexStopped = stopSearchIndex();
   await Promise.all([stopScheduler(), stopBoss()]);
   await stopCacheListener();
   await searchIndexStopped;
   await stopModules();
+  await stopHeartbeat();
   const closing = performance.now();
   await closeDb();
   console.log(JSON.stringify({ level: "info", svc: "worker", release, msg: "worker stopped", elapsedMs: Math.round(performance.now() - started),

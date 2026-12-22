@@ -859,3 +859,57 @@ test("P1-1 & P1-2 calibrations: earnings word boundary, hyphen/space edition ver
   assert.ok(extractSignature(makeItem({ id: "p1-16", title: "TypeSafe 发布决策模型 Jev" })).entities.has("typesafe"));
   assert.equal(extractSignature(makeItem({ id: "p1-17", title: "NVIDIA 发布 SOL-ExecBench 与 SoL-Pi 基准" })).entities.has("openai"), false);
 });
+
+test("subjectsCompatible is symmetric for equal-length and longer CJK-prefixed bilingual org stems", () => {
+  const a = makeItem({
+    id: "bi-a",
+    title: "英国 AI Security Institute 发布前沿模型评估框架",
+    factFrame: { subject: "英国 AI Security Institute", action: "发布", object: "前沿模型评估框架" },
+    publishedAt: hoursAfter(0),
+    discoveredAt: hoursAfter(0),
+    sourceId: "s1",
+  });
+  const b = makeItem({
+    id: "bi-b",
+    title: "UK AI Security Institute launches frontier model evaluation framework",
+    factFrame: { subject: "UK AI Security Institute", action: "发布", object: "前沿模型评估框架" },
+    publishedAt: hoursAfter(1),
+    discoveredAt: hoursAfter(1),
+    sourceId: "s2",
+  });
+  const sa = extractSignature(a);
+  const sb = extractSignature(b);
+
+  assert.equal(hardConflictCheck(sa, sb).level, null, "CJK->EN bilingual org stem must not conflict");
+  assert.equal(hardConflictCheck(sb, sa).level, null, "EN->CJK bilingual org stem must be symmetric");
+
+  const forward = runOfflineCgUf([a, b], () => 0.92);
+  const reversed = runOfflineCgUf([b, a], () => 0.92);
+  assert.equal(forward.partition.get("bi-a"), forward.partition.get("bi-b"), "forward arrival order must merge");
+  assert.equal(reversed.partition.get("bi-a"), reversed.partition.get("bi-b"), "reversed arrival order must merge");
+
+  const aLong = makeItem({
+    id: "bi-a-long",
+    title: "英国政府 AI Security Institute 发布前沿模型评估框架",
+    factFrame: { subject: "英国政府 AI Security Institute", action: "发布", object: "前沿模型评估框架" },
+    publishedAt: hoursAfter(0),
+    discoveredAt: hoursAfter(0),
+    sourceId: "s1",
+  });
+  const saLong = extractSignature(aLong);
+  assert.equal(hardConflictCheck(saLong, sb).level, null, "longer CJK-prefixed org stem must not conflict");
+  assert.equal(hardConflictCheck(sb, saLong).level, null, "longer CJK-prefixed org stem must be symmetric");
+
+  const distinctA = extractSignature(makeItem({
+    id: "dist-a",
+    title: "Acme Labs launches Alpha Engine",
+    factFrame: { subject: "Acme Labs", action: "发布", object: "Alpha Engine" },
+  }));
+  const distinctB = extractSignature(makeItem({
+    id: "dist-b",
+    title: "Beta Labs launches Alpha Engine",
+    factFrame: { subject: "Beta Labs", action: "发布", object: "Alpha Engine" },
+  }));
+  assert.equal(hardConflictCheck(distinctA, distinctB).level, "DIFF_OCC");
+  assert.equal(hardConflictCheck(distinctB, distinctA).level, "DIFF_OCC");
+});

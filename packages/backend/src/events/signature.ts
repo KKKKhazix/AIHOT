@@ -656,8 +656,10 @@ function subjectsCompatible(a: ReadonlySet<string>, b: ReadonlySet<string>): boo
       const [short, long] = nx.length <= ny.length ? [nx, ny] : [ny, nx];
       if (short.length >= 6 && long.startsWith(short)) return true;
       // Bilingual alias sharing a distinctive >= 8-char ASCII institution/org stem (e.g. "英国aisecurityinstitute" vs "ukaisecurityinstitute").
-      const stems = short.match(/[a-z]{8,}/g);
-      if (stems && stems.some((stem) => long.includes(stem))) return true;
+      const stemsX = nx.match(/[a-z]{8,}/g);
+      if (stemsX && stemsX.some((stem) => ny.includes(stem))) return true;
+      const stemsY = ny.match(/[a-z]{8,}/g);
+      if (stemsY && stemsY.some((stem) => nx.includes(stem))) return true;
     }
   }
   return false;

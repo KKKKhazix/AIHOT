@@ -115,7 +115,7 @@ test("INT8 quantized vectors and ActiveEditorialIndex scale to 10,000 active fac
   assert.equal(dotInt8(a, zero), 0);
   assert.equal(dotInt8(a, decodeInt8Vector(encodeInt8Vector([1]))!), 0);
 
-  // Build a 10,000-fact active editorial index with 256d INT8 vectors and measure recall P95 latency.
+  // Build a 10,000-fact active editorial index with 256d INT8 vectors and measure recall latency.
   const index = new ActiveEditorialIndex();
   const baseMs = Date.parse("2026-12-01T00:00:00Z");
   const basis = (axis: number) => {
@@ -140,20 +140,33 @@ test("INT8 quantized vectors and ActiveEditorialIndex scale to 10,000 active fac
     publishedAt: new Date(baseMs + 36 * 3_600_000),
   });
   const queryVec = basis(42);
-  // Warmup
-  for (let w = 0; w < 3; w++) index.recallFactCandidates(querySig, queryVec, 24);
-  const times: number[] = [];
-  for (let r = 0; r < 15; r++) {
+  // Judged against a plain loop over as many vectors, timed in turn: a slow or busy machine slows both. The loop
+  // is written out here because dotInt8 is most of a recall: measured against itself, its slowdown would not show.
+  const vectors = Array.from({ length: 10_000 }, (_, i) => basis(i + 1).data);
+  const plainScan = (query: Int8Array) => {
+    let sum = 0;
+    for (const vector of vectors) for (let i = 0; i < query.length; i++) sum += query[i]! * vector[i]!;
+    return sum;
+  };
+  let sink = 0;
+  const scans: number[] = [];
+  const recalls: number[] = [];
+  for (let r = -3; r < 15; r++) {
     const t0 = performance.now();
+    sink += plainScan(queryVec.data);
+    const t1 = performance.now();
     const hits = index.recallFactCandidates(querySig, queryVec, 24);
-    times.push(performance.now() - t0);
+    const t2 = performance.now();
     assert.ok(hits.length > 0 && hits.length <= 24);
+    if (r < 0) continue; // warmup
+    scans.push(t1 - t0);
+    recalls.push(t2 - t1);
   }
-  times.sort((x, y) => x - y);
-  const p50 = times[Math.floor(times.length * 0.5)]!;
-  const p95 = times[Math.min(times.length - 1, Math.floor(times.length * 0.95))]!;
-  assert.ok(p50 < 40, `10,000-fact ActiveEditorialIndex recall P50 took ${p50.toFixed(2)}ms (expected < 40ms)`);
-  assert.ok(p95 < 100, `10,000-fact ActiveEditorialIndex recall P95 took ${p95.toFixed(2)}ms (expected < 100ms)`);
+  assert.ok(sink > 0);
+  const median = (times: number[]) => times.sort((x, y) => x - y)[Math.floor(times.length / 2)]!;
+  const ratio = median(recalls) / median(scans);
+  // A recall is two such scans (centroid and member vector) plus ranking.
+  assert.ok(ratio < 10, `10,000-fact ActiveEditorialIndex recall took ${ratio.toFixed(1)} times a plain vector scan (expected about 3, < 10)`);
   index.invalidateFact(42);
   assert.equal(index.size, 9_999);
   index.clear();

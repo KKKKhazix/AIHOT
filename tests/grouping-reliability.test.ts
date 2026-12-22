@@ -18,7 +18,6 @@ import { recoverStaleWork, releaseReceipt } from "@aihot/backend/operations/reco
 import { publishArticle } from "@aihot/backend/publication/publish";
 
 const T = tag();
-const ALPHA_T = T.replace(/\d/g, (d) => String.fromCharCode(97 + Number(d)));
 const sourceId = `group-reliability-${T}`;
 const signalSource = `group-reliability-signal-${T}`;
 let response: "complete" | "missing" = "complete";
@@ -66,6 +65,9 @@ let factId: number;
 
 let reportSeq = 0;
 const SHARED_CORE = "新模型发布架构性能价格完整说明核心评测基准细节开放接口能力更新方案解析";
+// The embeddings stub hashes character pairs: a random tag in these texts would move every score between runs, and
+// now and then past the automatic-merge line, where no model is asked. Tags belong in ids and addresses only.
+const TOPIC = "RelTopicgamma";
 function grayNoise(n: number): string {
   // 24 unique CJK Extension A characters per report: keeps cosine against the noise-free root and
   // growing centroid strictly inside [0.81, 0.86] (always GRAY_FACT, never AUTO_MERGE or missed).
@@ -82,7 +84,7 @@ async function report(
   const noise = opts.root ? "" : grayNoise(++reportSeq);
   const title = opts.title ?? `${SHARED_CORE}${noise}`;
   const summary = opts.summary ?? `${SHARED_CORE}摘要补充${noise}`;
-  const rawTitle = opts.title ?? `RelTopic${ALPHA_T} ${SHARED_CORE}${noise}`;
+  const rawTitle = opts.title ?? `${TOPIC} ${SHARED_CORE}${noise}`;
   const { articleId } = await upsertMaterial({
     sourceId, url: `https://example.org/group-${T}/${suffix}`, title: rawTitle, bodyText: "今日发布新模型和价格。", bodyStatus: "ok", via: "fetch", publishedAt,
   });
@@ -95,9 +97,9 @@ async function report(
 
 /** A discussion post as collection leaves it: recorded, then handed to grouping. */
 async function post(suffix: string, history = false) {
-  // Shares RelTopic${ALPHA_T} + SHARED_CORE with 24 unique chars so pre-filter passes and cosine sits in [0.78, 0.84] -> GRAY_SIGNAL.
+  // Shares TOPIC + SHARED_CORE with 24 unique chars so pre-filter passes and cosine sits in [0.78, 0.84] -> GRAY_SIGNAL.
   const noise = grayNoise(++reportSeq);
-  const title = `RelTopic${ALPHA_T} ${SHARED_CORE}${noise}`;
+  const title = `${TOPIC} ${SHARED_CORE}${noise}`;
   const { articleId } = await upsertMaterial({
     sourceId: signalSource, url: `https://example.org/group-${T}/${suffix}`, title, via: "fetch",
     publishedAt: history ? new Date(Date.now() - 30 * 86400_000) : new Date(), backfill: history ? "test history" : null,

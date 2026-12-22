@@ -24,7 +24,7 @@ import { checkAlerts, sendDigest } from "@aihot/backend/operations/alerts";
 import { recoverStaleWork } from "@aihot/backend/operations/recover";
 import { forwardPendingFeedback } from "@aihot/backend/operations/feedback";
 import { backupConfigured, runBackup } from "@aihot/backend/operations/backup";
-import { sourceHealthWeekly } from "@aihot/backend/operations/reports";
+import { sendWeekly } from "@aihot/backend/operations/reports";
 
 const QUIET_HEARTBEAT_MS = 3600_000;
 
@@ -74,10 +74,11 @@ export const ENGINE_SCHEDULES: Scheduled[] = [
   { name: "ops.alerts", cron: "3-59/10 * * * *", run: () => checkAlerts(), quietHeartbeatMs: QUIET_HEARTBEAT_MS, hasWork: (r) => (asRecord(r).sent?.length ?? 0) > 0 },
   // One message with other follow-ups and their actual impact (nothing when there are none).
   { name: "ops.digest", cron: "0 9 * * *", missed: "once", run: () => sendDigest() },
+  // What changed in the week and what the agents did, in one message (nothing when there is neither).
+  { name: "ops.weekly", cron: "0 9 * * 1", missed: "once", run: () => sendWeekly() },
   // Feedback that did not reach the internal Feishu chat when it was sent (off with FEISHU_INTERNAL_ENABLED).
   { name: "feedback.forward", cron: "*/10 * * * *", run: () => forwardPendingFeedback(), quietHeartbeatMs: QUIET_HEARTBEAT_MS, hasWork: (r) => Number(asRecord(r).sent ?? 0) > 0 || Number(asRecord(r).failed ?? 0) > 0 },
   { name: "ops.backup", cron: "10 4 * * *", missed: "once", run: () => runBackup(), when: backupConfigured },
-  { name: "reports.source-health", cron: "0 9 * * 1", missed: "once", run: () => sourceHealthWeekly() },
   { name: "sources.schedule", cron: "* * * * *", run: () => scheduleDueSources(), when: collectionEnabled, quietHeartbeatMs: QUIET_HEARTBEAT_MS, hasWork: (r) => Number(asRecord(r).enqueued ?? 0) > 0 || Number(asRecord(r).shards ?? 0) > 0 },
   { name: "sources.adapt-intervals", cron: "25 4 * * *", missed: "once", run: adaptIntervals, when: collectionEnabled },
   // X accounts quiet for three days: checked weekly so a renamed one is followed to its new handle (SocialData, paid per lookup).

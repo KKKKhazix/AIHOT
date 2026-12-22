@@ -45,6 +45,8 @@ interface FindingFields {
    * nothing is sent (operations/alerts.ts). For problems that come and go, such as a provider's outage.
    */
   settles?: number;
+  /** Told once at each level: no reminder while it stays open. */
+  once?: true;
 }
 
 /**

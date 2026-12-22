@@ -10,7 +10,8 @@
 //      only shown on selected items); unselected items run a single merged structure+summary call when
 //      both steps share a model, or separate structure and summary calls otherwise (a short post the
 //      outage backup answered takes its copy from the short-post prompt). Copy that uses a
-//      word the site keeps from readers (industry/wording.ts) goes back once to change only those.
+//      word the site keeps from readers (industry/wording.ts), or whose numbers do not match the original
+//      (figures.ts), goes back once to change only those.
 // Material with only a title or a feed summary has its article page fetched before it is judged.
 import { describePublicationTime } from "../sources/dates.ts";
 import { z } from "zod";
@@ -30,7 +31,7 @@ import { syncArticleEventCopyTx } from "../events/copy.ts";
 import { shutdownSignal } from "../lib/shutdown.ts";
 import {
   buildArticlePrompt, buildLongTweetPrompt, buildShortTweetPrompt, buildWritingDirectives, finalizeCopy, isShortTweetInput, looksZh, missingEvidence,
-  needsShortTweetTranslation, parseTranslateOutput, PREFILTER_SYSTEM, prefilterUser, translateInputOf, truncateBodyHeadTail, UNDERSTAND_SYSTEM, understandUser,
+  needsShortTweetTranslation, parseTranslateOutput, PREFILTER_SYSTEM, prefilterUser, renderContext, translateInputOf, truncateBodyHeadTail, UNDERSTAND_SYSTEM, understandUser,
   type IdentityGuard,
 } from "./writing.ts";
 import { CATEGORY_GUIDE, CATEGORY_TAGS, ENTITIES, ENTITY_TAGS, ITEM_TYPES, normalizeTags, TOPIC_TAGS } from "./vocabulary.ts";
@@ -38,7 +39,8 @@ import { promptText, promptVersion } from "./prompts.ts";
 import { originalPostCopy } from "../content/posts.ts";
 import { normalizeStrippedImages } from "../media/imgproxy.ts";
 import { channelOf } from "../publication/rules.ts";
-import { wordingProblems } from "./wording.ts";
+import { type ReaderCopy, wordingProblems } from "./wording.ts";
+import { figureProblems, onlyMended, originalFigures } from "./figures.ts";
 
 export { buildMaterial, loadAnalyzeInput, type AnalyzeInputArticle };
 
@@ -50,6 +52,7 @@ export const PROMPT_VERSIONS = {
   structure: promptVersion("structure"),
   structureSummarize: promptVersion("structure-summarize", "identity-context"),
   wording: promptVersion("mend-wording"),
+  figures: promptVersion("mend-figures"),
 } as const;
 /** Every step's prompt, as stored on each judgement. */
 export const SELECTION_PROMPT_VERSION = [PROMPT_VERSIONS.prefilter, PROMPT_VERSIONS.score].join("+");
@@ -450,32 +453,32 @@ export async function runUnderstand(a: AnalyzeInputArticle, opts: StepOpts = {},
 }
 
 export const MEND_SYSTEM = promptText("mend-wording", { reasonLabel: ITEM_COPY.reasonLabel });
+export const MEND_FIGURES_SYSTEM = promptText("mend-figures", { reasonLabel: ITEM_COPY.reasonLabel });
 const MendSchema = z.object({ titleZh: z.string().trim().min(1), summaryZh: z.string().trim().min(1), reasonZh: z.string().trim().nullable().catch(null) });
 
+type Writing = NonNullable<AnalysisRun["writing"]>;
+
 /**
- * Written copy that uses a word the site keeps from its readers (industry/wording.ts) goes back once, those words
- * named, to change only them: a site's writing prompts can ask the same, but a model keeps drifting back to the
- * words it uses most. The mended copy keeps the
- * identity guard and is used only when it leaves fewer such words and the same numbers.
+ * Sends written copy back once with its problems named; `accepts` decides whether the mended copy is used, else the
+ * first copy stands.
  */
-async function mendWording(a: AnalyzeInputArticle, w: NonNullable<AnalysisRun["writing"]>, opts: StepOpts): Promise<NonNullable<AnalysisRun["writing"]>> {
-  // A copy missing its title or summary waits for a whole one (normalizeAnalysis): nothing to mend, and no text to
-  // let a model without the material fill in.
-  if ((w.kind !== "understand" && w.kind !== "summarize") || !w.titleZh || !w.summaryZh) return w;
-  const problems = wordingProblems(w);
-  if (!problems.length) return w;
+async function mendCopy(a: AnalyzeInputArticle, w: Writing, problems: string[], call: {
+  model: string; purpose: string; promptVersion: string; system: string; original?: string; image?: ContentPart; timeoutMs?: number; attemptTag?: string;
+}, accepts: (mended: ReaderCopy) => boolean): Promise<Writing> {
+  const { original, image, ...request } = call;
   const t = translateInputOf(a);
+  const text = [
+    `来源：${t.sourceName ?? "（未注明）"}`, `原题：${t.title}`,
+    ...(original === undefined ? [] : [`原文：\n${original}`]),
+    `中文稿：\n${JSON.stringify({ titleZh: w.titleZh, summaryZh: w.summaryZh, reasonZh: w.reasonZh })}`,
+    `问题：\n${problems.map((p) => `- ${p}`).join("\n")}`,
+  ].join("\n\n");
   checkAnalysisRunning();
   let res;
   try {
     res = await chatJson({
-      model: await modelFor("wording"), purpose: "mend_wording", subject: subjectOf(a), promptVersion: PROMPT_VERSIONS.wording, system: MEND_SYSTEM,
-      user: [
-        `来源：${t.sourceName ?? "（未注明）"}`, `原题：${t.title}`,
-        `中文稿：\n${JSON.stringify({ titleZh: w.titleZh, summaryZh: w.summaryZh, reasonZh: w.reasonZh })}`,
-        `问题：\n${problems.map((p) => `- ${p}`).join("\n")}`,
-      ].join("\n\n"),
-      schema: MendSchema, temperature: 0.1, maxTokens: 2048, attemptTag: tagged(opts.attemptTag, "wording"),
+      ...request, subject: subjectOf(a), user: image ? [{ type: "text", text }, image] : text,
+      schema: MendSchema, temperature: 0.1, maxTokens: 2048,
     });
   } catch (error) {
     // An answer that is not the copy asked for, or a refusal the same request would meet again (each provider words
@@ -489,11 +492,50 @@ async function mendWording(a: AnalyzeInputArticle, w: NonNullable<AnalysisRun["w
   const copy = finalizeCopy(t, { titleZh: res.data.titleZh, summaryZh: res.data.summaryZh });
   const mended = { titleZh: copy.titleZh, summaryZh: copy.summaryZh, reasonZh: w.reasonZh === null ? null : res.data.reasonZh || w.reasonZh };
   const paid = { receiptIds: [...w.receiptIds, res.receiptId], reused: w.reused && res.reused };
-  // A guard that emptied the title or summary (a company the input does not name), a number changed or dropped, or
-  // no fewer such words: the first copy stands.
-  const numbers = (c: { titleZh: string; summaryZh: string; reasonZh: string | null }) => (`${c.titleZh} ${c.summaryZh} ${c.reasonZh ?? ""}`.match(/\d+(?:[.,]\d+)*/g) ?? []).sort().join(" ");
-  if (!mended.titleZh || !mended.summaryZh || numbers(mended) !== numbers(w) || wordingProblems(mended).length >= problems.length) return { ...w, ...paid };
+  // A guard that emptied the title or summary (a company the input does not name): the first copy stands.
+  if (!mended.titleZh || !mended.summaryZh || !accepts(mended)) return { ...w, ...paid };
   return { ...w, ...mended, identityGuard: copy.identityGuard ?? w.identityGuard, ...paid };
+}
+
+/**
+ * Numbers that do not match the original (figures.ts) go back once to the model that wrote them, with the original
+ * and the image it saw: a number can come from the image alone. The mended copy is used only when fewer are wrong and
+ * no other number changed; what is still wrong is kept on the analysis (analyzeArticle) for the daily list.
+ */
+async function mendFigures(a: AnalyzeInputArticle, w: Writing, selected: boolean, opts: StepOpts, image?: ContentPart): Promise<Writing> {
+  const material = renderContext(a);
+  const original = originalFigures(material);
+  const problems = figureProblems(w, original, selected);
+  if (!problems.length) return w;
+  return mendCopy(a, w, problems.map((p) => p.text), {
+    model: w.model!, purpose: "mend_figures", promptVersion: PROMPT_VERSIONS.figures, system: MEND_FIGURES_SYSTEM,
+    original: material, image, timeoutMs: 180_000, attemptTag: tagged(opts.attemptTag, "figures"),
+  }, (mended) => figureProblems(mended, original, selected).length < problems.length && onlyMended(w, mended, problems, original));
+}
+
+/**
+ * Written copy that uses a word the site keeps from its readers (industry/wording.ts) goes back once, those words
+ * named, to change only them: a site's writing prompts can ask the same, but a model keeps drifting back to the
+ * words it uses most. The mended copy keeps the
+ * identity guard and is used only when it leaves fewer such words and the same numbers.
+ */
+async function mendWording(a: AnalyzeInputArticle, w: Writing, opts: StepOpts): Promise<Writing> {
+  const problems = wordingProblems(w);
+  if (!problems.length) return w;
+  const numbers = (c: ReaderCopy) => (`${c.titleZh} ${c.summaryZh} ${c.reasonZh ?? ""}`.match(/\d+(?:[.,]\d+)*/g) ?? []).sort().join(" ");
+  return mendCopy(a, w, problems, {
+    model: await modelFor("wording"), purpose: "mend_wording", promptVersion: PROMPT_VERSIONS.wording, system: MEND_SYSTEM, attemptTag: tagged(opts.attemptTag, "wording"),
+  }, (mended) => numbers(mended) === numbers(w) && wordingProblems(mended).length < problems.length);
+}
+
+/** The checks on written copy, each with at most one more call. */
+async function checkCopy(a: AnalyzeInputArticle, w: Writing, selected: boolean, opts: StepOpts, preloadedImages?: Map<string, ContentPart>): Promise<Writing> {
+  // A copy missing its title or summary waits for a whole one (normalizeAnalysis): nothing to mend, and no text to
+  // let a model without the material fill in.
+  if ((w.kind !== "understand" && w.kind !== "summarize") || !w.titleZh || !w.summaryZh) return w;
+  // The understanding step is the only one that has read an image by now.
+  const image = w.kind === "understand" ? preloadedImages?.values().next().value : undefined;
+  return mendWording(a, await mendFigures(a, w, selected, opts, image), opts);
 }
 
 /** The title/summary prompts (articles, long and short posts). */
@@ -628,13 +670,13 @@ export async function runAnalysis(a: AnalyzeInputArticle, opts: StepOpts = {}, p
       if (understoodRes.status === "rejected") throw understoodRes.reason;
       const structure = structureRes.value;
       const understood = understoodRes.value;
-      const baseWriting = await mendWording(a, understood ?? await runSummarize(a, opts), opts);
+      const baseWriting = await checkCopy(a, understood ?? await runSummarize(a, opts), true, opts, preloadedImages);
       const writing = understood === null ? { ...baseWriting, understandRefused: true } : baseWriting;
       return { prefilter, scores, writing, structure };
     }
     const mergedRoute = { model: summarizeRoute.model, fallbackModel: summarizeRoute.fallbackModel ?? structureRoute.fallbackModel };
     const combined = await runStructureAndSummarize(a, opts, mergedRoute);
-    const writing = await mendWording(a, combined.writing, opts);
+    const writing = await checkCopy(a, combined.writing, false, opts);
     return { prefilter, scores, writing, structure: combined.structure };
   }
 
@@ -662,7 +704,7 @@ export async function runAnalysis(a: AnalyzeInputArticle, opts: StepOpts = {}, p
   }
   const baseWriting: NonNullable<AnalysisRun["writing"]> = original
     ? { kind: "verbatim", model: null, titleZh: original.title, summaryZh: original.summary ?? "", reasonZh: null, receiptIds: [], reused: true }
-    : await mendWording(a, understood ?? await runSummarize(a, opts), opts);
+    : await checkCopy(a, understood ?? await runSummarize(a, opts), scoresSelect(scores), opts, preloadedImages);
   const writing = understood === null ? { ...baseWriting, understandRefused: true } : baseWriting;
   return { prefilter, scores, writing, structure: structure.value };
 }
@@ -792,6 +834,8 @@ export async function analyzeArticle(articleId: string, opts: StepOpts = {}): Pr
     ...(run.structure ? [run.structure.receiptId] : []), ...reviewReceipts,
   ])];
   const w = run.writing;
+  // Read from the copy as it will be published: after the one mend, and after the review's own changes.
+  const wrongFigures = w?.kind === "understand" || w?.kind === "summarize" ? figureProblems(out, originalFigures(renderContext(input)), out.selected) : [];
   const detail = {
     prefilter: run.prefilter && { label: run.prefilter.label, reason: run.prefilter.reason },
     scores: out.scores, scoreModel: out.scoreModel, threshold: out.threshold, ...(out.scoreRefused ? { scoreRefused: true } : {}),
@@ -799,6 +843,7 @@ export async function analyzeArticle(articleId: string, opts: StepOpts = {}): Pr
     ...(stepRefused ? { stepRefused: true } : {}),
     ...(w ? { writer: w.kind, writerModel: w.model, itemType: w.itemType ?? null, authorRole: w.authorRole ?? null } : {}),
     ...(w?.identityGuard?.outcome === "fallback" ? { identityGuard: w.identityGuard } : {}),
+    ...(wrongFigures.length ? { figureProblems: wrongFigures.map((p) => p.text) } : {}),
     scope: out.scope, fact: out.fact,
     ...(out.suppressOriginal ? { suppressOriginal: true } : {}),
     ...(out.summaryOnly ? { summaryOnly: true } : {}),

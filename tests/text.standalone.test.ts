@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { figureProblems, onlyMended, originalFigures } from "@aihot/backend/editorial/figures";
 import { looksZh } from "@aihot/backend/editorial/writing";
 import { isChineseBody, exportTranslation } from "@aihot/backend/publication/items";
 import { stripTags } from "@aihot/backend/lib/text";
@@ -112,4 +113,46 @@ test("displayTag maps slash tags to clean labels, hides internal filter tags, an
   assert.equal(displayTag("部署/工程"), "工程部署");
   assert.equal(displayTag("非AI/通用工具"), null);
   assert.equal(displayTag("OpenAI"), "OpenAI");
+});
+
+test("numbers of written copy are held against the original in either language, unit and spelling", () => {
+  const problems = (original: string, titleZh: string, summaryZh = "", selected = true) =>
+    figureProblems({ titleZh, summaryZh, reasonZh: null }, originalFigures(original), selected).map((p) => p.digits);
+  // Read from an amount in the original.
+  for (const [original, copy] of [
+    ["raise $80–100 billion", "募资 800–1000 亿美元"],
+    ["$1.4 trillion valuation, up from 965bn", "估值从 9650 亿升至 1.4 万亿美元"],
+    ["revenue of 7.24 billion", "营收约 72 亿美元"],
+    ["a half-trillion run rate", "年化 5000 亿美元"],
+    ["about six billion people, another one to two billion", "60 亿人，另有 10-20 亿人"],
+    ["models with 100-plus billion parameters", "1000 亿以上参数的模型"],
+    ["investors doubt a listing https://example.com/can-reach-1-5-trillion-valuation-ca96", "估值 1.5 万亿美元存疑"],
+    ["估值 1.2 万亿元，融资 12,000,000,000 元", "估值 1.2 万亿元，融资 120 亿元"],
+  ]) assert.deepEqual(problems(original!, copy!, copy), [], copy);
+  // A unit slipped, in any field.
+  assert.deepEqual(problems("a $20 billion round, once $30 billion", "2000 亿美元融资", "目标从 3000 亿美元下调到 200 亿"), ["2000", "3000"]);
+  assert.match(figureProblems({ titleZh: "标题", summaryZh: "摘要", reasonZh: "净亏 80.7 亿美元" }, originalFigures("an $80.7 billion net loss"), true)[0]!.text, /原文写的是“80.7 billion”，即 807 亿/);
+  // Numbers of the title: also in an address or without trailing zeros; months are words in English, 万 is a rendering.
+  assert.deepEqual(problems("wave demo https://example.com/introducing-gpt-5-2/", "GPT-5.2 波浪演示"), []);
+  assert.deepEqual(problems("a score of 63.2% on 12,500 tasks, out November 6", "12500 项任务得分 63.20%，11 月 6 日发布，约 10 万人用过"), []);
+  for (const other of ["grew in 2017", "17.5 times", "0.17% more"]) assert.deepEqual(problems(other, "增长 17 倍", "增长 17 倍"), ["17"], "part of another number is not it; the summary's plain numbers are not checked");
+  assert.deepEqual(problems("Tor Browser 15.0.22, Codex rust-v0.176.1", "Tor Browser 15.0.22 和 Codex 0.176.1"), []);
+  // Written twice in a row: any title. The rest is for selected candidates.
+  assert.deepEqual(problems("17 times faster", "快 17 17 倍", "", false), ["17"]);
+  assert.deepEqual(problems("a $20 billion round", "2000 亿美元融资，GPT-5 5 倍提速，10 100 次", "", false), []);
+});
+
+test("a mended copy may change only the numbers it was asked to, to the original's", () => {
+  const original = originalFigures("a $20 billion round after a $13.5 billion loss, with 14 backers");
+  const before = { titleZh: "2000 亿美元融资", summaryZh: "上季亏损 135 亿美元，有 14 家投资方。", reasonZh: null };
+  const problems = figureProblems(before, original, true);
+  const after = (titleZh: string, summaryZh = before.summaryZh) => onlyMended(before, { titleZh, summaryZh, reasonZh: null }, problems, original);
+  assert.equal(after("200 亿美元融资"), true);
+  assert.equal(after("融资受阻"), true, "or leave it out");
+  assert.equal(after("300 亿美元融资"), false, "a number the original does not have");
+  assert.equal(after("200 亿美元融资", "上季亏损 13.5 亿美元，有 14 家投资方。"), false, "another amount changed");
+  assert.equal(after("200 亿美元融资", "上季亏损 135 亿美元。"), false, "another number dropped");
+  assert.equal(after("135 亿美元融资", "上季亏损 200 亿美元，有 14 家投资方。"), false, "the original's numbers in each other's place");
+  const twice = { ...before, summaryZh: "有 2000 家投资方，亏损 135 亿美元。" };
+  assert.equal(onlyMended(twice, { titleZh: "200 亿美元融资", summaryZh: "有 14 家投资方，亏损 135 亿美元。", reasonZh: null }, problems, original), false, "the same digits elsewhere were not asked about");
 });

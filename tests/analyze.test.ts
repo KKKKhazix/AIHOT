@@ -11,7 +11,9 @@ import { after, before, test } from "node:test";
 import { closeDb, sql } from "@aihot/backend/db";
 import { upsertMaterial } from "@aihot/backend/content/materials";
 import { analyzeArticle, buildMaterial, loadAnalyzeInput, normalizeAnalysis, normalizeStructure, runAnalysis, SCORE_CRITICAL_BAND, selectionThreshold, StructureSchema, type AnalyzeInputArticle, UNDERSTAND_FLOOR } from "@aihot/backend/editorial/analyze";
+import { overrideFields } from "@aihot/backend/admin/content";
 import { createSource, updateSource } from "@aihot/backend/admin/sources";
+import { collectFindings } from "@aihot/backend/operations/alerts";
 import { processArticle, queueProcessing } from "@aihot/backend/jobs/content";
 import { publishArticle } from "@aihot/backend/publication/publish";
 import { isPoolEligible } from "@aihot/backend/publication/rules";
@@ -31,7 +33,7 @@ const CLASSED_SOURCE = `test-analyze-classed-${T}`;
 
 interface Req { step: AnalysisStep; marker: string; user: string }
 const requests: Req[] = [];
-const MARKERS = ["OUTAGE_SHORT", "OUTAGE_ARTICLE", "OUTAGE_TITLEONLY", "CLEAR", "EARLY_HIGH", "EARLY_LOW", "NEAR_UNSEL", "LOW", "OFFTOPIC", "BARE", "VAGUE", "THIN", "SENSITIVE", "推文", "WORDY", "REFUSAL", "RENUMBER", "UNMENDED", "ECOSYS", "CLASS_RAISE_BAND", "BAD_STRUCT", "BAD_MERGED_KEY", "BAD_MERGED_EMPTY", "SPLIT_MODEL", "UNCONFIRMED_EMPTY", "UNCONFIRMED_SUMMARY"];
+const MARKERS = ["OUTAGE_SHORT", "OUTAGE_ARTICLE", "OUTAGE_TITLEONLY", "CLEAR", "EARLY_HIGH", "EARLY_LOW", "NEAR_UNSEL", "LOW", "OFFTOPIC", "BARE", "VAGUE", "THIN", "SENSITIVE", "推文", "WORDY", "REFUSAL", "RENUMBER", "UNMENDED", "SLIPPED", "UNFIXED", "DOUBLED", "ECOSYS", "CLASS_RAISE_BAND", "BAD_STRUCT", "BAD_MERGED_KEY", "BAD_MERGED_EMPTY", "SPLIT_MODEL", "UNCONFIRMED_EMPTY", "UNCONFIRMED_SUMMARY"];
 // The scores sit around the pack's T1 threshold and critical band, so each case means the same
 // after a site recalibrates them: in-band scores take two votes, out-of-band scores early-stop after one,
 // selected items run content understanding and unselected items run merged structure+summary.
@@ -55,6 +57,9 @@ const scoreAnswers: Record<string, number[]> = {
   REFUSAL: [T1, T1],
   RENUMBER: [T1, T1],
   UNMENDED: [T1, T1],
+  SLIPPED: [T1, T1],
+  UNFIXED: [T1, T1],
+  DOUBLED: [Math.max(0, T1 - SCORE_CRITICAL_BAND - 5)],
   ECOSYS: [CLASS_FLOOR, CLASS_FLOOR - 1],
   CLASS_RAISE_BAND: [Math.min(100, T1 + SCORE_CRITICAL_BAND + 3), CLASS_FLOOR - 2],
   BAD_MERGED_KEY: [Math.max(0, T1 - SCORE_CRITICAL_BAND - 5)],
@@ -91,6 +96,10 @@ const provider = await stub(async (_hit, req) => {
   // Copy with a word a site keeps from readers (added to the pack's list below), and its mended form: whole (WORDY),
   // refused by the provider, with a number changed, or with as many such words as before.
   if (step === "understand" && WORDY.includes(marker)) return answer({ itemType: ITEM_TYPES[0], authorRole: "principal", tags: [], editorialJudgment: `理由里有禁用词 ${marker}`, titleZh: `标题里有禁用词 ${marker}`, summaryZh: `${marker} 的摘要。第二句补充 3 个数字。` });
+  // An amount ten times the original's, and its mended form: right (SLIPPED), or right with another number changed (UNFIXED).
+  if (step === "understand" && (marker === "SLIPPED" || marker === "UNFIXED")) return answer({ itemType: ITEM_TYPES[0], authorRole: "observer", tags: [], editorialJudgment: `理由 ${marker}`, titleZh: `2000 亿美元融资受阻 ${marker}`, summaryZh: `${marker} 的目标从 300 亿美元下调。第二句说有 3 家投资方。` });
+  if (step === "figures" && marker === "DOUBLED") return answer({ titleZh: `速度快 17 倍 ${marker}`, summaryZh: `${marker} 快 17 倍。第二句补充影响。`, reasonZh: null });
+  if (step === "figures") return answer({ titleZh: `200 亿美元融资受阻 ${marker}`, summaryZh: `${marker} 的目标从 300 亿美元下调。第二句说有 ${marker === "UNFIXED" ? 5 : 3} 家投资方。`, reasonZh: `理由 ${marker}` });
   // A refusal in a provider's own words: each provider words its own, and the same request would meet it again.
   if (step === "wording" && marker === "REFUSAL") return new Reply(400, { error: { message: "request refused", type: "invalid_request_error" } });
   if (step === "wording") {
@@ -106,6 +115,9 @@ const provider = await stub(async (_hit, req) => {
     return answer({ category: "ai-models", tags: ["模型发布", "推理"], subjects: ["anthropic", "unknown-co"], scope: "single", fact: { title: `事实 ${marker}`, subject: "某公司", action: "发布", object: "模型", occurredAt: null, evidence: "a lab released a model", conditions: [] } });
   }
   if (step === "structure_summarize") {
+    if (marker === "DOUBLED") {
+      return answer({ category: "ai-products", tags: ["产品更新"], subjects: [], scope: "single", fact: null, titleZh: `速度快 17 17 倍 ${marker}`, summaryZh: `${marker} 快 17 倍。第二句补充影响。` });
+    }
     if (marker === "BAD_MERGED_KEY") {
       return answer({
         category: "ai-models", tags: ["模型发布"], subjects: [], scope: "single", fact: null,
@@ -213,6 +225,51 @@ test("the first copy stands when the provider refuses the mend, the mend changes
   } finally {
     (READER_WORDING as Array<readonly [RegExp, string]>).pop();
   }
+});
+
+const FUNDING = "The company struggles to close a $20 billion round, down from an original target of $30 billion. ".repeat(8);
+
+test("an amount that does not match the original goes back once to its writer, with the original", async () => {
+  const id = await article("SLIPPED", { bodyText: `SLIPPED: ${FUNDING} (${T})` });
+  await analyzeArticle(id);
+  const r = await row(id);
+  assert.deepEqual([r.title_zh, r.reason_zh, r.output.figureProblems], ["200 亿美元融资受阻 SLIPPED", "理由 SLIPPED", undefined], "the mended copy is stored");
+  const sent = requests.find((q) => q.marker === "SLIPPED" && q.step === "figures")!;
+  assert.match(sent.user, /标题里的“2000 亿”.*原文写的是“20 billion”，即 200 亿/);
+  assert.ok(sent.user.includes("struggles to close a $20 billion round"), "the original goes with it");
+  assert.ok(!sent.user.includes("“300 亿”"), "an amount the original has is not named");
+  const receipts = await sql<{ purpose: string; model: string }[]>`SELECT purpose, model FROM receipts WHERE subject = ${`article:${id}@1`} AND purpose IN ('understand_article', 'mend_figures')`;
+  assert.deepEqual([receipts.length, new Set(receipts.map((x) => x.model)).size], [2, 1], "the model that wrote it mends it");
+  await analyzeArticle(id);
+  assert.equal(calls("SLIPPED").filter((s) => s === "figures").length, 1, "analysing again does not pay for it again");
+});
+
+test("a mend that changes another number leaves the first copy, listed for a day until someone corrects it", async () => {
+  const id = await article("UNFIXED", { bodyText: `UNFIXED: ${FUNDING} (${T})` });
+  await analyzeArticle(id);
+  const r = await row(id);
+  assert.equal(r.title_zh, "2000 亿美元融资受阻 UNFIXED");
+  assert.equal(r.output.figureProblems.length, 1);
+  assert.equal(calls("UNFIXED").filter((s) => s === "figures").length, 1, "one mend, not more");
+  await getBoss(); // collectFindings reads the job tables
+  await publishArticle(id);
+  const listed = async (now = Date.now()) => (await collectFindings(now)).find((f) => f.key === "copy.figures" && f.detail!.includes(id));
+  const finding = (await listed())!;
+  assert.deepEqual([finding.level, finding.agentOnly], ["later", true]);
+  assert.match(finding.detail!, /标题里的“2000 亿”/);
+  assert.equal(await listed(Date.now() + 25 * 3600_000), undefined, "gone with the day");
+  await overrideFields(id, { fields: { category: "ai-products" }, reason: "分类不对", version: 0 }, "test");
+  assert.ok(await listed(), "a correction of something else leaves it listed");
+  await overrideFields(id, { fields: { title: "200 亿美元融资受阻" }, reason: "数字写错", version: 1 }, "test");
+  assert.equal(await listed(), undefined, "gone once corrected");
+});
+
+test("a number written twice in a row is mended in an unselected item's title too", async () => {
+  const id = await article("DOUBLED");
+  await analyzeArticle(id);
+  const r = await row(id);
+  assert.deepEqual([r.selected, r.title_zh], [false, "速度快 17 倍 DOUBLED"]);
+  assert.equal(calls("DOUBLED").filter((s) => s === "figures").length, 1, "its 17 is not held against the original, only the repetition");
 });
 
 test("structure retains head and tail grounded conditions, rejects omitted middle or invented quotes, and does not infer missing scope", async () => {

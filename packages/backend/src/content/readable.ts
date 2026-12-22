@@ -2,7 +2,7 @@
 import { Readability } from "@mozilla/readability";
 import { parseHTML } from "linkedom";
 import { assertPageContent, contentDocument, UnavailablePageError } from "../lib/page-content.ts";
-import { stripTags } from "../lib/text.ts";
+import { htmlBlockText, stripTags } from "../lib/text.ts";
 import { isVideoPageUrl } from "../lib/video-url.ts";
 import { articleUtcOffset, readPublicationDate, type PublicationDate } from "../sources/dates.ts";
 import type { SourceRow } from "../sources/types.ts";
@@ -312,10 +312,15 @@ export function pagePublicationDate(document: Doc, utcOffset?: string): Publicat
   return day ?? { publishedAt: null, publicationTime: null };
 }
 
+/** What a page without an article showed. `menuOnly`: it was read, and its longest text is the site's own menu. */
+export interface PageFindings {
+  menuOnly?: boolean;
+}
+
 /** The page's article, read under its source's rules (pageRules); null for an error page or no article. */
-export function readable(html: string, url: string, rules: PageRules = {}): ExtractedBody | null {
+export function readable(html: string, url: string, rules: PageRules = {}, found: PageFindings = {}): ExtractedBody | null {
   if (isVideoPageUrl(url)) return null;
-  try { return readableDocument(contentDocument(html), url, rules); }
+  try { return readableDocument(contentDocument(html), url, rules, found); }
   catch (error) {
     if (error instanceof UnavailablePageError) return null;
     throw error;
@@ -743,8 +748,22 @@ function dropLayoutClasses(document: Doc) {
   }
 }
 
+/** The words of what a page marks as its navigation. */
+const menuWords = (document: Doc) => [...document.querySelectorAll("nav, [role=navigation]")].map((el) => words(el.textContent ?? "")).join(" ");
+
+/**
+ * Whether a body is the site's menu: most of it stands in the page's navigation. A page with hardly any text of its
+ * own (a release that is still only a tag) has no paragraph for Readability to start from: it takes the whole page,
+ * and drops its rules against menus when they leave too little text. Such a body is refused whole; a menu that leaks
+ * into an article is not cut out here.
+ */
+function isMenu(html: string, text: string, menu: string): boolean {
+  const own = htmlBlockText(html).split("\n").filter((line) => !menu.includes(words(line))).join(" ");
+  return own.length * 2 < text.length;
+}
+
 /** readable() on a page already parsed and checked (contentDocument). Readability changes the document. */
-export function readableDocument(document: Doc, url: string, rules: PageRules = {}): ExtractedBody | null {
+export function readableDocument(document: Doc, url: string, rules: PageRules = {}, found: PageFindings = {}): ExtractedBody | null {
   if (isVideoPageUrl(url)) return null;
   const date = pagePublicationDate(document, rules.utcOffset);
   const declared = declaredCover(document, url);
@@ -771,11 +790,16 @@ export function readableDocument(document: Doc, url: string, rules: PageRules = 
   unwrapFigureBoxes(document);
   // A document theme is not an article candidate: names such as "header-dark" can discard the root.
   document.documentElement.removeAttribute("class");
+  const menu = menuWords(document);
   const article = new Readability(document as unknown as ConstructorParameters<typeof Readability>[0], { charThreshold: MIN_BODY_CHARS, keepClasses: false }).parse();
   if (!article?.content) return null;
   const clean = trimTrailingChrome(sanitizeBody(withoutScreenReaderLinkText(article.content), url));
   const text = stripTags(clean);
   if (text.length < MIN_BODY_CHARS) return null;
+  if (isMenu(clean, text, menu)) {
+    found.menuOnly = true;
+    return null;
+  }
   try { assertPageContent(article.title ?? "", text); }
   catch (error) {
     if (error instanceof UnavailablePageError) return null;

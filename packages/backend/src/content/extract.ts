@@ -17,7 +17,7 @@ import { markdownBody } from "./markdown.ts";
 import { articleCover } from "./cover.ts";
 import {
   isSignInRedirect, isSignInUrl, MIN_BODY_CHARS, pagePublicationDate, pageRules, readable, readableDocument,
-  type ExtractedBody, type PageRules, type PreserveRule,
+  type ExtractedBody, type PageFindings, type PageRules, type PreserveRule,
 } from "./readable.ts";
 import {
   detectBlockedBody, extractMarkdownBody, extractRscBody, fetchAlternateMarkdown, htmlPageMeta,
@@ -119,8 +119,12 @@ export async function extractFromUrl(url: string, subject: string, rules: PageRu
           }
         }
         if (!read) {
-          const got = readable(html, landed, rules) ?? extractRscBody(html, landed, rules);
+          const found: PageFindings = {};
+          const got = readable(html, landed, rules, found) ?? extractRscBody(html, landed, rules);
           if (got) read = { body: got, pageUrl: landed };
+          // The paid rendering leaves the menu out and answers with the page's remaining controls and notices,
+          // which were stored as the article.
+          else if (found.menuOnly) skipPaidFallback = true;
         }
       }
     }

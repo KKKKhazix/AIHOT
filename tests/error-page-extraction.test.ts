@@ -13,6 +13,8 @@ import { closeDb, sql } from "@aihot/backend/db";
 import { extractArticleBody, extractFromUrl, isSignInRedirect, isSignInUrl, readable, resetJinaFallbackCircuit } from "@aihot/backend/content/extract";
 import { upsertMaterial } from "@aihot/backend/content/materials";
 import { jinaRead } from "@aihot/backend/providers/jina";
+import { stopBoss } from "@aihot/backend/jobs/queue";
+import { collectSource } from "@aihot/backend/sources/collect";
 import { fetchDetail, fetchWebList } from "@aihot/backend/sources/web-list";
 
 const T = tag();
@@ -22,6 +24,12 @@ const missing = "We couldn't find the page you were looking for. This is either 
 const challenge = "example.org Performing security verification This website uses a security service to protect against malicious bots. This page is displayed while the website verifies you are not a bot. Verification successful. Waiting for example.org to respond. Performance and Security by Cloudflare.";
 const prose = "A real report explains why a service returned 404 and how CAPTCHA verification affects its users. ".repeat(8);
 const html = (title: string, text: string) => `<html><head><title>${title}</title><meta name="description" content="False description"></head><body><article><h1>${title}</h1><p>${text}</p><a href="/news/post">Navigation item</a></article></body></html>`;
+// A page with hardly any text of its own: its longest text is the site's menu.
+const menuItems = ["Actions", "Packages", "Security", "Codespaces", "Issues", "Discussions"].map((name) => `<li><a href="/features/${name}"><span>${name}</span><span>Everything your team needs for ${name.toLowerCase()}, in one place</span></a></li>`).join("");
+const tagPage = (content = "") => `<html><head><title>v2.0</title></head><body><a href="#main">Skip to content</a>
+  <header role="banner"><h2>Navigation Menu</h2><nav aria-label="Global"><ul>${menuItems}</ul></nav></header>
+  <main id="main"><h1>v2.0</h1><div>dev tagged this <time datetime="2026-12-10T15:48:00Z">10 Dec</time></div>${content}</main></body></html>`;
+let releaseEntry = { title: "", content: "" };
 const signInPage = html("Sign in to Example", "Sign in to your account. Enter your email address and password to continue. ".repeat(6));
 const autofill = "A real report explains how password managers fill a sign-in form and why autofill is safer than typing. ".repeat(4);
 const consent = "Manage your consent preferences. These cookies are necessary. Confirm My Choices. Reject All. Accept All.";
@@ -45,6 +53,10 @@ const server = http.createServer((req, res) => {
     return void res.end(markdownFirst
       ? `---\ntitle: "Markdown Launch Notes"\nagent:\n  instructions: "Use the search API"\n---\n\nSkip to content\n\n- [Home](/)\n- [Pricing](/pricing)\n\n# Markdown Launch Notes\n\n${prose}\n`
       : `<html><head><title>Markdown Launch Notes</title><meta property="article:published_time" content="2026-12-03T08:00:00Z"></head><body><nav><a href="/">Home</a> <a href="/pricing">Pricing</a></nav><article><h1>Markdown Launch Notes</h1><p>${prose}</p><img src="/chart.png" alt="Launch chart"></article></body></html>`);
+  }
+  if (req.url === "/releases.atom") {
+    res.writeHead(200, { "content-type": "application/atom+xml" });
+    return void res.end(`<feed xmlns="http://www.w3.org/2005/Atom"><entry><id>release-2</id><link rel="alternate" href="${base}/tag/v2.0"/><title>${releaseEntry.title}</title><content type="html"><![CDATA[${releaseEntry.content}]]></content></entry></feed>`);
   }
   if (req.url === "/front-matter.md") {
     res.writeHead(200, { "content-type": "text/markdown; charset=utf-8" });
@@ -132,11 +144,12 @@ const server = http.createServer((req, res) => {
   if (req.url === "/access-denied-geoblock") {
     return void res.end(`<html><head><title>Access Denied</title></head><body><p>Access denied: this service is geo-blocked in your country.</p></body></html>`);
   }
-  if (req.url === "/rsc-page") {
+  if (req.url?.startsWith("/tag/")) return void res.end(tagPage());
+  if (req.url === "/rsc-page" || req.url === "/rsc-page-with-menu") {
     const rscBody = `RSC Launch Report: ${prose}`;
     const lenHex = Buffer.byteLength(rscBody, "utf8").toString(16);
     const chunk = JSON.stringify(`1:T${lenHex},${rscBody}\n`);
-    return void res.end(`<html><head><title>RSC Story</title><meta property="article:published_time" content="2026-12-02T09:00:00Z"></head><body><div id="__next"></div><script>self.__next_f.push([1,${chunk}])</script></body></html>`);
+    return void res.end(`<html><head><title>RSC Story</title><meta property="article:published_time" content="2026-12-02T09:00:00Z"></head><body>${req.url === "/rsc-page" ? "" : `<nav><ul>${menuItems}</ul></nav>`}<div id="__next"></div><script>self.__next_f.push([1,${chunk}])</script></body></html>`);
   }
   if (req.url === "/fake-200-captcha") {
     return void res.end(`<html><head><title>Security Verification</title></head><body><div class="cf-turnstile"></div><p>Please verify you are a human before continuing.</p></body></html>`);
@@ -204,7 +217,7 @@ before(async () => {
   await sql`INSERT INTO sources(id,name,kind) VALUES (${sourceId},'Error page regression','rss')`;
   await sql`UPDATE budgets SET per_minute=1000,per_hour=1000,per_day=1000 WHERE service='jina'`;
 });
-after(async () => { server.close(); await closeDb(); });
+after(async () => { server.close(); await stopBoss(); await closeDb(); });
 
 test("soft 404 and security interstitials cannot become native article bodies", () => {
   for (const page of [html("404 Not Found | Example", navigation), html("Just a moment...", challenge),
@@ -212,6 +225,45 @@ test("soft 404 and security interstitials cannot become native article bodies", 
     assert.equal(readable(page, `${base}/missing`), null);
   }
   assert.ok(readable(html("Why 404 errors happen", prose), `${base}/valid`)?.text.includes(prose.trim()));
+});
+
+test("a page whose longest text is the site's menu has no body and buys no rendering of it", async () => {
+  assert.equal(readable(tagPage(), `${base}/tag/v2.0`), null);
+  assert.equal(readable(tagPage("<p>Assets 2</p><p>15 people reacted</p>"), `${base}/tag/v2.0`), null, "a few words beside the menu are no article");
+  assert.ok(readable(tagPage(`<article><p>${prose}</p></article>`), `${base}/tag/v2.0`)?.text.includes(prose.trim()), "the same menu beside an article");
+  const listed = readable(tagPage(`<article><ul>${menuItems}</ul><p>${prose}</p></article>`), `${base}/tag/v2.0`);
+  assert.match(listed?.text ?? "", /Everything your team needs/, "an article repeating the menu's words keeps them");
+  const hits = readerHits;
+  assert.equal(await extractFromUrl(`${base}/tag/v2.0`, `article:${T}:tag`), null);
+  assert.equal(readerHits, hits);
+  assert.match((await extractFromUrl(`${base}/rsc-page-with-menu`, `article:${T}:rsc-menu`))?.text ?? "", /RSC Launch Report/, "the article in the page's data is still read");
+});
+
+test("a release listed as a bare tag never gets the site's menu, and takes its notes once the feed has them", async () => {
+  const detail = { maxFetches: 5, publishedAtSelector: "time[datetime]", publishedAtAuthoritative: true };
+  for (const whole of [true, false]) {
+    const id = `${sourceId}-releases-${whole}`;
+    await sql`INSERT INTO sources(id,name,kind,config,participation_mode) VALUES (${id},'Releases','rss',${sql.json({ feedUrl: `${base}/releases.atom`, detail, ...(whole ? { summaryIsBody: true } : {}) })},'editorial')`;
+    const stored = async () => {
+      await collectSource(id, { force: true });
+      const [a] = await sql<{ id: string; title: string; body_text: string | null; body_status: string; processing_state: string; dated: boolean }[]>`
+        SELECT id, title, body_text, body_status, processing_state, published_at IS NOT NULL AS dated FROM articles WHERE source_id = ${id}`;
+      return a!;
+    };
+    releaseEntry = { title: "v2.0", content: "<p>Cut the 2.0 branch</p>" };
+    const { id: articleId, ...tagged } = await stored();
+    assert.deepEqual(tagged, { title: "v2.0", body_text: whole ? "Cut the 2.0 branch" : null, body_status: whole ? "ok" : "pending", processing_state: "new", dated: true });
+    const hits = readerHits;
+    if (!whole) assert.equal(await extractArticleBody(articleId), "unconfirmed");
+    assert.equal(readerHits, hits);
+    // A source that declares its feed whole takes notes of any length; otherwise a short text counts as a summary.
+    const notes = whole ? "Full Changelog: v1.9...v2.0" : prose.trim();
+    releaseEntry = { title: "Release 2.0", content: `<p>${notes}</p>` };
+    await sql`UPDATE articles SET processing_state = 'failed' WHERE id = ${articleId}`;
+    const { id: _, ...released } = await stored();
+    assert.deepEqual(released, { title: "Release 2.0", body_text: notes, body_status: "ok", processing_state: "new", dated: true });
+    await sql`DELETE FROM articles WHERE id = ${articleId}`;
+  }
 });
 
 test("a missing target stays unconfirmed and its paid response is reused, not bought again", async () => {

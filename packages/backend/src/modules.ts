@@ -332,8 +332,8 @@ export interface ServerModule {
    * articles of the sources that name one itself, so nothing is collected twice.
    */
   sourceUses?: Record<string, SourceUse>;
-  /** Lines of the Monday source-health report (operations/reports.ts), after the source counts. */
-  sourceHealth?: (now: number) => Promise<string[]>;
+  /** Its lines of the Monday message (operations/reports.ts): what changed this week, none when nothing did. */
+  weekly?: (now: number) => Promise<string[]>;
   /** Its pages that names in the site's own text link to, such as a model's page by the model's name (publication/mentions.ts). */
   mentions?: () => Promise<MentionTarget[]>;
   /** Job queues of its own (jobs/queue.ts). */

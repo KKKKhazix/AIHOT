@@ -21,6 +21,8 @@ interface FindingFields {
   since?: Date;
   /** New evidence after a dated closure reopens a source follow-up under the same key. */
   observedAt?: Date;
+  /** How near its end something running out is, smaller being nearer: told again when it falls below what was last told. */
+  stage?: number;
   /**
    * The owner hears of it at once even while an agent takes the alerts (operations/alerts.ts): only the owner
    * can act (paying, renewing, a device beside them), or what would act has stopped (the whole site, the

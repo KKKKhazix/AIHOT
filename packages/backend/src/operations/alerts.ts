@@ -47,8 +47,13 @@ const HANDED_MS: Record<Exclude<Level, "later">, number> = { now: 3600_000, toda
 const RETURNS = 3;
 const DAY_MS = 86_400_000;
 const LEVEL_RANK: Record<Level, number> = { later: 0, today: 1, now: 2 };
-/** An open problem told at one level that now needs a more urgent one (a provider's fault turning into the site's own). */
-const escalated = (open: AlertEntry, f: Finding) => !!open.level && LEVEL_RANK[f.level] > LEVEL_RANK[open.level];
+/** Something running out that is nearer its end than last told. */
+const nearer = (open: AlertEntry | undefined, f: Finding) => f.stage !== undefined && open?.stage !== undefined && f.stage < open.stage;
+/**
+ * An open problem told at one level that now needs a more urgent one (a provider's fault turning into the site's own),
+ * or that is nearer its end.
+ */
+const escalated = (open: AlertEntry, f: Finding) => (!!open.level && LEVEL_RANK[f.level] > LEVEL_RANK[open.level]) || nearer(open, f);
 
 // Read at call time: only an explicit "true" enables model alerts.
 const modelsOn = modelCallsEnabled;
@@ -365,7 +370,7 @@ async function moduleAlerts(now: number, open: AlertState): Promise<Finding[]> {
 
 /**
  * One follow-up per source and problem, so fixing a source removes its own line. A quiet source is left to
- * the weekly report: being slow, or too new to have a rhythm, is nothing anyone can fix, and may never end.
+ * the Monday patrol: being slow, or too new to have a rhythm, is nothing anyone can fix, and may never end.
  */
 async function sourceFollowUps(now: number): Promise<FollowUp[]> {
   if (!collectionEnabled()) return [];
@@ -554,6 +559,8 @@ interface AlertEntry {
   sentAt?: string;
   /** The level last told: a problem that turns more urgent is told at once (escalated). */
   level?: Level;
+  /** Finding.stage last told. */
+  stage?: number;
   /** Finding.settles of the latest finding, and the first round that no longer found it. */
   settles?: number;
   goneAt?: string;
@@ -745,8 +752,9 @@ export async function checkAlerts(now = Date.now()) {
       : woken
         ? { ...f, action: "已自动通知 AI 排查处理，修不好或要你拍板时会再找你；恢复后会再发一条通知" }
         : f;
-    const msg = formatAlert(shown, since, now, !!open?.sentAt);
-    const entry = { ...open, title: f.title, since: since.toISOString() };
+    // Nearer its end is news, not the first notice repeated: used up just now has not lasted a week.
+    const msg = nearer(open, f) ? formatAlert(shown, new Date(now), now) : formatAlert(shown, since, now, !!open?.sentAt);
+    const entry = { ...open, title: f.title, since: since.toISOString(), stage: f.stage };
     if (f.owner === "private") {
       await tellPrivate(f.key, { ...entry, privateOwner: true }, msg);
       continue;

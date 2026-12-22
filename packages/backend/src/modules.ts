@@ -284,8 +284,8 @@ export interface ServerModule {
   providers?: Record<string, { name: string; where: string; stops: string }>;
   /** Cron schedules (the worker). */
   schedules?: Scheduled[];
-  /** What is wrong now, for the owner's alerts (operations/alerts.ts), after the engine's problems. */
-  alerts?: (now: number) => Promise<Finding[]>;
+  /** What is wrong now, for the owner's alerts (operations/alerts.ts), after the engine's problems. `open`: the keys still open. */
+  alerts?: (now: number, open?: ReadonlySet<string>) => Promise<Finding[]>;
   /** Its share of the daily retention run (operations/retention.ts): what it deleted or aggregated. */
   retention?: (now: Date) => Promise<Record<string, unknown>>;
   /** PostgreSQL tables owned by this module, classified for retention governance (tests/architecture.test.ts). */

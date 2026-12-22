@@ -4,8 +4,9 @@
 //   today — money at risk or only the owner can act: sent at once, repeated at most daily, recovery reported.
 //   later — other follow-ups: one 09:00 list a day for the agent (the owner's only without one). A source's follow-up is
 //           closed on its own: a fix removes it, and one judged not worth fixing is closed with a reason.
-// A problem that turns more urgent is told at once. One that comes and goes (Finding.settles) recovers only after
-// staying gone that long; back sooner, it is the same incident and nothing new is sent.
+// A problem that turns more urgent is told at once; one with Finding.once is not repeated otherwise. One that comes
+// and goes (Finding.settles) recovers only after staying gone that long; back sooner, it is the same incident and
+// nothing new is sent.
 // A finding with agentOnly is still now or today, but it only wakes the agent: nothing is sent when it
 // opens, nothing is sent when it clears, and it stays off the 09:00 digest.
 // With an agent taking the alerts (notify/agent.ts), a now or today problem that is not the owner's own
@@ -354,8 +355,9 @@ async function baiduPushFailing(now: number): Promise<FollowUp[]> {
 }
 
 /** What the site's modules find. */
-async function moduleAlerts(now: number): Promise<Finding[]> {
-  const batches = await Promise.all(serverModules().map((m) => (m.alerts ? m.alerts(now) : Promise.resolve([]))));
+async function moduleAlerts(now: number, open: AlertState): Promise<Finding[]> {
+  const keys = new Set(Object.keys(open));
+  const batches = await Promise.all(serverModules().map((m) => (m.alerts ? m.alerts(now, keys) : Promise.resolve([]))));
   return batches.flat();
 }
 
@@ -722,7 +724,7 @@ export async function checkAlerts(now = Date.now()) {
       }
     }
     const accountRefusal = f.key.startsWith(REFUSED_PREFIX) && open?.title === ACCESS_TITLE && f.title !== ACCESS_TITLE;
-    if (open?.sentAt && now - Date.parse(open.sentAt) <= REPEAT_MS[f.level] && !escalated(open, f) && !accountRefusal) continue;
+    if (open?.sentAt && (f.once || now - Date.parse(open.sentAt) <= REPEAT_MS[f.level]) && !escalated(open, f) && !accountRefusal) continue;
     const since = open ? new Date(open.since) : (f.since ?? new Date(now));
     // Claim AI was notified only after the hub actually accepts this incident's wake; persist the occurrence
     // timestamp first so a failed owner send or crash after waking cannot mint a second incident ID on retry.

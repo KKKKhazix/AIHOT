@@ -300,6 +300,31 @@ process.exit(2);
   }
 });
 
+test("a dump with a damaged row block is never shipped, though its table of contents still lists", async () => {
+  const bin = path.join(config.dataDir, "damage-bin");
+  await mkdir(bin);
+  const realDump = (await run("sh", ["-c", "command -v pg_dump"])).stdout.trim();
+  // The archive ends with the last table's compressed rows, their 4-byte checksum and a 5-byte end mark.
+  await writeFile(path.join(bin, "pg_dump"), `#!${process.execPath}
+import { execFileSync } from "node:child_process";
+import { readFileSync, writeFileSync } from "node:fs";
+const args = process.argv.slice(2);
+execFileSync(${JSON.stringify(realDump)}, args);
+const file = args[args.indexOf("--file") + 1];
+const bytes = readFileSync(file);
+bytes[bytes.length - 7] ^= 0xff;
+writeFileSync(file, bytes);
+`, { mode: 0o755 });
+  const originalPath = process.env.PATH;
+  process.env.PATH = `${bin}:${originalPath}`;
+  try {
+    await assert.rejects(runBackup(NOW), /pg_restore/);
+  } finally {
+    process.env.PATH = originalPath;
+  }
+  assert.equal(objects.size, 0);
+  await run("pg_restore", ["--list", path.join(config.dataDir, "backups", `${stem}-202611010400.dump`)], { maxBuffer: 64 * 1024 * 1024 });
+});
 
 // A release must let the real dump/archive finish and record its uploaded pair before the worker exits.
 // Killing every process with SIGTERM used to interrupt pg_dump (and make tar need a second attempt).

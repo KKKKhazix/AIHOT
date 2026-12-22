@@ -18,7 +18,7 @@ export const RHYTHM_MULTIPLE = 4;
  * broken detail page (500 every time, pages too large, a spent budget) failed 17–100% of its reads.
  * Network errors and the origin's own status are not counted for runs (TRANSIENT): 10-19..11-01 sources at
  * 10–16% of them, healing by the next run, were closed as accepted 21 times; kept up they reach five in a
- * row ("failing"), and many sources at once are content.fetch.
+ * row ("failing"), and many sources at once are content.fetch or content.provider.
  */
 function failsOften(failures: number, tries: number): boolean {
   return failures >= 5 && failures / tries >= 0.1;

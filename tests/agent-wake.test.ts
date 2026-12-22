@@ -168,16 +168,41 @@ test('with the agent taking alerts, the owner hears only what needs them; the ag
  found=[];assert.deepEqual((await checkAlerts(now+10*60_000)).sent.sort(),['balance.deepseek:recovered','probe.public:recovered']);
 });
 
-test('an incident still open an hour (now) or three hours (today) after the handoff reaches the owner, then its recovery',async()=>{
+test('an incident still open an hour (now) or three hours (today) after the handoff reaches the owner; ending it is the agent\'s work and stays quiet',async()=>{
  const now=Date.now();found=[{...stuck,since:new Date(now-3*3600_000)}];
  assert.deepEqual((await checkAlerts(now)).sent,[],'counted from the handoff, not from when the problem began');
  assert.deepEqual((await checkAlerts(now+59*60_000)).sent,[]);
  assert.deepEqual((await checkAlerts(now+60*60_000)).sent,['content.process']);
- found=[];assert.deepEqual((await checkAlerts(now+70*60_000)).sent,['content.process:recovered']);
+ assert.match(told[0]!.body.text,/修好后不再另发通知/);
+ found=[];assert.deepEqual((await checkAlerts(now+70*60_000)).sent,[]);assert.equal(told.length,1);
  const t=now+2*3600_000;found=[{key:'mp-watch.accounts',level:'today',title:'公众号扫描连续漏识别账号'}];
  assert.deepEqual((await checkAlerts(t)).sent,[]);
  assert.deepEqual((await checkAlerts(t+3*3600_000-60_000)).sent,[]);
  assert.deepEqual((await checkAlerts(t+3*3600_000)).sent,['mp-watch.accounts']);
+});
+
+test('a problem the agent had that became the owner\'s, or that it could not be given, is reported recovered',async()=>{
+ const now=Date.now();found=[{...siteDown,owner:undefined}];
+ assert.deepEqual((await checkAlerts(now)).sent,[]);
+ found=[siteDown];assert.deepEqual((await checkAlerts(now+10*60_000)).sent,['probe.public']);
+ found=[];assert.deepEqual((await checkAlerts(now+20*60_000)).sent,['probe.public:recovered']);
+ const t=now+3600_000;found=[stuck];assert.deepEqual((await checkAlerts(t)).sent,[]);
+ delete process.env.WEBHOOK_HUB_URL;
+ assert.deepEqual((await checkAlerts(t+10*60_000)).sent,['content.process'],'no agent any more: the owner was asked to pass it on');
+ found=[];assert.deepEqual((await checkAlerts(t+20*60_000)).sent,['content.process:recovered']);
+});
+
+test('a provider outage wakes nobody and tells the owner after a day, whatever the agent has meanwhile',async()=>{
+ const now=Date.now(),hour=3600_000;
+ const theirs:Finding={key:'content.provider',level:'today',owner:'only',title:'SocialData 出故障',tellAfter:24*hour,settles:12*hour};
+ const ours:Finding={key:'content.fetch',level:'now',title:'大量信源抓取失败'};
+ const at=async(h:number,...f:Finding[])=>{found=f;return (await checkAlerts(now+h*hour)).sent;};
+ assert.deepEqual(await at(0,theirs),[]);assert.equal(hits.length,0);
+ assert.deepEqual(await at(2,ours),[]);assert.equal(hits.length,1);
+ assert.deepEqual(await at(2.5,theirs),[]);
+ assert.deepEqual(await at(23.9,theirs),[]);
+ assert.deepEqual(await at(24,theirs),['content.provider']);
+ assert.equal(hits.length,1);assert.equal(told.length,1);assert.match(told[0]!.body.text,/已持续 24 小时|SocialData 出故障/);
 });
 
 test('the third handoff of one problem within a day is told to the owner once, with no recovery to follow',async()=>{

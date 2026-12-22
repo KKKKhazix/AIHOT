@@ -138,6 +138,10 @@ function screenshotType(file: File): string {
   return type;
 }
 
+/** The chosen screenshot, kept while the site stays open: a file is not stored with the draft, and the reader may look
+ *  at another page and come back. */
+let keptShot: File | null = null;
+
 const MAX_IMAGE = 5 * 1024 * 1024;
 const MAX_TEXT = 2000;
 
@@ -160,6 +164,10 @@ export default function FeedbackPage() {
   const fileRef = useRef<HTMLInputElement>(null);
   // Not a draft of its own: the signed-in email alone is never saved as one, and comes back after sending.
   const prefilled = useRef("");
+  const showShot = (file: File | null) => {
+    keptShot = file;
+    setShot(file && { file, url: URL.createObjectURL(file) });
+  };
 
   useEffect(() => {
     const saved = readDraft();
@@ -172,6 +180,8 @@ export default function FeedbackPage() {
     // What was just typed comes before an older draft; the email kept with that draft stays. It is taken once:
     // from here it is this page's draft, and a reload brings back what the reader has written since.
     const carried = carriedText(navigation);
+    // An older draft's screenshot does not go with what was just typed.
+    showShot(carried ? null : keptShot);
     if (carried) {
       setDraft((d) => ({ content: carried, email: saved ? saved.email : prefilled.current, pageUrl: d.pageUrl || from || saved?.pageUrl || "" }));
       navigate(pathname + search, { replace: true, state: { ...(navigation as object), content: undefined } });
@@ -218,7 +228,7 @@ export default function FeedbackPage() {
     if (!/^image\/(png|jpeg|webp)$/.test(type)) return setState({ kind: "error", message: t("截图需要是 PNG、JPEG 或 WebP。", "The screenshot needs to be a PNG, JPEG or WebP.") });
     const file = type === picked.type ? picked : new File([picked], picked.name, { type });
     if (file.size > MAX_IMAGE) return setState({ kind: "error", message: t("截图原图不超过 5 MB。", "Screenshots must be 5 MB or smaller.") });
-    setShot({ file, url: URL.createObjectURL(file) });
+    showShot(file);
     setState({ kind: "idle" });
   };
 
@@ -250,7 +260,8 @@ export default function FeedbackPage() {
       // The thanks takes the form's place at the top of the page; a reader who sent from further down is taken to it.
       window.scrollTo({ top: 0, behavior: scrollBehavior() });
       setDraft({ content: "", email: prefilled.current, pageUrl: "" });
-      setShot(null);
+      // The answer may come after the reader left, came back and chose another picture: that one stays.
+      if (keptShot === (shot?.file ?? null)) showShot(null);
     } catch {
       setState({ kind: "error", message: t("网络不太顺，草稿已保存在本机，稍后再提交。", "Connection failed. Your draft is saved on this device—try sending again later.") });
     }
@@ -357,7 +368,7 @@ export default function FeedbackPage() {
                   <div className="truncate text-ui-label font-medium text-ink-2">{shot.file.name}</div>
                   <div className="mono mt-0.5 text-ui-caption-md text-ink-4">{(shot.file.size / 1024 / 1024).toFixed(2)} MB</div>
                 </div>
-                <button type="button" aria-label={t("移除截图", "Remove screenshot")} onClick={() => setShot(null)} className="grid size-11 shrink-0 place-items-center rounded-full text-ink-4 transition-colors hover:bg-surface hover:text-ink lg:size-8 touch:size-11">
+                <button type="button" aria-label={t("移除截图", "Remove screenshot")} onClick={() => showShot(null)} className="grid size-11 shrink-0 place-items-center rounded-full text-ink-4 transition-colors hover:bg-surface hover:text-ink lg:size-8 touch:size-11">
                   <IconClose size={15} />
                 </button>
               </div>

@@ -138,8 +138,8 @@ test("a use's pace speeds its sources up, never slows the news pipeline's pace a
     assert.equal(minutes["isolated-slow"], 90, "outside the news only its use reads it, at the use's pace however slow");
     assert.equal(minutes["isolated-idle"], 180, "isolated X keeps slow 180m module pace");
     assert.equal(minutes["isolated-alone"], 60, "nothing asks: the shard's own pace");
-    assert.equal(minutes["editorial-watch"], 20, "faster than the news pipeline's half hour");
-    assert.equal(minutes["editorial-slow"], 30, "a slower use leaves the news pipeline's pace alone");
+    assert.equal(minutes["editorial-watch"], 10, "the news pipeline is faster than the use");
+    assert.equal(minutes["editorial-slow"], 10, "a slower use leaves the news pipeline's pace alone");
     assert.equal(minutes["hot-alone"], 120, "pure hot-signal shards read every two hours");
     assert.equal(minutes["hot-watch"], 20, "a faster use speeds up a hot-signal shard");
     assert.equal(minutes["hot-slow"], 90, "filtered hot-signal shards keep 120m baseline and only speed up to the use's 90m pace");
@@ -356,8 +356,8 @@ test("adaptIntervals preserves official channel pacing through 30 days of silenc
   assert.equal(before[releaseLog]!.interval_minutes, 10, "a quiet official changelog shared with another module stays fast");
   assert.equal(before[t2Zero]!.interval_minutes, 1440, "30d-dormant T2 editorial source converges from 30m to 1440m");
   assert.equal(before[jinaZero]!.interval_minutes, 120, "quiet paid official listing stays at its two-hour ceiling");
-  assert.equal(before[officialX]!.interval_minutes, 30, "an official X account returns to half-hourly checks");
-  assert.ok(before[officialX]!.next_fetch_at && before[officialX]!.next_fetch_at.getTime() <= Date.now() + 30 * 60_000);
+  assert.equal(before[officialX]!.interval_minutes, 10, "an official X account returns to the news pipeline's pace");
+  assert.ok(before[officialX]!.next_fetch_at && before[officialX]!.next_fetch_at.getTime() <= Date.now() + 10 * 60_000);
   assert.equal(before[personalX]!.interval_minutes, 1440, "an employee's personal account is still eligible for daily checks");
   assert.equal(before[moduleX]!.interval_minutes, 90, "an official X account outside the news retains the module's pace");
   assert.equal(before[devFeed]!.interval_minutes, 60, "an official developer feed avoids the 14-day backoff");

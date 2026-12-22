@@ -73,33 +73,23 @@ export function socialdataServerError(error: unknown): boolean {
 }
 
 /**
- * Waits before each new try after a server error. In that outage the same search asked again 15 s later
- * worked about a third of the time, and any search 10–60 s after a failure about half; asking at once
- * did worse. Tests shorten it.
+ * Waits before each new try of a post or article lookup after a server error. Its errors stay with one post
+ * or article for hours, so more tries would not help. Tests shorten it.
  */
 export const serverErrorRetryDelaysMs = [15_000, 30_000];
+/**
+ * The same for a search, asked up to seven times about ten seconds apart: in the outages of 2026-11 and
+ * 2026-12 each try worked or failed on its own, the third as often as the first, and one sent within two
+ * seconds a little less often. More tries would exceed the service's daily budget when an outage lasts days.
+ */
+export const searchRetryDelaysMs = Array<number>(6).fill(10_000);
 
 /**
- * Shared per-endpoint-group 5xx storm guard: SocialData search can enter prolonged HTTP 500 outages
- * while tweet/article lookups keep returning 200. Tracking `search` and `lookup` independently prevents
- * working lookups from masking a search outage (or vice versa). Once sustained consecutive 5xx failures
- * in a group reach SOCIALDATA_STORM_THRESHOLD (two full failed calls in a row without any live non-5xx
- * answer), concurrent callers in that group pace behind a bounded shared cooldown (15s..60s in production)
- * and shed extra in-call retries (at most 1 retry instead of 2) until any live non-5xx response proves
- * recovery. Cached receipt reuse never resets storm state, and timeouts are never retried.
+ * A search that has failed this often in a row, with nothing answered in between, is out rather than
+ * unreliable (2026-12-19: nine hours without one answer). Until it answers again each call waits for the
+ * minute to pass and asks once, so an outage does not use up the budget lookups share.
  */
-export const SOCIALDATA_STORM_THRESHOLD = 6;
-type StormBucket = "search" | "lookup";
-const stormCircuit = new KeyedCircuit({ mode: "consecutive", threshold: SOCIALDATA_STORM_THRESHOLD, cooldownMs: 0, maxEntries: 8 });
-
-function stormBucket(path: string): StormBucket {
-  return path.startsWith("/twitter/search") ? "search" : "lookup";
-}
-
-/** Resets shared SocialData 5xx storm backoff state (for tests). */
-export function resetSocialdataStormState(): void {
-  stormCircuit.reset();
-}
+const searchCircuit = new KeyedCircuit({ mode: "consecutive", threshold: 50, cooldownMs: 60_000 });
 
 interface ReadOptions<T> {
   timeoutMs: number;
@@ -108,51 +98,42 @@ interface ReadOptions<T> {
   settle: (json: T) => CallOutcome;
   /** Checked in the receipt transaction before each paid attempt, including after a 5xx wait. */
   beforeRequest?: (tx: Db) => Promise<void>;
+  /** No new try starts after this time (ms); one already sent always finishes, or its outcome would be unknown. */
+  deadline?: number;
 }
 
 /**
  * One paid GET behind a receipt; `settle` turns the parsed answer into what the receipt keeps. A lookup
  * passes the usage of its 404 as `missing`: the post or article does not exist, an answer that costs
  * nothing. Any other status outside 2xx means SocialData did not take the request (assertAccepted); a
- * server error is asked again after each delay above, each try its own attempt on the same receipt and
- * budget. A timeout is never asked again here: SocialData may have answered, and billed, it.
+ * server error is asked again after each of its delays above, each try its own attempt on the same receipt and
+ * budget, until `deadline`. A timeout is never asked again here: SocialData may have answered, and billed, it.
  */
 async function get<T>(path: string, request: Omit<ReceiptRequest, "service">,
   read: ReadOptions<T>): Promise<ReceiptResult> {
-  const bucket = stormBucket(path);
   const fullRequest: ReceiptRequest = { service: "socialdata", ...request };
-  if (stormCircuit.remainingMs(bucket) > 0) {
-    const saved = await receiptState(fullRequest);
-    if (saved !== "received" && saved !== "completed") await stormCircuit.waitCooldown(bucket, shutdownSignal.signal);
-  }
+  const search = path.startsWith("/twitter/search");
+  const delays = search ? searchRetryDelaysMs : serverErrorRetryDelaysMs;
+  const circuit = search ? searchCircuit : null;
   for (let tries = 0; ; tries++) {
+    // Checked before every try: another caller may have found the search out meanwhile. A saved answer needs no wait.
+    if (circuit?.isOpen("search")) {
+      const saved = await receiptState(fullRequest);
+      if (saved !== "received" && saved !== "completed") await circuit.waitCooldown("search", shutdownSignal.signal);
+    }
     try {
       const result = await getOnce(path, fullRequest, read);
-      if (!result.reused) stormCircuit.recordSuccess(bucket);
+      if (!result.reused) circuit?.recordSuccess("search");
       return result;
     } catch (error) {
       if (!socialdataServerError(error)) {
-        // A live 4xx response reached SocialData cleanly (not a 5xx outage); reset storm streak.
-        if (error instanceof ProviderRejectedError && (error.status ?? 0) >= 400 && (error.status ?? 0) < 500) {
-          stormCircuit.recordSuccess(bucket);
-        }
+        // A refusal is an answer too; a timeout or a failed connection is none.
+        if (error instanceof ProviderRejectedError && error.status !== null) circuit?.recordSuccess("search");
         throw error;
       }
-      const baseCooldown = serverErrorRetryDelaysMs[0] ?? 0;
-      const maxCooldown = Math.max(baseCooldown, (serverErrorRetryDelaysMs.at(-1) ?? baseCooldown) * 2);
-      const { open: inStorm } = stormCircuit.recordFailure(bucket, {
-        baseCooldownMs: baseCooldown,
-        maxCooldownMs: maxCooldown,
-        jitter: true,
-      });
-      // During an active multi-request 5xx storm, shed the second in-call retry to stop 3x amplification.
-      const maxRetries = inStorm ? Math.min(1, serverErrorRetryDelaysMs.length) : serverErrorRetryDelaysMs.length;
-      const delay = tries < maxRetries ? serverErrorRetryDelaysMs[tries] : undefined;
-      if (delay === undefined) throw error;
-      const waitMs = jitteredDelay(delay);
-      if (waitMs > 0) await sleep(waitMs, undefined, { signal: shutdownSignal.signal });
-      // Re-check any extended shared cooldown before sending the next retry.
-      await stormCircuit.waitCooldown(bucket, shutdownSignal.signal);
+      const delay = circuit?.recordFailure("search").open ? undefined : delays[tries];
+      if (delay === undefined || Date.now() + delay > (read.deadline ?? Infinity)) throw error;
+      await sleep(jitteredDelay(delay), undefined, { signal: shutdownSignal.signal });
     }
   }
 }
@@ -193,7 +174,7 @@ const LOOKUP = { timeoutMs: 30_000, maxBytes: 4 * 1024 * 1024 };
  * Searches recent tweets. `window` makes the receipt identity time-bucketed so a retry in the same
  * bucket reuses the stored response instead of paying again.
  */
-export async function searchTweets(query: string, opts: { purpose: string; subject: string; window: string; type?: "Latest" | "Top"; cursor?: string | null }): Promise<SearchResult> {
+export async function searchTweets(query: string, opts: { purpose: string; subject: string; window: string; type?: "Latest" | "Top"; cursor?: string | null; deadline?: number }): Promise<SearchResult> {
   const type = opts.type ?? "Latest";
   const sp = new URLSearchParams({ query, type });
   if (opts.cursor) sp.set("cursor", opts.cursor);
@@ -203,6 +184,7 @@ export async function searchTweets(query: string, opts: { purpose: string; subje
       // Deeper pages of a search over two dozen accounts can take well over 20 seconds.
       timeoutMs: 60_000,
       maxBytes: 12 * 1024 * 1024,
+      deadline: opts.deadline,
       settle: (json) => {
         const tweets = json.tweets?.length ?? 0;
         return { response: json, usage: { tweets }, cost: objectsCost(tweets) };

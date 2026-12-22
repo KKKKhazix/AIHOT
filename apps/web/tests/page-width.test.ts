@@ -11,6 +11,8 @@ import { ENGLISH } from "@aihot/contracts/english";
 import type { ReportDetail, ReportKind } from "@aihot/contracts/reports";
 import { FIXTURE_AT as at, fakeApi, feedItem, itemDetail, startWebServer, visit, type WebServer } from "./web-server.ts";
 
+/** The report pages' lead picture; each picture is drawn at the size in its address. */
+let cover: ReportDetail["cover"] = null;
 const longText = "查看完整说明 https://example.org/announcements/" + "a".repeat(100) + "。";
 const longTitle = "一条很长的标题".repeat(30);
 const keys = { daily: "2026-10-15", weekly: "2026-W42", monthly: "2026-10" };
@@ -21,8 +23,13 @@ const article = itemDetail({
   body: { zh: outline.map((o) => `<h2 id="${o.id}">${o.text}</h2><p>${"固定正文。".repeat(40)}</p>`).join(""), original: null, zhKind: "original", complete: true },
 });
 
-const api = fakeApi((url) => {
+const api = fakeApi((url, res) => {
   const path = url.pathname;
+  const drawn = /^\/api\/img-proxy\/(\d+)x(\d+)\.svg$/.exec(path);
+  if (drawn) {
+    res.setHeader("Content-Type", "image/svg+xml");
+    return void res.end(`<svg xmlns="http://www.w3.org/2000/svg" width="${drawn[1]}" height="${drawn[2]}"><rect width="100%" height="100%" fill="teal"/></svg>`);
+  }
   if (path === "/api/site/items/fit") return article;
   if (/^\/api\/site(\/en)?\/topics$/.test(path)) return { groups: [], topics: [] };
   if (/^\/api\/site(\/en)?\/hot$/.test(path)) return { computedAt: at, windowHours: 48, entries: [] };
@@ -41,7 +48,7 @@ const api = fakeApi((url) => {
       kind, key: keys[kind], issueNumber: 1, title: "报告宽度", generatedAt: "2026-10-15T00:00:00Z",
       lead: { title: "今日头条", leadParagraph: longText }, leadItemId: "fixture", overview: longText,
       highlights: [], sections: [{ label: "动态", summary: null, items: [{ itemId: "fixture", title: "今日头条", summary: longText, sourceName: "Fixture", sourceUrl: "https://example.org/article", sourceIconUrl: null, firstParty: true, publishedAt: null, available: true }] }],
-      flashes: [], cover: null, metrics: {}, readingMinutes: 1, prev: null, next: null, mentions: [],
+      flashes: [], cover, metrics: {}, readingMinutes: 1, prev: null, next: null, mentions: [],
     };
     return { index: [{ key: report.key, issueNumber: 1 }], report };
   }
@@ -221,5 +228,77 @@ test("every rail label shows whole on upright tablets, in a short window too", a
         assert.deepEqual(cut, [], `${home} at ${viewport.width}×${viewport.height}`);
       }
     } finally { await context.close(); }
+  }
+});
+
+// A lead picture wider than 2:1 lost the words at its left and right edges, and so did a wide one whose size the
+// article does not give. Taller pictures keep the crop that leaves the headline on the first screen.
+for (const engine of ["Chromium", "WebKit"] as const) test(`${engine}: a report's wide lead picture shows whole`, async () => {
+  for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+    for (const [width, height, sized, shown] of [[2600, 1000, true, 2.6], [2600, 1000, false, 2.6], [1600, 900, true, 16 / 9], [1300, 1000, true, 1.6], [1300, 1000, false, 16 / 9]] as const) {
+      cover = { url: `/api/img-proxy/${width}x${height}.svg`, width: sized ? width : null, height: sized ? height : null, caption: null };
+      // A context each: a browser keeps the page it was served.
+      const context = await (engine === "Chromium" ? chrome : safari).newContext({ viewport, reducedMotion: "reduce" });
+      try {
+        const page = await context.newPage();
+        await visit(page, `${web.origin}/daily`);
+        const picture = page.locator("figure img");
+        await expect.poll(() => picture.evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth)).toBe(width);
+        const [img, frame] = await picture.evaluate((img) => [img, img.parentElement!].map((el) => { const box = el.getBoundingClientRect(); return [box.width, box.height] as const; }));
+        assert.ok(Math.abs(img![0] / img![1] - shown) < 0.02, `${width}×${height}${sized ? "" : ", size not given"}: drawn ${img!.join("×")} at ${viewport.width}px`);
+        assert.ok(Math.abs(img![1] - frame![1]) < 1, "the frame fits the picture");
+      } finally {
+        cover = null;
+        await context.close();
+      }
+    }
+  }
+});
+
+// In a window shorter than a reading page's side column, the column's lower cards came into view only at the
+// page's very end.
+for (const engine of ["Chromium", "WebKit"] as const) test(`${engine}: a reading page's side column taller than the window scrolls on its own`, async () => {
+  const context = await (engine === "Chromium" ? chrome : safari).newContext({ viewport: { width: 1366, height: 500 }, reducedMotion: "reduce" });
+  try {
+    const page = await context.newPage();
+    await visit(page, `${web.origin}/agent`);
+    const last = page.locator("main aside section").last();
+    const bottom = () => last.evaluate((el) => el.getBoundingClientRect().bottom);
+    assert.ok(await bottom() > 500, "the column is taller than the window");
+    await page.locator("main aside section").first().hover();
+    await page.mouse.wheel(0, 2000);
+    await expect.poll(bottom).toBeLessThanOrEqual(500);
+    assert.equal(await page.evaluate(() => scrollY), 0, "the page stays where it was");
+    // Where the column follows the text, it is laid out whole.
+    await page.setViewportSize({ width: 1000, height: 500 });
+    await expect.poll(() => page.locator("main aside").last().evaluate((el) => el.scrollHeight - el.clientHeight)).toBe(0);
+  } finally { await context.close(); }
+});
+
+// A browser that draws no text smaller than a size its reader sets pushed the filing numbers under the sidebar's
+// buttons past its edge.
+test("the sidebar's foot stays inside it at a browser's larger minimum font sizes", async () => {
+  for (const size of [12, 16, 24]) {
+    const browser = await chromium.launch({ channel: "chromium", args: [`--blink-settings=minimumFontSize=${size}`] });
+    try {
+      const page = await browser.newPage({ viewport: { width: 1366, height: 768 } });
+      await visit(page, `${web.origin}/agent`);
+      const sidebar = page.locator("aside").filter({ has: page.getByRole("button", { name: "更多", exact: true }) });
+      assert.equal(await page.evaluate(() => {
+        const text = document.body.appendChild(document.createElement("span"));
+        text.style.fontSize = "1px";
+        return parseFloat(getComputedStyle(text).fontSize);
+      }), size, "the browser enlarges small text");
+      // Which links the foot has is the site's choice: the filing numbers, GitHub, what the site is powered by.
+      const past = await sidebar.evaluate((aside) => {
+        const edge = aside.getBoundingClientRect();
+        return [...aside.querySelectorAll('a[target="_blank"]')].flatMap((a) => {
+          const text = document.createRange();
+          text.selectNodeContents(a);
+          return [...text.getClientRects()].some((r) => r.left < edge.left || r.right > edge.right) ? [a.textContent] : [];
+        });
+      });
+      assert.deepEqual(past, [], `minimum ${size}px`);
+    } finally { await browser.close(); }
   }
 });

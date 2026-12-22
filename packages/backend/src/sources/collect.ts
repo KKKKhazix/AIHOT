@@ -307,11 +307,19 @@ async function store(source: Pick<SourceRow, "id" | "kind" | "participation_mode
 
 /**
  * Why a run failed. "budget": a full budget, not the source's failure. "provider": SocialData could not
- * get the data from X (socialdataServerError); it counts, but the account is read again at its usual pace,
+ * get the data from X (socialdataServerError); it counts, but the wait does not grow with each failure,
  * because waiting longer bought nothing: 2026-11-21..26, in 455 of the 456 waits over 90 minutes after such a
  * failure, other searches already worked meanwhile, and one shard went 21 hours unread. "source": anything else.
  */
 type FailureCause = "budget" | "provider" | "source";
+
+/**
+ * The shortest wait after a "provider" failure, also one that only cut a run short. The run already asked several times over; replayed on the
+ * 2026-12-20..22 outage, going again after ten minutes took the service to the edge of its daily budget,
+ * and running out stops every other use of it as well.
+ */
+const PROVIDER_RETRY_MINUTES = 30;
+const BUDGET_RETRY_MINUTES = 15;
 
 function failureCause(error: unknown): FailureCause {
   if (error instanceof BudgetExceededError) return "budget";
@@ -369,16 +377,17 @@ function unchangedHeartbeatMs(source: Pick<SourceRow, "interval_minutes" | "part
 
 /**
  * The end of a fetch run, on the run and on its source. Success marks the source healthy and due again
- * one interval later. A failure counts toward "failing" (5 in a row); the source's own failure waits longer
- * after each one, up to six hours, the provider's waits one interval; a full budget waits 15 minutes and
- * counts nothing. When `runId` is null (a deferred HTTP run), the settled row is inserted once directly.
+ * one interval later, or as long as a failure would wait when one cut the run short (`stoppedBy`). A failure counts toward "failing" (5 in a row); the source's own failure waits longer
+ * after each one, up to six hours, the provider's waits one interval, PROVIDER_RETRY_MINUTES at least; a
+ * full budget waits 15 minutes and counts nothing. When `runId` is null (a deferred HTTP run), the settled
+ * row is inserted once directly.
  */
 async function recordFetch(
   db: Db,
   sourceId: string,
   runId: number | null,
   run: { found: number; created: number; detail: object | null; startedAt?: Date; owner?: unknown }
-    & ({ cursor: Record<string, unknown> } | { error: string; cause: FailureCause }),
+    & ({ cursor: Record<string, unknown>; stoppedBy?: unknown } | { error: string; cause: FailureCause }),
 ): Promise<void> {
   const detail = run.detail ? db.json(run.detail as never) : null;
   if ("cursor" in run) {
@@ -392,10 +401,12 @@ async function recordFetch(
         detail = nullif(coalesce(detail,'{}'::jsonb) || coalesce(${detail}::jsonb,'{}'::jsonb),'{}'::jsonb) WHERE id = ${runId} AND status = 'running'`;
       if (!changed.count) return;
     }
+    const cause = run.stoppedBy ? failureCause(run.stoppedBy) : null;
+    const wait = cause === "budget" ? BUDGET_RETRY_MINUTES : cause === "provider" ? PROVIDER_RETRY_MINUTES : 0;
     await db`
       UPDATE sources SET last_fetch_at = now(), last_ok_at = now(), fail_count = 0, last_error = NULL,
         health = CASE WHEN enabled THEN 'ok' ELSE 'paused' END, cursor = ${db.json(run.cursor as never)}, updated_at = now(),
-        next_fetch_at = now() + make_interval(mins => interval_minutes)
+        next_fetch_at = now() + make_interval(mins => GREATEST(interval_minutes, ${wait}::int))
       WHERE id = ${sourceId}`;
     return;
   }
@@ -415,7 +426,7 @@ async function recordFetch(
       fail_count = CASE WHEN ${budget} THEN fail_count ELSE fail_count + 1 END,
       last_error = ${run.error},
       health = CASE WHEN NOT enabled THEN 'paused' WHEN ${budget} THEN health WHEN fail_count + 1 >= 5 THEN 'failing' ELSE 'degraded' END,
-      next_fetch_at = now() + make_interval(mins => CASE WHEN ${budget} THEN 15 WHEN ${run.cause === "provider"} THEN interval_minutes
+      next_fetch_at = now() + make_interval(mins => CASE WHEN ${budget} THEN ${BUDGET_RETRY_MINUTES}::int WHEN ${run.cause === "provider"} THEN GREATEST(interval_minutes, ${PROVIDER_RETRY_MINUTES})
         ELSE GREATEST(interval_minutes, LEAST(interval_minutes * (fail_count + 2), 360)) END),
       updated_at = now()
     WHERE id = ${sourceId}`;
@@ -455,6 +466,8 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; x
     if (unsupported.length) throw new FetchError(`unsupported config: ${unsupported.join(", ")}`);
     let candidates: CollectionCandidate[];
     let paidReceiptIds: number[] = [];
+    let readAt: number | null = null;
+    let stoppedBy: unknown = null;
     let learnedXUserId: string | null = null;
     let nextCursor: Record<string, unknown> = { ...(source.cursor ?? {}) };
     let detail: Record<string, unknown> | null = null;
@@ -492,6 +505,8 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; x
       // A search longer than one run keeps its position for the next runs (shown in the admin).
       if (x.backlog.length) nextCursor.xBacklog = x.backlog;
       else delete nextCursor.xBacklog;
+      readAt = x.readAt;
+      stoppedBy = x.stoppedBy;
       detail = { pages: x.pages, truncated: x.truncated, backlog: x.backlog.length, backlogPages: x.backlogPages, dropped: x.dropped };
     }
     found = candidates.length;
@@ -574,13 +589,13 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; x
     }
 
     if (firstImport) nextCursor.initializedAt = new Date().toISOString();
-    nextCursor.lastOkAt = new Date().toISOString();
+    nextCursor.lastOkAt = new Date(readAt ?? Date.now()).toISOString();
     delete nextCursor.lastOkMature;
     const owner = runId === null ? await runOwner() : undefined;
     const flushedSkipped = skippedOkCounts.get(sourceId) ?? 0;
     const runDetail = flushedSkipped > 0 ? { ...(detail ?? {}), skippedOk: flushedSkipped } : detail;
     await sql.begin(async (tx) => {
-      await recordFetch(tx, sourceId, runId, { found, created, detail: runDetail, cursor: nextCursor, startedAt, owner });
+      await recordFetch(tx, sourceId, runId, { found, created, detail: runDetail, cursor: nextCursor, stoppedBy, startedAt, owner });
       if (learnedXUserId) {
         await tx`UPDATE sources SET config = jsonb_set(config, '{xUserId}', to_jsonb(${learnedXUserId}::text)) WHERE id = ${sourceId} AND config->>'xUserId' IS NULL`;
       }
@@ -700,13 +715,12 @@ export async function collectXShard(key: string, sourceIds: string[]): Promise<{
     // were regrouped, and each shard then bought its own copy of the same pages.
     // Prefer an active (non-dormant) member to hold unread shard backlog so daily dormancy never stalls active siblings.
     const keeper = members.find((m) => m.interval_minutes < 1440)?.id ?? members[0]!.id;
-    const finishedAt = Date.now();
     await sql.begin(async tx => {
       for (const m of members) {
         const { newest, learnedXUserId, ...count } = counts.get(m.id)!;
         const prevOk = Date.parse(String(m.cursor?.lastOkAt ?? ""));
         const keptAhead = windowEnd !== null && Number.isFinite(prevOk) && prevOk > windowEnd;
-        const coveredAt = windowEnd !== null ? (keptAhead ? prevOk : windowEnd) : finishedAt;
+        const coveredAt = windowEnd !== null ? (keptAhead ? prevOk : windowEnd) : read.readAt;
         const cursor: Record<string, unknown> = { ...m.cursor, lastTweetId: newest, lastOkAt: new Date(coveredAt).toISOString() };
         if (windowEnd !== null) {
           if (!keptAhead) cursor.lastOkMature = true;
@@ -715,7 +729,7 @@ export async function collectXShard(key: string, sourceIds: string[]): Promise<{
         }
         if (read.backlog.length && m.id === keeper) cursor.xBacklog = read.backlog;
         else delete cursor.xBacklog;
-        await recordFetch(tx, m.id, runs.get(m.id)!, { ...count, detail, cursor });
+        await recordFetch(tx, m.id, runs.get(m.id)!, { ...count, detail, cursor, stoppedBy: read.stoppedBy });
         if (learnedXUserId) {
           await tx`UPDATE sources SET config = jsonb_set(config, '{xUserId}', to_jsonb(${learnedXUserId}::text)) WHERE id = ${m.id} AND config->>'xUserId' IS NULL`;
         }
@@ -776,8 +790,11 @@ export async function scheduleDueSources(): Promise<{ enqueued: number; shards: 
   return { enqueued, shards: await scheduleXShards() };
 }
 
-/** Minutes between reads of a shard: editorial every half hour, unfiltered hot-signal hourly, filtered hot-signal every two hours. */
-const X_SHARD_MINUTES: Record<string, number> = { editorial: 30, hot_signal: 60 };
+/**
+ * Minutes between reads of a shard: editorial every ten minutes (scoring takes about a minute, so this wait
+ * decides how soon a post is up), unfiltered hot-signal hourly, filtered hot-signal every two hours.
+ */
+const X_SHARD_MINUTES: Record<string, number> = { editorial: 10, hot_signal: 60 };
 const FILTERED_HOT_SIGNAL_SHARD_MINUTES = 120;
 /** An account outside the news is read as often as its uses ask, hourly when none says. */
 const shardMinutes = (s: Pick<SourceRow, "participation_mode" | "uses"> & { tier?: string | null }) =>

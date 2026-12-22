@@ -218,6 +218,13 @@ const MAX_BACKLOG = 5;
  * the site's archive window anyway, and every further page buys posts that are already stored.
  */
 const MAX_BACKLOG_AGE_MS = 3 * 86_400_000;
+/**
+ * How long a run keeps starting requests. During an outage every page can need all its tries, and the run
+ * must end before its job expires (ten minutes for one account's own search, jobs/queue.ts), or the same
+ * search would be started again beside it. This leaves room for a wait while the search is out, one last slow
+ * request (a minute each) and the writes.
+ */
+const MAX_READ_MS = 7 * 60_000;
 /** Twitter/X Snowflake epoch (2010-11-04T01:42:54.657Z). */
 export const X_SNOWFLAKE_EPOCH_MS = 1288834974657;
 const X_SNOWFLAKE_EPOCH = BigInt(X_SNOWFLAKE_EPOCH_MS);
@@ -257,11 +264,15 @@ export interface XRead {
   /** Stretches still to read, oldest first (kept in the source cursor). */
   backlog: XBacklog[];
   pages: number;
-  /** The new-post search stopped at the page limit; the rest joined the backlog. */
+  /** The new-post search stopped at the page or time limit, or on a failed page; the rest joined the backlog. */
   truncated: boolean;
   backlogPages: number;
   /** Stretches given up (too many, too old, or the provider refused to continue one): posts in them may be missing. */
   dropped: number;
+  /** When the newest page was answered: posts that reached the search during the later pages are not among those read. */
+  readAt: number;
+  /** The failure that ended the read early, what was read before it being kept. */
+  stoppedBy: unknown;
 }
 
 export interface XFetch extends Omit<XRead, "tweets"> {
@@ -296,8 +307,9 @@ export async function readXSearch(base: string, opts: { lastId: string | null; m
     })
     .map((b) => ({ ...b }));
   const window = windowKey();
+  const deadline = now + MAX_READ_MS;
   const search = (query: string, cursor: string | null) =>
-    searchTweets(query, { purpose: "source_fetch", subject: opts.subject, window, type: opts.type ?? "Latest", cursor });
+    searchTweets(query, { purpose: "source_fetch", subject: opts.subject, window, type: opts.type ?? "Latest", cursor, deadline });
   const all: SdTweet[] = [];
   const receiptIds = new Set<number>();
   const query = [base, lastId ? `since_id:${lastId}` : null, maxId ? `max_id:${maxId}` : null].filter(Boolean).join(" ");
@@ -305,6 +317,8 @@ export async function readXSearch(base: string, opts: { lastId: string | null; m
   let cursor: string | null = null;
   let pages = 0;
   let truncated = false;
+  let readAt = now;
+  let stoppedBy: unknown = null;
   for (; !emptyWindow;) {
     let res: Awaited<ReturnType<typeof search>>;
     try {
@@ -313,14 +327,17 @@ export async function readXSearch(base: string, opts: { lastId: string | null; m
       // A later page failing keeps the pages already read; the search goes on from there next run.
       if (!cursor) throw error;
       truncated = true;
+      stoppedBy = error;
       backlog.push({ query, next: cursor, at: new Date().toISOString() });
       break;
     }
+    // An answer saved by an earlier try can be as old as its receipt window.
+    if (!pages) readAt = res.reused ? receiptWindowStart(now) : Date.now();
     pages += 1;
     receiptIds.add(res.receiptId);
     all.push(...res.tweets);
     if (!lastId || !res.nextCursor || res.tweets.length === 0) break;
-    if (pages >= MAX_PAGES) {
+    if (pages >= MAX_PAGES || Date.now() >= deadline) {
       truncated = true;
       backlog.push({ query, next: res.nextCursor, at: new Date().toISOString() });
       break;
@@ -328,14 +345,15 @@ export async function readXSearch(base: string, opts: { lastId: string | null; m
     cursor = res.nextCursor;
   }
 
-  // Older stretches, oldest first. Budget, account or passing trouble leaves them for the next run; a
-  // position the provider refuses as a bad request (an expired cursor) is given up.
+  // Older stretches, oldest first; none once a page above has failed, which already took all its tries. Budget,
+  // account or passing trouble leaves them for the next run; a position the provider refuses as a bad request (an
+  // expired cursor) is given up.
   while (backlog.length > MAX_BACKLOG) {
     backlog.shift();
     dropped += 1;
   }
   let backlogPages = 0;
-  while (backlog.length > 0 && backlogPages < MAX_BACKLOG_PAGES) {
+  while (!stoppedBy && backlog.length > 0 && backlogPages < MAX_BACKLOG_PAGES && Date.now() < deadline) {
     const stretch = backlog[0]!;
     let res: Awaited<ReturnType<typeof search>>;
     try {
@@ -346,6 +364,7 @@ export async function readXSearch(base: string, opts: { lastId: string | null; m
         dropped += 1;
         continue;
       }
+      stoppedBy = error;
       break;
     }
     backlogPages += 1;
@@ -358,7 +377,7 @@ export async function readXSearch(base: string, opts: { lastId: string | null; m
   const seen = new Set<string>();
   const tweets = all.filter((t) => !t.retweeted_status && !seen.has(t.id_str) && !!seen.add(t.id_str));
   const newestId = tweets.reduce<string | null>((m, t) => (m === null || BigInt(t.id_str) > BigInt(m) ? t.id_str : m), lastId);
-  return { tweets, receiptIds: [...receiptIds], lastId: newestId, backlog, pages, truncated, backlogPages, dropped };
+  return { tweets, receiptIds: [...receiptIds], lastId: newestId, backlog, pages, truncated, backlogPages, dropped, readAt, stoppedBy };
 }
 
 /**

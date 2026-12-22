@@ -13,8 +13,17 @@ export function ReadingLayout({ children, aside }: { children: ReactNode; aside?
   return (
     <div className="mx-auto grid max-w-[var(--page-max-reading)] gap-8 pb-14 pt-5 lg:pt-0 side:grid-cols-[minmax(0,1fr)_300px] side:gap-10 2xl:grid-cols-[minmax(0,1fr)_340px]">
       <div className="min-w-0">{children}</div>
-      {aside && <aside className="min-w-0 space-y-4 side:sticky side:top-6 side:self-start">{aside}</aside>}
+      {aside && <ReadingAside>{aside}</ReadingAside>}
     </div>
+  );
+}
+
+/** Stays in view beside the text, and scrolls on its own when taller than the window; the 4px around the cards keeps
+ *  their shadows from being cut. */
+function ReadingAside({ children }: { children: ReactNode }) {
+  const [box, overscroll] = useContainedScroll<HTMLElement>();
+  return (
+    <aside ref={box} data-scroll-top="" className={`scrollbar-thin min-w-0 space-y-4 side:sticky side:top-5 side:-m-1 side:max-h-[calc(100vh-2.5rem)] side:self-start side:overflow-y-auto side:p-1 ${overscroll}`}>{children}</aside>
   );
 }
 

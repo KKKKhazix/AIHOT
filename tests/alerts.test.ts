@@ -19,6 +19,7 @@ import { runsOverview } from "@aihot/backend/admin/runs";
 process.env.COLLECT_ENABLED = "false";
 process.env.MODEL_CALLS_ENABLED = "false";
 
+const DAY = 86_400_000;
 const T = tag();
 const SOURCE = `test-alerts-${T}`;
 const stuckIds: string[] = [];
@@ -84,7 +85,7 @@ test("many sources failing within the hour is announced while the rest still col
       ${status === "failed" ? "Client network socket disconnected before secure TLS connection was established" : null}
     FROM unnest(${some}::text[]) id`;
   const fetching = async (at = now, open?: Parameters<typeof collectFindings>[1]) =>
-    (await collectFindings(at, open)).find((f) => f.key === "content.fetch");
+    (await collectFindings(at, open)).find((f) => f.key === "content.fetch" || f.key === "content.provider");
   try {
     await sql`INSERT INTO sources (id, name, kind, next_fetch_at) SELECT id, id, 'rss', '2100-01-01' FROM unnest(${ids}::text[]) id`;
     await run(ids, "ok", 90);
@@ -110,7 +111,7 @@ test("many sources failing within the hour is announced while the rest still col
     assert.equal((await fetching(resumed))?.key, "content.fetch", "resumed: the others fetched first prove nothing about these");
     await run(ids.slice(0, 60), "ok", -538);
     assert.equal(await fetching(resumed), undefined, "a source whose next fetch worked no longer counts");
-    // A provider that answers with errors is its own outage, told once and then daily (2026-11-21 SocialData).
+    // A provider that answers with errors is its own outage (2026-11-21 SocialData).
     await sql`INSERT INTO fetch_runs (source_id, started_at, finished_at, status, error)
       SELECT id, ${new Date(resumed)}, ${new Date(resumed)}, 'failed', 'socialdata HTTP 500: {"status":"error"}' FROM unnest(${ids.slice(0, 60)}::text[]) id`;
     const covered = ids[0]!;
@@ -119,9 +120,9 @@ test("many sources failing within the hour is announced while the rest still col
     await sql`UPDATE sources SET health = 'failing', fail_count = 5 WHERE id IN ${sql([covered, unrelated])}`;
     const outage = await fetching(resumed + 60_000);
     assert.equal(outage?.level, "today");
-    assert.equal(outage?.owner, "only");
+    assert.deepEqual([outage?.key, outage?.owner], ["content.provider", "only"]);
     assert.match(outage!.title, /^SocialData 出故障/);
-    assert.equal(outage!.since?.getTime(), resumed, "provider outage duration counts only the provider's own failures, not an older unrelated timeout");
+    assert.equal(outage!.since, undefined, "counted from the round that finds it, not from a failure that was already waiting");
     const followUps = async (at: number) => (await collectFindings(at)).filter(f => f.level === "later").map(f => f.key);
     const duringOutage = await followUps(resumed + 60_000);
     assert.ok(!duringOutage.includes(`sources.failing.${covered}`), "the provider outage already covers this source");
@@ -151,7 +152,7 @@ test("individual timeouts do not turn a provider outage into an hourly alert abo
     INSERT INTO fetch_runs (source_id, started_at, finished_at, status, error)
     SELECT id, ${new Date(at)}, ${new Date(at)}, ${error ? "failed" : "ok"}, ${error}
     FROM unnest(${sourceIds}::text[]) id`;
-  const fetching = async (at: number) => (await collectFindings(at)).find(f => f.key === "content.fetch");
+  const fetching = async (at: number) => (await collectFindings(at)).find(f => f.key === "content.fetch" || f.key === "content.provider");
   try {
     await sql`INSERT INTO sources (id, name, kind, next_fetch_at) SELECT id, id, 'rss', '2100-01-01' FROM unnest(${ids}::text[]) id`;
     await run(ids, now - 60_000, null);
@@ -169,50 +170,118 @@ test("individual timeouts do not turn a provider outage into an hourly alert abo
   }
 });
 
-// 2026-11-21..26 SocialData's alert opened and recovered 15 times (37 messages) as the share of failing sources
-// swung around the threshold.
-test("a provider outage back within three hours is the same incident; turning into our own is told at once", async () => {
+// 2026-11-21..12-22 SocialData's outages sent the owner 41 messages, each saying there was nothing for him to do.
+test("a provider outage is told once after a day, gaps under twelve hours included; our own failing beside it is told at once", async () => {
   process.env.COLLECT_ENABLED = "true";
   const now = Date.now();
-  const MIN = 60_000;
+  const HOUR = 3600_000;
   const ids = Array.from({ length: 400 }, (_, i) => `${SOURCE}-flap-${i}`);
   const outage = ids.slice(0, 100);
   const run = (sourceIds: string[], at: number, error: string | null) => sql`
     INSERT INTO fetch_runs (source_id, started_at, finished_at, status, error)
     SELECT id, ${new Date(at)}, ${new Date(at)}, ${error ? "failed" : "ok"}, ${error}
     FROM unnest(${sourceIds}::text[]) id`;
-  const told = async (at: number) => (await checkAlerts(at)).sent.filter((k) => k.startsWith("content.fetch"));
+  const told = async (hours: number) => (await checkAlerts(now + hours * HOUR)).sent.filter((k) => /^content\.(fetch|provider)/.test(k));
   const SOCIALDATA_500 = 'socialdata HTTP 500: {"status":"error","message":"Failed to fetch data from Twitter"}';
+  const fails = (hours: number) => run(outage, now + hours * HOUR, SOCIALDATA_500);
+  const works = (hours: number) => run(outage, now + hours * HOUR, null);
   try {
     await sql`INSERT INTO sources (id, name, kind, next_fetch_at) SELECT id, id, 'rss', '2100-01-01' FROM unnest(${ids}::text[]) id`;
-    await run(ids, now - MIN, null);
-    await run(outage, now, SOCIALDATA_500);
-    assert.deepEqual(await told(now), ["content.fetch"]);
-    await run(outage, now + 10 * MIN, null);
-    assert.deepEqual(await told(now + 10 * MIN), [], "gone for ten minutes: no recovery yet");
-    await run(outage, now + 120 * MIN, SOCIALDATA_500);
-    assert.deepEqual(await told(now + 120 * MIN), [], "back within three hours: the same outage, nothing new");
-    await run(outage, now + 130 * MIN, null);
-    assert.deepEqual(await told(now + 130 * MIN), [], "gone again: its three hours start with this round");
-    assert.deepEqual(await told(now + 301 * MIN), [], "three hours after it was last found is not three hours confirmed gone");
-    assert.deepEqual(await told(now + 311 * MIN), ["content.fetch:recovered"], "told once it stayed gone three hours");
+    // Failures already standing long before the outage do not start its day.
+    await run(ids, now - 40 * HOUR, null);
+    await run(ids.slice(0, 1), now - 30 * HOUR, SOCIALDATA_500);
+    await run(outage.slice(1), now, SOCIALDATA_500);
+    assert.deepEqual(await told(0), [], "nothing the owner can do: not told when it starts");
+    await works(1);
+    assert.deepEqual(await told(1), []);
+    await fails(12.5);
+    assert.deepEqual(await told(12.5), [], "back within twelve hours: the same outage");
+    assert.deepEqual(await told(23.9), []);
+    assert.deepEqual(await told(24), ["content.provider"], "it has lasted a day");
+    assert.deepEqual(await told(49), [], "no reminder");
+    await works(50);
+    assert.deepEqual(await told(50), []);
+    assert.deepEqual(await told(61.9), [], "gone for less than twelve hours: no recovery yet");
+    assert.deepEqual(await told(62), ["content.provider:recovered"]);
 
-    await run(outage, now + 360 * MIN, SOCIALDATA_500);
-    assert.deepEqual(await told(now + 360 * MIN), ["content.fetch"], "a later outage is a new incident");
-    await run(ids.slice(100, 200), now + 370 * MIN, "TypeError: fetch failed");
-    assert.deepEqual(await told(now + 370 * MIN), ["content.fetch"], "our own connection failing as well is told at once, not after the hour");
-    await run(ids.slice(0, 200), now + 380 * MIN, null);
-    assert.deepEqual(await told(now + 390 * MIN), ["content.fetch:recovered"], "our own outage does not wait to settle");
-
-    // An incident told before levels were kept still escalates at once once it has been found again.
-    await sql`UPDATE settings SET value = value || ${sql.json({ "content.fetch": { title: "SocialData 出故障", since: new Date(now + 400 * MIN).toISOString(), sentAt: new Date(now + 400 * MIN).toISOString() } })} WHERE key = 'alerts.state'`;
-    await run(outage, now + 410 * MIN, SOCIALDATA_500);
-    assert.deepEqual(await told(now + 410 * MIN), [], "the provider's outage, told ten minutes ago");
-    await run(ids.slice(100, 200), now + 420 * MIN, "TypeError: fetch failed");
-    assert.deepEqual(await told(now + 420 * MIN), ["content.fetch"], "turning into our own is told at once");
+    await fails(70);
+    assert.deepEqual(await told(70), []);
+    await works(71);
+    assert.deepEqual(await told(71), []);
+    assert.deepEqual(await told(83), [], "over before it was told: no recovery either");
+    await fails(84);
+    assert.deepEqual(await told(84), []);
+    assert.deepEqual(await told(107), [], "a later outage counts its own day");
+    await run(ids.slice(100, 200), now + 107.5 * HOUR, "TypeError: fetch failed");
+    assert.deepEqual(await told(107.5), ["content.fetch"], "our own connection failing as well is told at once");
+    // Our line works again and the provider still fails: ours is over at once, and the provider's day goes on.
+    await run(ids.slice(100, 200), now + 107.8 * HOUR, null);
+    await fails(107.8);
+    assert.deepEqual(await told(107.8), ["content.fetch:recovered"], "our own outage does not wait to settle");
+    assert.deepEqual(await told(108), ["content.provider"], "told though our own was told in between");
+    await works(109);
+    assert.deepEqual(await told(109), []);
+    assert.deepEqual(await told(121), ["content.provider:recovered"]);
   } finally {
     await sql`DELETE FROM sources WHERE id IN ${sql(ids)}`;
-    await sql`UPDATE settings SET value = value - 'content.fetch' WHERE key = 'alerts.state'`;
+    await sql`UPDATE settings SET value = value - 'content.fetch' - 'content.provider' WHERE key = 'alerts.state'`;
+    process.env.COLLECT_ENABLED = "false";
+  }
+});
+
+// 2026-12-05 X changed what its search returns: every fetch succeeded, original posts stopped for a day, and no
+// check noticed because the other channels kept bringing articles.
+test("editorial X that fetches well but brings almost nothing wakes the agent once per incident", async () => {
+  process.env.COLLECT_ENABLED = "true";
+  const now = Date.now();
+  const HOUR = 3600_000;
+  const x = `${SOURCE}-x`;
+  const collected = async (label: string, n: number, at: number) => {
+    await sql`INSERT INTO articles (id, source_id, identity_key, url, title, discovered_at, timeline_at, processing_state)
+      SELECT id, ${x}, id, 'https://example.com/' || id, id, ${new Date(at)}, ${new Date(at)}, 'analyzed'
+      FROM (SELECT ${`${x}-${label}-`} || i AS id FROM generate_series(1, ${n}::int) i) made`;
+  };
+  const fetched = (status: "ok" | "failed", n: number, at: number) => sql`INSERT INTO fetch_runs (source_id, started_at, finished_at, status)
+    SELECT ${x}, ${new Date(at)}, ${new Date(at)}, ${status} FROM generate_series(1, ${n}::int)`;
+  const found = async (at = now) => (await collectFindings(at)).find((f) => f.key.startsWith("content.x-empty:"));
+  const round = async (at: number) => {
+    const { open, sent } = await checkAlerts(at);
+    assert.ok(!sent.some((key) => key.startsWith("content.x-empty")), "never the owner's");
+    return open.filter((key) => key.startsWith("content.x-empty"));
+  };
+  try {
+    await sql`INSERT INTO sources (id, name, kind, participation_mode, next_fetch_at) VALUES (${x}, 'X', 'x_search', 'editorial', '2100-01-01')`;
+    await fetched("ok", 20, now - HOUR);
+    await collected("week1", 9, now - 7 * DAY - HOUR);
+    await collected("week2", 60, now - 14 * DAY - HOUR);
+    await collected("week3", 9, now - 21 * DAY - HOUR);
+    assert.equal(await found(), undefined, "too little usually comes in to say that nothing did");
+    await collected("week1b", 11, now - 7 * DAY - HOUR);
+    await collected("week3b", 11, now - 21 * DAY - HOUR);
+    await collected("today", 3, now - HOUR);
+    const finding = await found();
+    assert.deepEqual([finding?.level, finding?.agentOnly], ["today", true]);
+    assert.match(finding!.detail!, /只收进 3 篇.*中位数是 20 篇.*成功 100%/);
+
+    // Fetches failing is an outage, which has its own alert.
+    await fetched("failed", 20, now - HOUR);
+    assert.equal(await found(), undefined);
+    await fetched("ok", 1, now - HOUR);
+
+    const first = await round(now);
+    assert.equal(first.length, 1);
+    assert.deepEqual(await round(now + 10 * 60_000), first, "the same incident keeps its key: the agent is not woken again");
+    await collected("tomorrow", 1, now + 0.5 * HOUR);
+    assert.equal(await found(now + 0.5 * HOUR), undefined, "a fifth of the usual is not almost nothing");
+    assert.deepEqual(await round(now + 0.5 * HOUR), first);
+    await sql`DELETE FROM articles WHERE id LIKE ${`${x}-tomorrow-%`}`;
+    assert.deepEqual(await round(now + HOUR), first, "swinging around the line is the same incident");
+    await collected("later", 40, now + 1.5 * HOUR);
+    assert.deepEqual(await round(now + 2 * HOUR), first);
+    assert.deepEqual(await round(now + 14 * HOUR), [], "over once a whole window has been normal");
+  } finally {
+    await sql`DELETE FROM articles WHERE source_id = ${x}`;
+    await sql`DELETE FROM sources WHERE id = ${x}`;
     process.env.COLLECT_ENABLED = "false";
   }
 });

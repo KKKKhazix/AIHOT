@@ -1,5 +1,5 @@
 // Shared circuit-breaker primitives: keyed failure breakers (sliding distinct-key window and
-// consecutive-failure exponential cooldown), fixed/daily byte budgets, and model circuit transitions.
+// consecutive-failure cooldown), fixed/daily byte budgets, and model circuit transitions.
 import { setTimeout as sleep } from "node:timers/promises";
 
 export type ModelCircuit = {
@@ -53,8 +53,8 @@ interface KeyEntry {
  * Per-key failure circuit supporting two policies:
  * - `"distinct-window"`: opens after `threshold` distinct item keys fail within `windowMs`, cooling down
  *   for `cooldownMs` without shortening an already-open cooldown.
- * - `"consecutive"`: counts consecutive failures per key; at or above `threshold`, extends a bounded
- *   exponential cooldown (optionally jittered) that callers can pace behind via `waitCooldown()`.
+ * - `"consecutive"`: counts consecutive failures per key; at or above `threshold`, one starts a cooldown of
+ *   `cooldownMs`, unless one is running, that callers wait out via `waitCooldown()`.
  */
 export class KeyedCircuit {
   private readonly entries = new Map<string, KeyEntry>();
@@ -114,7 +114,7 @@ export class KeyedCircuit {
   /** Records a failure for `key` (and optional `itemKey` for `distinct-window`). */
   recordFailure(
     key: string,
-    opts: { itemKey?: string; baseCooldownMs?: number; maxCooldownMs?: number; jitter?: boolean; now?: number } = {},
+    opts: { itemKey?: string; now?: number } = {},
   ): { open: boolean; count: number; openUntil: number } {
     const now = opts.now ?? Date.now();
     const prev = this.entries.get(key);
@@ -138,16 +138,9 @@ export class KeyedCircuit {
     }
 
     const count = (prev?.count ?? 0) + 1;
-    let openUntil = prev?.openUntil ?? 0;
     const active = count >= this.threshold;
-    const base = opts.baseCooldownMs ?? this.cooldownMs;
-    if (active && base > 0) {
-      const maxCool = Math.max(base, opts.maxCooldownMs ?? base * 4);
-      const exp = Math.min(4, count - this.threshold);
-      const rawCool = Math.min(maxCool, base * 2 ** exp);
-      const cool = opts.jitter ? jitteredDelay(rawCool) : rawCool;
-      openUntil = Math.max(openUntil, now + cool);
-    }
+    // Requests already in flight when it opened fail late: they do not lengthen the wait of those behind it.
+    const openUntil = !active ? 0 : prev && prev.openUntil > now ? prev.openUntil : now + this.cooldownMs;
     this.entries.delete(key);
     this.entries.set(key, { count, openUntil });
     this.evictIfFull();

@@ -275,20 +275,23 @@ function pagesOf(report: ReportDetail, leadStory: ReportCitation | null, locale:
 }
 
 /**
- * The lead's picture; landscape pictures are cropped to between 16:10 and 2:1. A picture that is not
- * the lead's own (a weekly or monthly's, from its first highlight) is captioned with its story.
+ * The lead's picture, at its full width however wide; one too tall is cropped to 16:10 when landscape, 4:5 when
+ * not. A picture whose size the article does not give holds a 16:9 place until it loads, and is cropped to that
+ * when taller. A picture that is not the lead's own (a weekly or monthly's, from its first highlight) is captioned
+ * with its story.
  */
 function LeadPicture({ cover, onError, priority = false, className = "" }: { cover: NonNullable<ReportDetail["cover"]>; onError: () => void; priority?: boolean; className?: string }) {
   const t = useT();
-  const ratio = cover.width && cover.height ? cover.width / cover.height : 16 / 9;
-  const shown = ratio >= 1.25 ? Math.min(2, Math.max(1.6, ratio)) : Math.max(0.8, ratio);
+  const ratio = cover.width && cover.height ? cover.width / cover.height : null;
+  const tallest = ratio === null ? 16 / 9 : ratio >= 1.25 ? 1.6 : 0.8;
   return (
     <figure className={className}>
-      <div className="overflow-hidden well rounded-panel" style={{ aspectRatio: shown }}>
+      <div className="@container overflow-hidden well rounded-panel">
         <Picture src={cover.url} srcSet={cover.srcSet}
           sizes={priority ? "(min-width: 1700px) 780px, (min-width: 1580px) calc(100vw - 920px), (min-width: 1420px) calc(100vw - 880px), (min-width: 1176px) calc(100vw - 540px), (min-width: 1140px) calc(100vw - 600px), (min-width: 941px) calc(100vw - 260px), (min-width: 700px) calc(100vw - 144px), (min-width: 640px) 608px, calc(100vw - 32px)" :"auto, (min-width: 1180px) 300px, (min-width: 640px) 608px, calc(100vw - 32px)"}
           width={cover.width ?? undefined} height={cover.height ?? undefined}
-          alt="" loading={priority ? "eager" : "lazy"} fetchPriority={priority ? "high" : "auto"} decoding="async" ref={failedBeforeHydration(onError)} onError={onError} className="size-full object-cover" />
+          alt="" loading={priority ? "eager" : "lazy"} fetchPriority={priority ? "high" : "auto"} decoding="async" ref={failedBeforeHydration(onError)} onError={onError}
+          className="w-full object-cover" style={{ aspectRatio: ratio === null ? "auto 16 / 9" : undefined, maxHeight: `calc(100cqw / ${tallest})` }} />
       </div>
       {cover.caption && <figcaption className="mt-2.5 line-clamp-2 text-ui-caption-lg leading-[1.6] text-ink-4">{t(<>图 · {cover.caption}</>, <>Image · {cover.caption}</>)}</figcaption>}
     </figure>

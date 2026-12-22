@@ -833,6 +833,16 @@ test("unified KeyedCircuit, WindowBudgetCircuit, and gzipped page snapshot store
   restored.restore(saved, 1000);
   assert.equal(restored.isOpen("a.test", 5399), true);
   assert.equal(restored.isOpen("a.test", 5401), false);
+  const consecutive = new KeyedCircuit({ mode: "consecutive", threshold: 2, cooldownMs: 20 });
+  assert.equal(consecutive.recordFailure("api").open, false);
+  assert.equal(consecutive.recordFailure("api").open, true);
+  await consecutive.waitCooldown("api");
+  assert.equal(consecutive.isOpen("api"), false, "the wait lasts until the cooldown is over");
+  assert.equal(consecutive.recordFailure("api").open, true, "the next failure opens it again at once");
+  consecutive.recordSuccess("api");
+  assert.equal(consecutive.recordFailure("api").open, false);
+  const late = new KeyedCircuit({ mode: "consecutive", threshold: 1, cooldownMs: 1000 });
+  assert.deepEqual([0, 900, 1001].map((now) => late.recordFailure("api", { now }).openUntil), [1000, 1000, 2001], "a late in-flight failure does not lengthen the wait");
 
   // 2. WindowBudgetCircuit minute + day trips.
   const trips: string[] = [];

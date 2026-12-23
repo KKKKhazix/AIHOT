@@ -108,8 +108,12 @@ export interface WebModule {
   account?: ComponentType<{ place: AccountPlace }>;
   /** The email of the reader signed in in this browser, or null (read after hydration). */
   signedInEmail?: () => string | null;
-  /** Desktop sidebar: entries in a section between the engine's 内容 and its last one (关于, 更新日志…); modules sharing sectionKey (or section title) share it. */
-  sidebar?: { sectionKey?: string; section: Text; items: NavItem[] };
+  /**
+   * Desktop sidebar: entries in a section between the engine's 内容 and its last one (关于, 更新日志…); modules sharing
+   * sectionKey (or section title) share it. In a section that is already there they go at its end, or ahead of the
+   * entry whose address is `before`.
+   */
+  sidebar?: { sectionKey?: string; section: Text; items: NavItem[]; before?: string };
   /** Phone tab bar: tabs before 我的. */
   tabs?: Tab[];
   /** The 我的 page: rows ahead of the engine's tools. */

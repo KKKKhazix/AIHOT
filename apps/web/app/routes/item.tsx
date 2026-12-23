@@ -16,9 +16,11 @@ import { useHydrated } from "../lib/hydration";
 import { fullDateTime, timeAgo } from "../lib/format";
 import { markRead } from "../lib/local-state";
 import { copyText } from "../lib/clipboard";
+import { shareOrCopy, sharesBySheet } from "../lib/share";
 import { SameEventBadge, SelectedBadge } from "../components/ui/Badge";
 import { ScoreLabel, shownScore } from "../components/ui/Score";
 import { PillTabs } from "../components/ui/Tabs";
+import { Toast, useToast } from "../components/ui/Toast";
 import { ArticleLayout, RailSection, useContainedScroll } from "../components/ui/Page";
 import { Menu, MenuItem } from "../components/ui/Menu";
 import { StarButton } from "../features/feed/parts";
@@ -30,7 +32,7 @@ import { ArticleBody } from "../features/item/ArticleBody";
 import { resolveArticleBody } from "../features/item/ssr-body";
 import { MentionText } from "../components/ui/MentionText";
 import { ActionsSheet, inWeChat, ReaderToolbar, type ActionRow } from "../features/item/ReaderTools";
-import { ItemGone, ItemPreview, ReadingProgress, shareOrCopy, sharesBySheet, Toast, useToast } from "../features/item/ItemChrome";
+import { ItemGone, ItemPreview, ReadingProgress } from "../features/item/ItemChrome";
 import { OutlineSheet } from "../components/ui/OutlineSheet";
 import { jumpTo, useSwapped } from "../lib/motion";
 import { takePreview } from "../features/item/preview";
@@ -225,7 +227,7 @@ function ItemView({ item, followups, arrived = false }: Loaded & { arrived?: boo
     setPosterRequested(true);
     setPosterOpen(true);
   };
-  const share = () => void shareOrCopy(item, locale, setToast);
+  const share = () => void shareOrCopy({ title: item.title, path: `/items/${item.id}` }, locale, setToast);
   const copyLink = async () => {
     try {
       await copyText(`${siteUrl()}${localizePath(`/items/${item.id}`, locale)}`);

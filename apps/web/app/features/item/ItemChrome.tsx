@@ -1,8 +1,8 @@
-// Supporting chrome for the article route: scroll progress line, share/copy helper, toast bar,
-// phone preview while full text streams in, and the async error fallback.
-import { useEffect, useRef, useState } from "react";
+// Supporting chrome for the article route: scroll progress line, phone preview while full text streams in,
+// and the async error fallback.
+import { useEffect, useRef } from "react";
 import { isRouteErrorResponse, useAsyncError, useRevalidator } from "react-router";
-import type { FeedItemSummary, SiteItemDetail } from "@aihot/contracts/site";
+import type { FeedItemSummary } from "@aihot/contracts/site";
 import { addressRuns } from "@aihot/contracts/addresses";
 import { ENGLISH } from "@aihot/contracts/english";
 import { ITEM_COPY } from "@aihot/site";
@@ -10,11 +10,10 @@ import { IconMore } from "../../components/icons";
 import { BarButton, PhoneBar } from "../../components/shell/PhoneBar";
 import { SameEventBadge, SelectedBadge } from "../../components/ui/Badge";
 import { MentionText } from "../../components/ui/MentionText";
-import { Presence } from "../../components/ui/Presence";
 import { ScoreLabel, shownScore } from "../../components/ui/Score";
-import { copyText } from "../../lib/clipboard";
-import { localizePath, translator, useLocale, useT, type Locale } from "../../lib/i18n";
-import { siteUrl } from "../../lib/seo";
+import { Toast, useToast } from "../../components/ui/Toast";
+import { useLocale, useT } from "../../lib/i18n";
+import { shareOrCopy } from "../../lib/share";
 import { ReaderToolbar } from "./ReaderTools";
 
 /** A 2px accent line across the top that follows long bodies. */
@@ -41,57 +40,6 @@ export function ReadingProgress() {
   }, []);
   // It follows the scroll as it happens: a transition would trail the reader's thumb.
   return <div ref={ref} aria-hidden="true" className="fixed inset-x-0 top-0 z-50 h-[2px] origin-left bg-accent" style={{ transform: "scaleX(0)" }} />;
-}
-
-/** Touch screens with a system share sheet share through it; elsewhere sharing is copying the link. */
-export function sharesBySheet(): boolean {
-  return typeof navigator !== "undefined" && !!navigator.share && matchMedia("(pointer: coarse)").matches;
-}
-
-/** 分享: the system share sheet where there is one; otherwise, or when it fails other than by the reader cancelling, the link is copied. */
-export async function shareOrCopy(item: Pick<SiteItemDetail, "id" | "title">, locale: Locale, notify: (text: string, problem?: boolean) => void): Promise<void> {
-  const t = translator(locale);
-  const url = `${siteUrl()}${localizePath(`/items/${item.id}`, locale)}`;
-  if (sharesBySheet()) {
-    try {
-      await navigator.share({ title: item.title, url });
-      return;
-    } catch (e) {
-      if (e instanceof DOMException && e.name === "AbortError") return;
-    }
-  }
-  try {
-    await copyText(`${item.title}\n${url}`);
-    notify(t("链接已复制", "Link copied"));
-  } catch {
-    notify(t("复制失败", "Couldn't copy"), true);
-  }
-}
-
-/**
- * A short line over the page's foot, gone after a moment (longer for one that says something went wrong). Shown
- * again while it is up, it stays for its full time again.
- */
-export function useToast(): [string | null, (text: string, problem?: boolean) => void] {
-  const [toast, setToast] = useState<{ text: string; problem: boolean } | null>(null);
-  useEffect(() => {
-    if (!toast) return;
-    const t = setTimeout(() => setToast(null), toast.problem ? 2400 : 1600);
-    return () => clearTimeout(t);
-  }, [toast]);
-  return [toast?.text ?? null, (text, problem = false) => setToast({ text, problem })];
-}
-
-export function Toast({ text }: { text: string | null }) {
-  return (
-    <div className="pointer-events-none fixed inset-x-0 bottom-[calc(80px+env(safe-area-inset-bottom))] z-50 flex justify-center lg:bottom-8">
-      <Presence show={!!text} motion="float">
-        <div role="status" className="rounded-full bg-ink px-4 py-2 text-ui-label text-bg shadow-[var(--shadow-pop)]">
-          {text}
-        </div>
-      </Presence>
-    </div>
-  );
 }
 
 /** Phones, while the article loads: what the card showed, in the article's own places. */
@@ -147,7 +95,7 @@ export function ItemPreview({ preview }: { preview: FeedItemSummary }) {
       <ReaderToolbar
         item={preview}
         originalLabel={isX ? t("原推", "View on X") : t("原文", "Original")}
-        onShare={() => void shareOrCopy(preview, locale, setToast)}
+        onShare={() => void shareOrCopy({ title: preview.title, path: `/items/${preview.id}` }, locale, setToast)}
       />
       <Toast text={toast} />
     </div>

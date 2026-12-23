@@ -646,9 +646,10 @@ function normSubjectTag(tag: string): string {
 
 /** The country a normalized subject opens with, in either language ("英国aisecurityinstitute", "ukaisecurityinstitute"). */
 const SUBJECT_COUNTRIES = [
-  /^(?:英国|uk|british|britain)/, /^(?:美国|us|american)/, /^(?:日本|japan)/, /^(?:韩国|korea|southkorea)/, /^(?:中国|china|chinese)/,
-  /^(?:加拿大|canad)/, /^(?:新加坡|singapore)/, /^(?:法国|france|french)/, /^(?:德国|german)/, /^(?:印度(?!尼)|india)/, /^(?:澳大利亚|澳洲|australia)/,
-  /^(?:欧盟|欧洲|eu)/,
+  /^(?:英国|英國|uk|unitedkingdom|british|britain)/, /^(?:美国|美國|us|unitedstates|america)/, /^(?:日本|japan)/,
+  /^(?:韩国|韓國|南韩|南韓|korea|southkorea|republicofkorea)/, /^(?:中国|中國|china|chinese)/, /^(?:加拿大|canad)/, /^(?:新加坡|singapore)/,
+  /^(?:法国|法國|france|french)/, /^(?:德国|德國|german)/, /^(?:印度(?!尼)|india)/, /^(?:澳大利亚|澳大利亞|澳洲|australia)/, /^(?:肯尼亚|肯亞|kenya)/,
+  /^(?:欧盟|歐盟|欧洲|歐洲|eu)/,
 ];
 
 function differentCountries(a: string, b: string): boolean {

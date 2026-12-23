@@ -644,6 +644,18 @@ function normSubjectTag(tag: string): string {
   return (tag.startsWith("raw:") ? tag.slice(4) : tag).replace(/[-_\s]+/g, "");
 }
 
+/** The country a normalized subject opens with, in either language ("英国aisecurityinstitute", "ukaisecurityinstitute"). */
+const SUBJECT_COUNTRIES = [
+  /^(?:英国|uk|british|britain)/, /^(?:美国|us|american)/, /^(?:日本|japan)/, /^(?:韩国|korea|southkorea)/, /^(?:中国|china|chinese)/,
+  /^(?:加拿大|canad)/, /^(?:新加坡|singapore)/, /^(?:法国|france|french)/, /^(?:德国|german)/, /^(?:印度(?!尼)|india)/, /^(?:澳大利亚|澳洲|australia)/,
+  /^(?:欧盟|欧洲|eu)/,
+];
+
+function differentCountries(a: string, b: string): boolean {
+  const [ca, cb] = [a, b].map((name) => SUBJECT_COUNTRIES.findIndex((country) => country.test(name)));
+  return ca !== -1 && cb !== -1 && ca !== cb;
+}
+
 function subjectsCompatible(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
   if (setsIntersect(a, b)) return true;
   for (const x of a) {
@@ -656,10 +668,9 @@ function subjectsCompatible(a: ReadonlySet<string>, b: ReadonlySet<string>): boo
       const [short, long] = nx.length <= ny.length ? [nx, ny] : [ny, nx];
       if (short.length >= 6 && long.startsWith(short)) return true;
       // Bilingual alias sharing a distinctive >= 8-char ASCII institution/org stem (e.g. "英国aisecurityinstitute" vs "ukaisecurityinstitute").
-      const stemsX = nx.match(/[a-z]{8,}/g);
-      if (stemsX && stemsX.some((stem) => ny.includes(stem))) return true;
-      const stemsY = ny.match(/[a-z]{8,}/g);
-      if (stemsY && stemsY.some((stem) => nx.includes(stem))) return true;
+      // Either side may hold the other's stem, so arrival order does not matter; two countries' institutes of one name stay apart.
+      const sharesStem = (from: string, to: string) => (from.match(/[a-z]{8,}/g) ?? []).some((stem) => to.includes(stem));
+      if ((sharesStem(nx, ny) || sharesStem(ny, nx)) && !differentCountries(nx, ny)) return true;
     }
   }
   return false;

@@ -900,6 +900,18 @@ test("subjectsCompatible is symmetric for equal-length and longer CJK-prefixed b
   assert.equal(hardConflictCheck(saLong, sb).level, null, "longer CJK-prefixed org stem must not conflict");
   assert.equal(hardConflictCheck(sb, saLong).level, null, "longer CJK-prefixed org stem must be symmetric");
 
+  // Institutes of one name in two countries are two organizations, however each is written.
+  const institute = (id: string, subject: string) => extractSignature(makeItem({
+    id, title: `${subject} 发布前沿模型评估框架`, factFrame: { subject, action: "发布", object: "前沿模型评估框架" },
+  }));
+  const british = [institute("uk-en", "UK AI Safety Institute"), institute("uk-zh", "英国 AI Safety Institute")];
+  const others = [institute("jp-zh", "日本政府 AI Safety Institute"), institute("jp-zh-2", "日本 AI Safety Institute"), institute("us-en", "US AI Safety Institute")];
+  assert.equal(hardConflictCheck(british[0]!, british[1]!).level, null);
+  for (const x of british) for (const y of others) {
+    assert.equal(hardConflictCheck(x, y).level, "DIFF_OCC");
+    assert.equal(hardConflictCheck(y, x).level, "DIFF_OCC");
+  }
+
   const distinctA = extractSignature(makeItem({
     id: "dist-a",
     title: "Acme Labs launches Alpha Engine",

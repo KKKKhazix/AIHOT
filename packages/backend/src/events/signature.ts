@@ -656,7 +656,10 @@ const SUBJECT_COUNTRIES = [
 function sharesInstitution(from: string, to: string): boolean {
   return (from.match(/[a-z]{8,}/g) ?? []).some((stem) => {
     if (!to.includes(stem)) return false;
-    const [a, b] = [from, to].map((name) => SUBJECT_COUNTRIES.findIndex((country) => country.test(name.slice(0, name.indexOf(stem)))));
+    const [a, b] = [from, to].map((name) => {
+      const qualifier = name.slice(0, name.indexOf(stem)).replace(/^the|governments?$/g, "");
+      return SUBJECT_COUNTRIES.findIndex((country) => country.test(qualifier));
+    });
     return a === -1 || b === -1 || a === b;
   });
 }

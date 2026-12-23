@@ -1,7 +1,7 @@
 // Source-health evidence for the daily follow-ups and the Monday patrol. A successful HTTP request is
 // not proof of output; discovery channels and editorial publishers are counted separately. What can be
 // fixed is followed up daily, one source and problem at a time; quiet sources only on Mondays.
-import { SCHEDULED_AHEAD_MS } from "../content/materials.ts";
+import { scheduledPublicationClaim, SCHEDULED_AHEAD_MS } from "../content/materials.ts";
 import { sql } from "../db.ts";
 import { budgetMessage } from "../providers/receipts.ts";
 
@@ -98,6 +98,9 @@ export function rhythmMultiple(s: QuietSource): number | null {
  * A request timeout remains a failure. */
 export async function sourceHealth(now = Date.now()) {
   const since = new Date(now - 7 * 86400_000);
+  // A feed may list tomorrow's post early. Give collection until its stated date to fill it;
+  // truly missing or implausibly distant dates, and scheduled dates still missing when due, need follow-up.
+  const missingDate = sql`published_at IS NULL AND NOT coalesce((${scheduledPublicationClaim}) AND published_at_claim > ${new Date(now)}, false)`;
   const rows = await sql<SourceHealthRow[]>`
     WITH runs AS (
       SELECT source_id,
@@ -117,8 +120,8 @@ export async function sourceHealth(now = Date.now()) {
     ), discoveries AS (
       SELECT source_id, count(*)::int AS n FROM seen GROUP BY source_id
     ), items AS (
-      SELECT source_id, count(*)::int AS n, count(*) FILTER (WHERE published_at IS NULL)::int AS undated,
-        max(discovered_at) FILTER (WHERE published_at IS NULL) AS last_undated_at
+      SELECT source_id, count(*)::int AS n, count(*) FILTER (WHERE ${missingDate})::int AS undated,
+        max(discovered_at) FILTER (WHERE ${missingDate}) AS last_undated_at
       FROM articles WHERE discovered_at >= ${since} GROUP BY source_id
     ), revisions AS (
       SELECT article_id, max(created_at) AS last_revision_at FROM article_revisions WHERE created_at >= ${since} AND revision > 1

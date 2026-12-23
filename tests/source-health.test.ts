@@ -12,7 +12,7 @@ import { tag } from "./setup.ts";
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { closeDb, sql } from "@aihot/backend/db";
-import { fillScheduledPublications, upsertMaterial } from "@aihot/backend/content/materials";
+import { fillScheduledPublications, SCHEDULED_AHEAD_MS, upsertMaterial } from "@aihot/backend/content/materials";
 import { getBoss, stopBoss } from "@aihot/backend/jobs/queue";
 import { collectFindings, dismissedFollowUps, dismissFollowUp, restoreFollowUp, sendDigest } from "@aihot/backend/operations/alerts";
 import { sendWeekly, weekChange } from "@aihot/backend/operations/reports";
@@ -200,6 +200,29 @@ test("undated editorial articles and repeated edits are follow-ups of their own,
   assert.ok(closed[`sources.undated.${editorial}`]);
   assert.equal(closed[`sources.revisions.${editorial}`], undefined, "repeated edits are not hidden by the closure of missing dates");
   assert.deepEqual(await followUps(signal), []);
+});
+
+test("a scheduled post is only an undated follow-up if its stated publication time has passed", async () => {
+  const id = await source("scheduled-undated", "editorial", new Date(now));
+  const scheduledDiscovery = now - 1000;
+  const scheduledTime = scheduledDiscovery + SCHEDULED_AHEAD_MS;
+  const save = (suffix: string, discoveredAt: number, publishedAt: Date | null) => upsertMaterial({
+    sourceId: id, title: suffix, url: `https://example.test/${id}/${suffix}`, via: "fetch",
+    discoveredAt: new Date(discoveredAt), publishedAt, bodyStatus: "none",
+  });
+  await save("scheduled", scheduledDiscovery, new Date(scheduledTime));
+  assert.deepEqual(await followUps(id), []);
+
+  await save("missing", now - 3000, null);
+  await save("too-far-ahead", now - 2000, new Date(now - 2000 + SCHEDULED_AHEAD_MS + 1000));
+  const [finding] = await followUps(id);
+  assert.equal(finding?.key, `sources.undated.${id}`);
+  assert.match(finding!.detail!, /缺发布时间 2/);
+  assert.equal(finding!.observedAt?.getTime(), now - 2000);
+
+  const due = (await collectFindings(scheduledTime)).find(f => f.key === `sources.undated.${id}`);
+  assert.match(due!.detail!, /缺发布时间 3/);
+  assert.equal(due!.observedAt?.getTime(), scheduledDiscovery);
 });
 
 test("detail pages that keep failing are a follow-up, an occasional timeout among hundreds of reads is not", async () => {

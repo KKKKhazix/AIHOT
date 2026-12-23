@@ -644,17 +644,21 @@ function normSubjectTag(tag: string): string {
   return (tag.startsWith("raw:") ? tag.slice(4) : tag).replace(/[-_\s]+/g, "");
 }
 
-/** The country a normalized subject opens with, in either language ("英国aisecurityinstitute", "ukaisecurityinstitute"). */
+/** The country that qualifies an institution's name, in either language: what stands before the shared part ("英国", "日本政府", "uk"). */
 const SUBJECT_COUNTRIES = [
-  /^(?:英国|英國|uk|unitedkingdom|british|britain)/, /^(?:美国|美國|us|unitedstates|america)/, /^(?:日本|japan)/,
-  /^(?:韩国|韓國|南韩|南韓|korea|southkorea|republicofkorea)/, /^(?:中国|中國|china|chinese)/, /^(?:加拿大|canad)/, /^(?:新加坡|singapore)/,
-  /^(?:法国|法國|france|french)/, /^(?:德国|德國|german)/, /^(?:印度(?!尼)|india)/, /^(?:澳大利亚|澳大利亞|澳洲|australia)/, /^(?:肯尼亚|肯亞|kenya)/,
-  /^(?:欧盟|歐盟|欧洲|歐洲|eu)/,
+  /^(?:英国|英國|(?:uk|unitedkingdom|british|britain)$)/, /^(?:美国|美國|(?:us|usa|unitedstates|american?)$)/, /^(?:日本|(?:japan|japanese)$)/,
+  /^(?:韩国|韓國|南韩|南韓|(?:korea|korean|southkorea|southkorean|republicofkorea)$)/, /^(?:中国|中國|(?:china|chinese)$)/, /^(?:加拿大|(?:canada|canadian)$)/,
+  /^(?:新加坡|singapore$)/, /^(?:法国|法國|(?:france|french)$)/, /^(?:德国|德國|(?:germany|german)$)/, /^(?:印度(?!尼)|(?:india|indian)$)/,
+  /^(?:澳大利亚|澳大利亞|澳洲|(?:australia|australian)$)/, /^(?:肯尼亚|肯亞|kenya$)/, /^(?:欧盟|歐盟|欧洲|歐洲|(?:eu|european|europeanunion)$)/,
 ];
 
-function differentCountries(a: string, b: string): boolean {
-  const [ca, cb] = [a, b].map((name) => SUBJECT_COUNTRIES.findIndex((country) => country.test(name)));
-  return ca !== -1 && cb !== -1 && ca !== cb;
+/** Whether `to` holds a distinctive (>= 8 letters) part of `from`, unless what stands before it names another country in each. */
+function sharesInstitution(from: string, to: string): boolean {
+  return (from.match(/[a-z]{8,}/g) ?? []).some((stem) => {
+    if (!to.includes(stem)) return false;
+    const [a, b] = [from, to].map((name) => SUBJECT_COUNTRIES.findIndex((country) => country.test(name.slice(0, name.indexOf(stem)))));
+    return a === -1 || b === -1 || a === b;
+  });
 }
 
 function subjectsCompatible(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
@@ -670,8 +674,7 @@ function subjectsCompatible(a: ReadonlySet<string>, b: ReadonlySet<string>): boo
       if (short.length >= 6 && long.startsWith(short)) return true;
       // Bilingual alias sharing a distinctive >= 8-char ASCII institution/org stem (e.g. "英国aisecurityinstitute" vs "ukaisecurityinstitute").
       // Either side may hold the other's stem, so arrival order does not matter; two countries' institutes of one name stay apart.
-      const sharesStem = (from: string, to: string) => (from.match(/[a-z]{8,}/g) ?? []).some((stem) => to.includes(stem));
-      if ((sharesStem(nx, ny) || sharesStem(ny, nx)) && !differentCountries(nx, ny)) return true;
+      if (sharesInstitution(nx, ny) || sharesInstitution(ny, nx)) return true;
     }
   }
   return false;

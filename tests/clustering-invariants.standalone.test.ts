@@ -911,6 +911,10 @@ test("subjectsCompatible is symmetric for equal-length and longer CJK-prefixed b
     assert.equal(hardConflictCheck(x, y).level, "DIFF_OCC");
     assert.equal(hardConflictCheck(y, x).level, "DIFF_OCC");
   }
+  // A name that only begins like a country's is not that country's.
+  const [indiana, indianaZh] = [institute("in-en", "Indiana University"), institute("in-zh", "美国 Indiana University")];
+  assert.equal(hardConflictCheck(indiana!, indianaZh!).level, null);
+  assert.equal(hardConflictCheck(indianaZh!, indiana!).level, null);
 
   const distinctA = extractSignature(makeItem({
     id: "dist-a",

@@ -7,8 +7,10 @@
 // waits for the card of its event or its fact. A digest naming one event only goes under that event's card
 // of the day, as home folds it under the event's row: once the event has its card that day the digest is not
 // sent on its own; arriving first, it is sent and never takes the event's card, so the event's own news still
-// gets one. Old, backfilled or silenced items are never pushed.
-import { beijingDate } from "@aihot/contracts/time";
+// gets one. A report that reached us days after it was posted also goes under a card its event was sent since
+// then, so catching up after an outage does not announce yesterday's launch again.
+// Old, backfilled or silenced items are never pushed.
+import { addDays, beijingDate } from "@aihot/contracts/time";
 import { sql } from "../db.ts";
 import { sha256 } from "../lib/ids.ts";
 import { isIndependentSelectedSource } from "../publication/rules.ts";
@@ -46,13 +48,17 @@ export async function pushSelected(articleId: string, now = new Date()): Promise
   const own = isIndependentSelectedSource(r.source_id);
   const byEvent = r.story_id !== null && !own;
   const hosted = !byEvent && !own ? r.digest_story : null;
-  const eventKey = (story: number) => `selected:story:${story}:${beijingDate(r.timeline_at)}`;
+  const day = beijingDate(r.timeline_at);
+  const eventKey = (story: number, on = day) => `selected:story:${story}:${on}`;
   const dedupeKey = byEvent ? eventKey(r.story_id!) : r.fact_id && !own ? `selected:fact:${r.fact_id}` : `selected:article:${articleId}`;
   // A merge moves the facts into the surviving event, not the deliveries: the card an event merged into
   // this one sent that day is this event's card of the day.
-  const eventCards = async (story: number) =>
-    [eventKey(story), ...(await sql<{ id: number }[]>`SELECT id FROM stories WHERE merged_into = ${story}`).map((s) => eventKey(s.id))];
-  const heldBy = byEvent ? (await eventCards(r.story_id!)).slice(1) : hosted !== null ? await eventCards(hosted) : [];
+  const story = byEvent ? r.story_id : hosted;
+  const stories = story === null ? [] : [story, ...(await sql<{ id: number }[]>`SELECT id FROM stories WHERE merged_into = ${story}`).map((s) => s.id)];
+  const heldBy = stories.map((id) => eventKey(id)).filter((key) => key !== dedupeKey);
+  // The days from the one it was posted on until it reached us: a card the event was sent on one of them told this news.
+  const toldBy: string[] = [];
+  for (let on = beijingDate(r.posted_at ?? r.timeline_at); on < day; on = addDays(on, 1)) toldBy.push(...stories.map((id) => eventKey(id, on)));
   // Across days the fact still gets one card: reports grouped into this fact after one of them was sent
   // (under an earlier fact, or on an earlier day) still count as sent, and a sibling among the current
   // members that was sent, may have been, or failed and may still be sent by hand stops the push. The
@@ -62,6 +68,6 @@ export async function pushSelected(articleId: string, now = new Date()): Promise
         SELECT fa.article_id, a.source_id FROM fact_articles fa JOIN articles a ON a.id = fa.article_id
         WHERE fa.fact_id = ${r.fact_id} AND fa.article_id <> ${articleId}`).filter((x) => !isIndependentSelectedSource(x.source_id)).map((x) => x.article_id)
     : [];
-  const targets = await deliverContent({ subjectKind: "selected", subjectId: articleId, dedupeKey, heldBy, contentAt: r.discovered_at, card: content.card, dingtalk: content.dingtalk, siblings });
+  const targets = await deliverContent({ subjectKind: "selected", subjectId: articleId, dedupeKey, heldBy, toldBy, contentAt: r.discovered_at, card: content.card, dingtalk: content.dingtalk, siblings });
   return { status: targets.some((t) => t.status === "sent") ? "pushed" : "skipped", targets, reason: targets.length ? undefined : "no new target" };
 }

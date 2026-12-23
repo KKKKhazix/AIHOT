@@ -368,6 +368,52 @@ test("a digest naming one event goes under that event's card of the day, and nev
   assert.deepEqual(await cardsOf(nextDay), [TARGET], "the event's card of one day does not hold the next day's");
 });
 
+// Failure cases: a launch post an outage held back arrives a day later, or two, and the groups are told of
+// yesterday's launch again, also by a digest of it, under an event merged away since, or when the card went out on a
+// day in between; a late post of an event never told, or whose card failed, is lost; a page that states only a date,
+// or a partner article placed today (found days ago or first stored now), waits behind an earlier card.
+test("a post that arrives days late goes under the card its event has had since it was posted", async () => {
+  const posted = async (id: string, at: Date, time = at.toISOString()) => {
+    await sql`UPDATE articles SET published_at = ${at}, publication_time = ${time} WHERE id = ${id}`;
+    await sql`UPDATE publications SET published_at = ${at} WHERE article_id = ${id}`;
+    return id;
+  };
+  const story = await event(), untold = await event(), merged = await event(), survivor = await event(), between = await event(), failed = await event();
+  const launch = await reportOf(story, EVENING), before = await reportOf(merged, EVENING);
+  await pushSelected(launch.id);
+  await pushSelected(before.id);
+  await pushSelected((await reportOf(between, MORNING)).id);
+  const lost = await reportOf(failed, EVENING);
+  answer = async () => Response.json({ code: 99 });
+  try { await pushSelected(lost.id); } finally { answer = async () => Response.json({ code: 0 }); }
+
+  const nextDay = await posted((await reportOf(story, MORNING)).id, LATER);
+  const twoDays = await posted((await reportOf(between, DAY_AFTER)).id, LATER);
+  const digest = await posted(await digestOf([launch.fact], MORNING), LATER);
+  const news = await posted((await reportOf(untold, MORNING)).id, LATER);
+  const retold = await posted((await reportOf(failed, MORNING)).id, LATER);
+  const dated = await posted((await reportOf(story, MORNING)).id, beijingMidnight(beijingDate(LATER)), beijingDate(LATER));
+  for (const id of [nextDay, twoDays, digest, news, retold]) await pushSelected(id);
+  assert.deepEqual([await cardsOf(nextDay), await cardsOf(twoDays), await cardsOf(digest)], [[], [], []], "the event had its card since they were posted");
+  assert.deepEqual([await cardsOf(news), await cardsOf(retold)], [[TARGET], [TARGET]], "late, but the groups were never told, or that card failed");
+  await pushSelected(dated);
+  assert.deepEqual(await cardsOf(dated), [TARGET], "a date alone does not say which Beijing day it was");
+
+  await sql`UPDATE facts SET story_id = ${survivor} WHERE story_id = ${merged}`;
+  await sql`UPDATE stories SET merged_into = ${survivor} WHERE id = ${merged}`;
+  const afterMerge = await posted((await reportOf(survivor, MORNING)).id, LATER);
+  await pushSelected(afterMerge);
+  assert.deepEqual(await cardsOf(afterMerge), [], "the card of an event merged into this one counts for those days too");
+
+  const known = await posted((await reportOf(story, DAY_AFTER)).id, LATER);
+  await sql`UPDATE publications SET discovered_at = ${MORNING} WHERE article_id = ${known}`;
+  const stored = await posted((await reportOf(between, DAY_AFTER)).id, LATER);
+  await sql`INSERT INTO article_discoveries (article_id, source_id, via) VALUES (${stored}, ${TARGET}, 'selection')`;
+  await pushSelected(known);
+  await pushSelected(stored);
+  assert.deepEqual([await cardsOf(known), await cardsOf(stored)], [[TARGET], [TARGET]], "placed as today's news, it is not yesterday's");
+});
+
 test("enabling a group excludes earlier content and includes content arriving at its activation time", async () => {
   const enabledAt = new Date(Date.now() - 60_000);
   const before = requests.length;

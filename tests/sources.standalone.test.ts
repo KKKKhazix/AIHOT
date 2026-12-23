@@ -344,6 +344,16 @@ test("a source that declares its feed summary the body keeps a short one, in RSS
   assert.ok(alternate.candidates.every((c) => c.bodyStatus === "pending"), "an explicit body alternate also replaces long commit summaries");
 });
 
+test("a page built to hide markup or stall the cleaner is cleaned quickly and safely", () => {
+  // What a browser reads as inert text must not come out as live markup.
+  assert.equal(sanitizeBody('<p>a<![CDATA[><noscript>]]><img src="https://example.org/x.png"></noscript></p>'), "<p>a</p>");
+  assert.equal(sanitizeBody('<div><option><noscript></div><img src="https://example.org/x.png"></noscript></option></div><p>b</p>'), "<p>b</p>");
+  // Extreme nesting once held the process for most of a minute; the article before it stays.
+  const started = performance.now();
+  assert.match(sanitizeBody(`<p>Before.</p>${"<div>".repeat(60_000)}x`), /^<p>Before\.<\/p>/);
+  assert.ok(performance.now() - started < 5_000);
+});
+
 test("hidden page parts are dropped whole, and a news page's closing blocks are trimmed", () => {
   // microsoft.ai posts carry <template> blocks of base64 that became 330,000 characters of "body".
   const html = sanitizeBody(

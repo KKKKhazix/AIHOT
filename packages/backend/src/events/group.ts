@@ -627,7 +627,6 @@ async function decide(
     bodyHead: a.body_text ? safeSliceCodePoints(a.body_text, 300) : null,
     url: a.url,
     sourceId: a.source_id,
-    sourceName: a.source_name,
     firstParty: a.first_party,
     scope: composite ? "composite" : an.output?.scope ?? "unknown",
     subjects: an.subjects ?? null,

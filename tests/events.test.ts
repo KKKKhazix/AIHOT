@@ -1260,6 +1260,26 @@ test("GRAY_FACT LLM-approved DIFF_OCC (teaser vs launch) still merges into same-
   }
 });
 
+test("an account name that states its owner's product team sets neither their post nor the launch it joins apart", async () => {
+  hold = gate();
+  hold.open();
+  const employee = `test-events-employee-${T}`;
+  await sql`INSERT INTO sources (id, name, kind, tier, participation_mode, next_fetch_at)
+            VALUES (${employee}, 'X：测试员（OpenAI，Codex） (@tester)', 'x_search', 'T2', 'editorial', '2100-01-01')`;
+  const details = "OpenAI 正式发布 GPT-9.1，主打更快的推理和更长的上下文，定价与上一代持平，今日起向付费用户开放。";
+  const asked = provider.hits();
+  const launch = await groupArticle(await report("team-launch", "OpenAI 发布旗舰模型 GPT-9.1，推理速度提升一倍", details));
+  const theirs = await groupArticle(await report("team-employee", "OpenAI 发布旗舰模型 GPT-9.1，推理速度翻倍", details, new Date(), employee));
+  assert.deepEqual([theirs.verdict, theirs.factId], ["same-fact", launch.factId]);
+
+  // The launch's members are read back from the database, sources included, before the next report arrives. That report is
+  // similar enough to join, though not enough (0.886) for the model to be asked about one that seems to be other news.
+  activeEditorialIndex.clear();
+  const next = await groupArticle(await report("team-next", "OpenAI 发布旗舰模型 GPT-9.1，付费用户今日可用", details.replace("定价与上一代持平，", "")));
+  assert.deepEqual([next.verdict, next.factId], ["same-fact", launch.factId]);
+  assert.equal(provider.hits(), asked, "no report of the launch needs the model to join it");
+});
+
 test("DB reloadDirty reset adding a conflicting version to a targeted fact is caught under commit lock", async () => {
   hold = gate();
   hold.open();

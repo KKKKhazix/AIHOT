@@ -122,7 +122,6 @@ interface IndexDbRow {
   summary_zh: string | null;
   url: string;
   source_id: string;
-  source_name: string;
   first_party: boolean;
   published_at: Date | null;
   discovered_at: Date;
@@ -341,7 +340,7 @@ export class ActiveEditorialIndex {
         sql<IndexDbRow[]>`
           SELECT fa.article_id, fa.fact_id, f.story_id, f.title AS fact_title,
                  a.title, coalesce(p.title, an.title_zh) AS title_zh, coalesce(p.summary, an.summary_zh) AS summary_zh,
-                 a.url, a.source_id, s.name AS source_name, (s.tier = 'T1') AS first_party,
+                 a.url, a.source_id, (s.tier = 'T1') AS first_party,
                  a.published_at, a.discovered_at, a.publication_time, a.x_post,
                  an.output->>'scope' AS scope, an.subjects, an.output->'fact' AS fact_frame,
                  coalesce(p.selected, false) AS selected,
@@ -432,7 +431,7 @@ export class ActiveEditorialIndex {
       const rows = await sql<IndexDbRow[]>`
         SELECT fa.article_id, fa.fact_id, f.story_id, f.title AS fact_title,
                a.title, coalesce(p.title, an.title_zh) AS title_zh, coalesce(p.summary, an.summary_zh) AS summary_zh,
-               a.url, a.source_id, s.name AS source_name, (s.tier = 'T1') AS first_party,
+               a.url, a.source_id, (s.tier = 'T1') AS first_party,
                a.published_at, a.discovered_at, a.publication_time, a.x_post,
                an.output->>'scope' AS scope, an.subjects, an.output->'fact' AS fact_frame,
                coalesce(p.selected, false) AS selected,
@@ -674,7 +673,6 @@ export class ActiveEditorialIndex {
       summaryZh: row.summary_zh,
       url: row.url,
       sourceId: row.source_id,
-      sourceName: row.source_name,
       firstParty: row.first_party,
       scope: row.scope,
       subjects: row.subjects,

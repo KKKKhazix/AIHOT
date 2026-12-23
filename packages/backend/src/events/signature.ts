@@ -12,7 +12,6 @@ export interface SignatureInput {
   bodyHead?: string | null;
   url?: string | null;
   sourceId?: string | null;
-  sourceName?: string | null;
   firstParty?: boolean;
   scope?: string | null;
   subjects?: readonly string[] | null;
@@ -429,8 +428,10 @@ export function extractSignature(item: SignatureInput, pack: IndustryGroupingPac
   const ffPair = `${item.factFrame?.subject ?? ""} ${item.factFrame?.object ?? ""}`.trim();
   const primarySubjects = extractPrimarySubjects(item, titleNoUrl, pack);
 
+  // What the report says, never who posts it: an employee's account name states their team ("Anthropic，Claude Code"),
+  // and reading it as the post's subject set every report of a launch apart from the one that employee posted.
   const surfaces = new Set<string>();
-  const surfaceText = `${titleNoUrl} ${objStr} ${item.sourceName ?? ""}`;
+  const surfaceText = `${titleNoUrl} ${objStr}`;
   for (const rawRe of pack.hostSurfaces) {
     const flags = rawRe.flags.includes("g") ? rawRe.flags : `${rawRe.flags}g`;
     const re = new RegExp(rawRe.source, flags);

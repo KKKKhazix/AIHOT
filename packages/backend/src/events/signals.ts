@@ -533,7 +533,6 @@ async function runGroupSignal(articleId: string, opts: SignalOptions): Promise<G
       bodyHead,
       url: a.url,
       sourceId: a.source_id,
-      sourceName: a.source_name,
       firstParty: a.first_party,
       publishedAt: a.published_at,
       discoveredAt: a.discovered_at,
@@ -737,7 +736,6 @@ async function ensureWaitingRingHydrated(): Promise<void> {
       id: string;
       revision: number;
       source_id: string;
-      source_name: string;
       first_party: boolean;
       title: string;
       body_text: string | null;
@@ -747,7 +745,7 @@ async function ensureWaitingRingHydrated(): Promise<void> {
       publication_time: string | null;
       x_post: SignalArticleRow["x_post"];
     }[]>`
-      SELECT a.id, a.revision, a.source_id, s.name AS source_name, (s.tier = 'T1') AS first_party,
+      SELECT a.id, a.revision, a.source_id, (s.tier = 'T1') AS first_party,
              a.title, left(a.body_text, 400) AS body_text, a.url, a.published_at, a.discovered_at,
              a.publication_time, a.x_post
       FROM articles a
@@ -811,7 +809,6 @@ async function ensureWaitingRingHydrated(): Promise<void> {
         bodyHead,
         url: r.url,
         sourceId: r.source_id,
-        sourceName: r.source_name,
         firstParty: r.first_party,
         publishedAt: r.published_at,
         discoveredAt: r.discovered_at,

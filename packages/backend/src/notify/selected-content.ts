@@ -28,6 +28,11 @@ interface Row {
   timeline_at: Date;
   published_at: Date | null;
   discovered_at: Date;
+  /**
+   * When the original went out, for a report that simply reached us. Null when it states only a date (which
+   * does not say the Beijing day), and for an article placed by hand as today's news (a partner article).
+   */
+  posted_at: Date | null;
   backfill: boolean;
   fact_id: number | null;
   /** The event its fact belongs to now (facts.story_id), for one card per event a day. */
@@ -88,9 +93,11 @@ export async function selectedContent(articleId: string, now = new Date()): Prom
   const [r] = await sql<Row[]>`
     SELECT p.article_id, p.selected, p.visibility, p.title, p.summary, p.reason, p.category, p.source_id, s.name AS source_name, s.tier AS source_tier, p.url,
            p.timeline_at, p.published_at, p.discovered_at, p.backfill, p.fact_id, f.story_id,
+           CASE WHEN p.published_at = a.published_at AND length(a.publication_time) > 10 AND p.timeline_at = p.discovered_at
+             AND NOT EXISTS (SELECT 1 FROM article_discoveries d WHERE d.article_id = p.article_id AND d.via = 'selection') THEN p.published_at END AS posted_at,
            CASE WHEN ${compositeCondition()} THEN ${digestStory(sql`p.article_id`)} END AS digest_story,
            coalesce((o.fields->>'silent')::boolean, false) AS silent
-    FROM publications p JOIN sources s ON s.id = p.source_id LEFT JOIN facts f ON f.id = p.fact_id
+    FROM publications p JOIN articles a ON a.id = p.article_id JOIN sources s ON s.id = p.source_id LEFT JOIN facts f ON f.id = p.fact_id
       LEFT JOIN editorial_overrides o ON o.article_id = p.article_id
     WHERE p.article_id = ${articleId}`;
   if (!r || !r.selected || r.visibility !== "public") return { status: "skipped", reason: "not public selected" };

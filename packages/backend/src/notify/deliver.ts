@@ -20,6 +20,8 @@ export interface DeliveryRequest {
   dedupeKey: string;
   /** Other identities that stand for this one (an event's merged events that day): a target holding a delivery under one of them is not sent this one. */
   heldBy?: string[];
+  /** The same on earlier days: only a card that reached the target, or may have, still counts; one that failed told it nothing. */
+  toldBy?: string[];
   /** When the underlying content appeared; older than a target's enabled_at means skip. */
   contentAt: Date;
   card: unknown;
@@ -104,8 +106,9 @@ export async function deliverContent(req: DeliveryRequest): Promise<Array<{ targ
             OR (subject_id = ANY(${siblings}::text[]) AND status IN ('pending', 'sent', 'unknown', 'sending', 'failed'))) LIMIT 1`;
         if (told) return null;
       }
-      if (req.heldBy?.length) {
-        const [held] = await tx`SELECT 1 FROM deliveries WHERE target_key = ${t.key} AND dedupe_key = ANY(${req.heldBy}::text[]) LIMIT 1`;
+      if (req.heldBy?.length || req.toldBy?.length) {
+        const [held] = await tx`SELECT 1 FROM deliveries WHERE target_key = ${t.key} AND (dedupe_key = ANY(${req.heldBy ?? []}::text[])
+          OR (dedupe_key = ANY(${req.toldBy ?? []}::text[]) AND status IN ('pending', 'sent', 'unknown', 'sending'))) LIMIT 1`;
         if (held) return null;
       }
       const [row] = await tx<{ id: number }[]>`

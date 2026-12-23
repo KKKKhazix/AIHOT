@@ -91,8 +91,10 @@ export function sidebar(locale: Locale): Section[] {
     const title = chinese(m.sidebar.section);
     const sectionKey = m.sidebar.sectionKey ?? title;
     const section = sections.find((s) => s.key === sectionKey || (s.title && chinese(s.title) === title));
-    if (section) section.items.push(...items);
-    else sections.push({ key: sectionKey, title: m.sidebar.section, items });
+    if (section) {
+      const at = section.items.findIndex((i) => i.to === m.sidebar!.before);
+      section.items.splice(at < 0 ? section.items.length : at, 0, ...items);
+    } else sections.push({ key: sectionKey, title: m.sidebar.section, items });
   }
   return [...sections, { ...more, items: shown(more.items) }];
 }

@@ -82,4 +82,10 @@ export interface Collection<Local, Part> {
   /** How many there are, for the account panel: "23 条收藏". */
   count: (value: Local) => number;
   unit: string;
+  /**
+   * For a collection that keeps, with its data, the account the data belongs to: called as a page starts, after each
+   * sync and when another page signs a reader in or out, to set that right where a page that did not know the
+   * collection did it (it writes no owner, and clears only what it knew of).
+   */
+  settle?: () => void;
 }

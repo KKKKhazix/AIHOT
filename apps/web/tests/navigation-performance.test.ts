@@ -467,7 +467,8 @@ test('deep reading returns to its anchor, including folded dates',async()=>{
   try{
     await visit(page,origin+'/?tag=long-reading');
     await expect(page.locator('[data-card-key]')).toHaveCount(180);
-    await page.getByRole('button',{name:'收起10月4日',exact:true}).click();
+    // A day of another year carries its year (monthDay), so from 2027 on this fixture's day reads 2026年10月4日.
+    await page.getByRole('button',{name:/^收起(?:2026年)?10月4日$/}).click();
     await expect(page.locator('[data-card-key]')).toHaveCount(120);
     await page.getByRole('link',{name:'长列表文章 160',exact:true}).scrollIntoViewIfNeeded();
     const readingCard = () => page.evaluate(() => {
@@ -481,6 +482,6 @@ test('deep reading returns to its anchor, including folded dates',async()=>{
     await page.goBack();
     await expect(page.locator('[data-card-key]')).toHaveCount(120);
     await expect.poll(readingCard).toBe(before);
-    await expect(page.getByRole('button',{name:'展开10月4日',exact:true})).toBeVisible();
+    await expect(page.getByRole('button',{name:/^展开(?:2026年)?10月4日$/})).toBeVisible();
   }finally{await context.close();}
 });

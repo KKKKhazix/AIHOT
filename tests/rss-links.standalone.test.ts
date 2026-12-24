@@ -19,6 +19,10 @@ const pages: Record<string, string> = {
   "/missing": feed(entry("") + entry('<link rel="alternate"/>')),
   "/dates": feed(entry('<link href="undated"/>') + entry('<link href="published"/><published>2020-02-15T00:00:00Z</published>') + entry('<link href="invalid"/><published>unknown</published>')),
   "/rss/feed.xml": `<rss version="2.0"><channel><title>Blog</title><item><title>Release notes</title><link>/blog/zh/posts/release/</link></item><item><title>Elsewhere</title><link>https://publisher.example/post</link></item></channel></rss>`,
+  "/bad-links": feed(["http://", "https://[bad", "http://e.com:99999/"].map((href) => entry(`<link href="${href}"/>`)).join("")
+    + entry('<link href="article-1"/>', ' xml:base="http://"') + entry('<link xml:base="https://[bad" href="article-1"/>') + entry('<link href="article-2"/>')),
+  "/bad-feed-base": feed(entry('<link href="https://publisher.example/article-1"/>') + entry('<link href="article-2"/>'), ' xml:base="http://"'),
+  "/only-bad": feed(entry('<link href="http://"/>')),
   "/fragments": feed(entry('<link href="notes#first"/>') + entry('<link href="notes#second"/>'), ' xml:base="https://publisher.example/"'),
 };
 const server = http.createServer((req, res) => {
@@ -66,6 +70,15 @@ test("absolute alternate links and the first-link fallback keep working", async 
   assert.equal((await read("/absolute"))[0]!.url, "https://publisher.example/article-1");
   assert.equal((await read("/fallback"))[0]!.url, root + "/article-1");
   assert.deepEqual(await read("/missing"), []);
+});
+
+test("an Atom entry whose link cannot be read is skipped, the others are kept", async () => {
+  assert.deepEqual((await read("/bad-links")).map((item) => item.url), [root + "/article-2"]);
+  assert.deepEqual((await read("/bad-feed-base")).map((item) => item.url), ["https://publisher.example/article-1"]);
+});
+
+test("an Atom feed with no readable link at all is a failed read, not a quiet source", async () => {
+  await assert.rejects(read("/only-bad"), /no Atom entry has a readable link/);
 });
 
 test("resolved Atom article URLs keep their fragments, which sources of page sections use as identity", async () => {

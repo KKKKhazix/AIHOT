@@ -71,14 +71,15 @@ function parseDate(v: string): Date | null {
   return Number.isFinite(t2) ? new Date(t2) : null;
 }
 
-function atomLink(links: unknown, base: string): string {
+/** The entry's address: "" when it has no link, null when its link cannot be read. */
+function atomLink(links: unknown, base: string | undefined): string | null {
   const list = arr(links as Record<string, string> | Array<Record<string, string>>);
   const alt = list.find((l) => typeof l === "object" && (!l["@rel"] || l["@rel"] === "alternate"));
   const link = alt ?? list[0];
   const href = typeof link === "string" ? link : link?.["@href"];
   if (!href) return "";
-  const linkBase = typeof link === "object" ? new URL(link["@xml:base"] ?? "", base).toString() : base;
-  return new URL(href, linkBase).toString();
+  const linkBase = typeof link === "object" ? URL.parse(link["@xml:base"] ?? "", base)?.toString() : base;
+  return URL.parse(href, linkBase)?.toString() ?? null;
 }
 
 function imagesFrom(html: string, base: string): Array<{ kind: "image"; url: string }> {
@@ -239,10 +240,13 @@ export async function fetchRss(source: SourceRow, opts: { force?: boolean } = {}
   const feed = doc.feed;
   if (feed) {
     // XML Base is inherited; redirects determine the document's base, not the configured URL.
-    const feedBase = new URL(feed["@xml:base"] ?? "", res.url).toString();
+    // Under a base that cannot be read, only absolute links have an address.
+    const feedBase = URL.parse(feed["@xml:base"] ?? "", res.url)?.toString();
+    let unreadable = 0;
     for (const e of arr(feed.entry)) {
-      const entryBase = new URL(e["@xml:base"] ?? "", feedBase).toString();
+      const entryBase = URL.parse(e["@xml:base"] ?? "", feedBase)?.toString();
       const entryUrl = atomLink(e.link, entryBase);
+      if (entryUrl === null) unreadable++;
       const title = collapseWhitespace(atomPlainText(e.title) ?? stripTags(text(e.title)));
       if (!entryUrl || !title) continue;
       const summary = text(e.summary) ? atomPlainText(e.summary) ?? stripTags(text(e.summary)) : null;
@@ -266,6 +270,8 @@ export async function fetchRss(source: SourceRow, opts: { force?: boolean } = {}
         raw: { id: text(e.id) || null },
       });
     }
+    // Skipping every entry would record a broken feed as a quiet one.
+    if (unreadable && !out.length) throw new FetchError("no Atom entry has a readable link");
     return { candidates: out, validator, notModified: false };
   }
   throw new FetchError("not an RSS/Atom document");

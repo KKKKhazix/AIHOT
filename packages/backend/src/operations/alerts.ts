@@ -12,15 +12,17 @@
 // A finding with agentOnly is still now or today, but it only wakes the agent: nothing is sent when it
 // opens, nothing is sent when it clears, and it stays off the 09:00 digest.
 // With an agent taking the alerts (notify/agent.ts), a now or today problem that is not the owner's own
-// (Finding.owner) is handed to the agent instead. The owner hears of it when the same problem is handed over
-// a third time in a day, or when it is still open HANDED_MS after the handoff, with the reminders above but no
-// recovery: ending it was the agent's work, not the owner's. An incident the agent holds (holdAlert: judged not a
-// fault, waiting for the owner's answer to its card, or for a booked recheck) is neither told nor repeated before
-// the hold ends; the hub's receipts do not come back here, so the agent places the hold itself, and what the owner
-// is then told does not say whether the agent is still on it. The agent is not woken for what is the owner's alone
-// (owner "only" or "private"). While the channel to the agent fails, the owner hears everything again, recoveries
-// included.
-// The shared hub owns serial execution and retry; accepted events are never dispatched again here.
+// (Finding.owner) is handed to the agent instead, and once more if it is still open HANDED_MS later and the owner
+// was not told of it meanwhile: the first round has long ended by then. The owner hears of it when the same problem
+// comes back for a third time in a day, or when it is still open AGAIN_MS after the second handoff, with the
+// reminders above but no recovery: ending it was the agent's work, not the owner's. An incident the agent holds
+// (holdAlert: judged not a fault, waiting for the owner's answer to its card, or for a booked recheck) is not handed
+// over again (unless that was already on its way), told or repeated before the hold ends; the hub's receipts do not
+// come back here, so the agent places the hold itself, and what the owner is then told does not say whether the
+// agent is still on it. The agent is not woken for what is the owner's alone (owner "only" or "private"). While the
+// channel to the agent fails, the owner hears everything again, recoveries included.
+// The shared hub owns serial execution and retry; an accepted event is never dispatched again here (an incident
+// handed over once more is an event of its own).
 // Delivery goes through sendAlert (alert webhook or ops chat, internal-chat fallback; off unless FEISHU_INTERNAL_ENABLED).
 import { collectionEnabled, modelCallsEnabled } from "../config.ts";
 import { randomUUID } from "node:crypto";
@@ -45,10 +47,12 @@ import { SOURCE_PROBLEMS, sourceHealth } from "../sources/health.ts";
 
 const REPEAT_MS: Record<Exclude<Level, "later">, number> = { now: 3600_000, today: 24 * 3600_000 };
 /**
- * How long the agent has a problem before the owner hears of it too: readers affected now, the first hourly
+ * How long the agent has a problem before it is handed over once more: readers affected now, the first hourly
  * reminder; otherwise time to ship a fix and retry it once (10-19..10-21 the agent closed its alerts within 25 minutes).
  */
 const HANDED_MS: Record<Exclude<Level, "later">, number> = { now: 3600_000, today: 3 * 3600_000 };
+/** How long it has one handed over once more. On 12-25, of its last 120 rounds 95% began within 14 minutes and the longest took 25. */
+const AGAIN_MS = 3600_000;
 /** The handoff that tells the owner a problem keeps coming back, counted over a day; told at most once a day. */
 const RETURNS = 3;
 const DAY_MS = 86_400_000;
@@ -626,6 +630,8 @@ interface AlertEntry {
   privateOwner?: true;
   privateNotice?: PrivateNotice;
   handedAt?: string;
+  /** When the hub took it once more, for not being ended in time (once per incident); null while it is yet to. */
+  againAt?: string | null;
   /** The owner was last told of it as the agent's to end. */
   agentHas?: boolean;
 }
@@ -749,6 +755,12 @@ export async function checkAlerts(now = Date.now()) {
   const handing = agentConfigured() && !all.some((f) => f.key === "webhook.transport");
   const returns = await returnsTold(now);
   const holds = await savedHolds();
+  // A problem that comes back can carry the `since` it had (the last article's time): a hold placed before this one
+  // was handed over is on the one before.
+  const holdOn = (key: string, open?: AlertEntry) => {
+    const last = holds[key];
+    return last && open?.handedAt && last.since === open.since && last.at >= open.handedAt ? last : undefined;
+  };
   const sent: string[] = [];
   async function tellPrivate(key: string, entry: AlertEntry, message: ReturnType<typeof formatAlert>, recovery = false) {
     const notice = entry.privateNotice ?? { ...message, id: `alert-private-${randomUUID()}`, recovery };
@@ -786,11 +798,13 @@ export async function checkAlerts(now = Date.now()) {
         continue;
       }
     }
-    const hold = open && holds[f.key]?.since === open.since ? holds[f.key] : undefined;
+    const hold = holdOn(f.key, open);
     const held = handing && !f.owner && !!hold && now < Date.parse(hold.until);
     if (handing && !f.owner && !open?.sentAt) {
       const handedAt = open?.handedAt ?? new Date(now).toISOString();
-      if (held || now - Date.parse(handedAt) < HANDED_MS[f.level]) {
+      const againAt = open?.againAt;
+      const late = !held && (againAt ? now - Date.parse(againAt) >= AGAIN_MS : now - Date.parse(handedAt) >= HANDED_MS[f.level]);
+      if (!late || !againAt) {
         // Before this round's handoff is published, the earlier ones of the day are counted.
         const earlier = open || returns[f.key] ? 0 : await handoffs(f.key, new Date(now - DAY_MS));
         if (earlier >= RETURNS - 1) {
@@ -799,7 +813,7 @@ export async function checkAlerts(now = Date.now()) {
           returns[f.key] = new Date(now).toISOString();
           sent.push(`${f.key}:repeated`);
         }
-        state[f.key] = { title: f.title, since: open?.since ?? (f.since ?? new Date(now)).toISOString(), handedAt };
+        state[f.key] = { title: f.title, since: open?.since ?? (f.since ?? new Date(now)).toISOString(), handedAt, againAt: late ? null : againAt };
         continue;
       }
     }
@@ -815,13 +829,13 @@ export async function checkAlerts(now = Date.now()) {
         state[f.key] = entry;
         await saveAlertEntry(f.key, entry);
       }
-      woken = await wakeAgent({ ...f, since }, now);
+      woken = await wakeAgent({ ...f, since: open?.handedAt ? new Date(open.handedAt) : since }, now);
     }
     // A problem the agent has had and not closed: the owner learns it is the agent's, and for how long.
     const agentHas = handing && !f.owner && !!open?.handedAt;
     const shown = agentHas
-      ? { ...f, heals: `AI 接手 ${duration(now - Date.parse(open.handedAt!))}还没修好${hold ? `；它 ${beijingStamp(hold.at)} 说：${hold.reason}` : "，也没说卡在哪"}`,
-          action: "有 AI 发来的卡片没回，就先回卡片；没有的话它可能已经停下，让 AI 接着处理这条。修好后不再另发通知" }
+      ? { ...f, heals: `AI 接手 ${duration(now - Date.parse(open.handedAt!))}${open.againAt ? "，派了两次" : ""}还没修好${hold ? `；它 ${beijingStamp(hold.at)} 说：${hold.reason}` : "，也没说卡在哪"}`,
+          action: "有 AI 发来的卡片没回，就先回卡片；没有就把这条发给 AI 接着查。修好后不再另发通知" }
       : woken
         ? { ...f, action: "已自动通知 AI 排查处理，修不好或要你拍板时会再找你；恢复后会再发一条通知" }
         : f;
@@ -881,7 +895,16 @@ export async function checkAlerts(now = Date.now()) {
   // Revisit every open incident: a crash between saving the owner's alert and dispatching cannot lose it.
   // Transport receipts retain IDs across uncertain responses, independently from owner reminders.
   for (const f of all) if (f.level !== "later" && f.key !== "webhook.transport" && f.owner !== "only" && f.owner !== "private" && state[f.key]) {
-    await wakeAgent({ ...f, since: new Date(state[f.key]!.since) }, now);
+    const entry = state[f.key]!;
+    // The handoff tells incidents apart where `since` cannot: the hub takes an ID once.
+    const incident = { ...f, since: new Date(entry.handedAt ?? entry.since) };
+    // Once more only after the first, and then held or not: its hour begins when the hub has it, and a timeout may
+    // mean that it has.
+    if (!(await wakeAgent(incident, now)) || entry.againAt !== null) continue;
+    const hold = holdOn(f.key, entry);
+    const left = hold ? `上次留的话（${beijingStamp(hold.at)}）：${hold.reason}` : "没有收到进展";
+    if (await wakeAgent(incident, now, `${beijingStamp(entry.handedAt!)} 派过一次，到点还没好；${left}`))
+      await saveAlertEntry(f.key, { ...entry, againAt: new Date(now).toISOString() });
   }
   await flushAgentEvents();
   return { open: Object.keys(state), sent };

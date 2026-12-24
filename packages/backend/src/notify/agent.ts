@@ -46,10 +46,14 @@ export async function agentTransportFindings(now: number): Promise<Finding[]> {
     detail:`${stuck.length} 项未送达；${[...new Set(stuck.map(r=>r.value.lastError ?? '尚未投递'))].join('、')}`}]:[];
 }
 
-/** How many problems under this key were handed to the agent since then: each incident is one event. */
+/** Ends the ID of the event that hands an incident over once more (operations/alerts.ts). */
+const AGAIN = ":again";
+
+/** How many problems under this key were handed to the agent since then: each incident counts once. */
 export async function handoffs(key: string, since: Date): Promise<number> {
   const [row] = await sql<{n:number}[]>`SELECT count(*)::int AS n FROM settings WHERE key LIKE 'webhook.event.%'
     AND value->'event'->>'subject'=${subject(key)} AND value->'event'->>'type' IN ('alert.now','alert.today')
+    AND value->'event'->>'id' NOT LIKE ${`%${AGAIN}`}
     AND (value->>'queuedAt')::timestamptz>=${since}`;
   return row!.n;
 }
@@ -69,12 +73,15 @@ export async function flushAgentEvents(): Promise<void> {
   for (const row of rows) await deliver(row.key,row.value);
 }
 
-export async function wakeAgent(f: Finding, now = Date.now()): Promise<boolean> {
+/** `again`: the incident is handed over once more, as an event of its own, and this is what the first handoff left. */
+export async function wakeAgent(f: Finding, now = Date.now(), again?: string): Promise<boolean> {
   const identity = f.agentOnly ? f.key : `${f.key}:${f.since!.toISOString()}`;
+  const end = again ? AGAIN : "";
   return publish({
-    id: identity.length <= 200 ? identity : `alert:${hash(identity)}`,
+    id: (identity.length + end.length <= 200 ? identity : `alert:${hash(identity)}`) + end,
     type: f.agentOnly ? f.agentType : f.level === "today" ? "alert.today" : "alert.now",
-    subject: subject(f.key), summary: clip(f.title,200), detail: clip([f.impact,f.detail].filter(Boolean).join("\n"),4000),
+    subject: subject(f.key), summary: clip(again ? `再派一次：${f.title}` : f.title,200),
+    detail: clip([again,f.impact,f.detail].filter(Boolean).join("\n"),4000),
     link: runsLink(),
   }, now);
 }

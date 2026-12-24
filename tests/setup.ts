@@ -3,7 +3,7 @@
 // Secrets are test values set here, never real credentials; paid providers are pointed at local stubs
 // by the tests that need them, and the push valves stay off. npm test gives each database test file its own copy of
 // the database (databases.ts).
-import { createHash } from "node:crypto";
+import { createHash, randomInt } from "node:crypto";
 import http from "node:http";
 import { beijingAt } from "@aihot/contracts/time";
 import { EDITION_TIMES } from "@aihot/site";
@@ -112,8 +112,8 @@ export function gate<T = void>() {
   return { promise, open };
 }
 
-/** A short unique tag for the rows a test creates. */
-export const tag = () => `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+/** A short unique tag for the rows a test creates. Letters only: tags end up in article text, where "2b" reads as an amount (editorial/figures.ts). */
+export const tag = () => Array.from({ length: 13 }, () => String.fromCharCode(97 + randomInt(26))).join("");
 
 /** `seconds` after the site's edition time of a report kind on a Beijing date (EDITION_TIMES), so tests follow the site's schedule. */
 export const editionAt = (kind: keyof typeof EDITION_TIMES, date: string, seconds = 0) => new Date(beijingAt(date, EDITION_TIMES[kind]).getTime() + seconds * 1000);

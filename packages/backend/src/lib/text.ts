@@ -34,9 +34,10 @@ export function truncate(s: string, max: number, ellipsis = "…"): string {
  * starts a quoted value only after an attribute name. A comment ends at its own
  * close (`-->` or `--!>`), so a tag inside it does not cut it short; an unfinished
  * comment, a doctype and `< a>` keep the old first-`>` behavior because they are
- * not element tags here.
+ * not element tags here. `replacement` may depend on the tag it stands for.
  */
-export function stripTagMarkup(html: string, replacement = " "): string {
+export function stripTagMarkup(html: string, replacement: string | ((tag: string) => string) = " "): string {
+  const replace = typeof replacement === "string" ? () => replacement : replacement;
   let out = "";
   let at = 0;
   // Once a comment finds no close, no later one can: the rest of the page is part of what was searched.
@@ -104,10 +105,10 @@ export function stripTagMarkup(html: string, replacement = " "): string {
         }
       }
       // An unfinished quoted tag consumes the rest of the document in the browser tokenizer.
-      if (i === html.length) return out + replacement;
+      if (i === html.length) return out + replace(html.slice(start));
     }
     // Preserve the old result for the empty `<>` construct, which the old regex did not match.
-    out += end === start + 1 ? "<>" : replacement;
+    out += end === start + 1 ? "<>" : replace(html.slice(start, end + 1));
     at = end + 1;
   }
   return out;
@@ -127,13 +128,13 @@ export function stripTags(html: string): string {
   return collapseWhitespace(decodeEntities(stripTagMarkup(html.replace(/<(script|style|noscript)[\s\S]*?<\/\1>/gi, " "))));
 }
 
+const BLOCK_TAG = /^<\/?(?:p|div|li|h[1-6]|blockquote|figcaption|tr|dt|dd|caption|pre|section|article|aside|header|footer|br)\b/i;
+
 /** HTML rendered into newline-separated blocks, every tag a word boundary and entities decoded. */
 export function htmlBlockText(html: string | null | undefined): string {
   if (!html) return "";
-  const withBreaks = html
-    .replace(/<(script|style|noscript)[\s\S]*?<\/\1>/gi, " ")
-    .replace(/<\/?(?:p|div|li|h[1-6]|blockquote|figcaption|tr|dt|dd|caption|pre|section|article|aside|header|footer|br)\b[^>]*>/gi, "\n");
-  return decodeEntities(stripTagMarkup(withBreaks, " "))
+  const visible = html.replace(/<(script|style|noscript)[\s\S]*?<\/\1>/gi, " ");
+  return decodeEntities(stripTagMarkup(visible, (tag) => (BLOCK_TAG.test(tag) ? "\n" : " ")))
     .split(/\n+/)
     .map((line) => collapseWhitespace(line))
     .filter(Boolean)

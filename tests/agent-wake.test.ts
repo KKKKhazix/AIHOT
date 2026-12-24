@@ -57,10 +57,10 @@ test('all immediate, today and agent-only incidents use the strict hub envelope 
  assert.ok(!JSON.stringify(first.body).includes(KEY));
  assert.ok(first.body.id.length<=200);assert.ok(first.body.subject.length<=100);
  assert.match(first.body.subject,/^[A-Za-z0-9#._:/@-]+$/);assert.match(first.body.link,/^https?:\/\/[\x21-\x7e]+$/);
- await checkAlerts(now+61*60_000);assert.equal(hits.length,4);
- found=[];await checkAlerts(now+62*60_000);assert.equal(hits.length,4);
- found=[down];await checkAlerts(now+63*60_000);assert.equal(hits.length,5);
- assert.notEqual(hits[4]!.body.id,first.body.id,'a recovered incident recurring has a new identity');
+ await checkAlerts(now+61*60_000);assert.deepEqual(hits.slice(4).map(h=>h.body.id),[`${first.body.id}:again`],'only what is still open after its hour, once');
+ found=[];await checkAlerts(now+62*60_000);assert.equal(hits.length,5);
+ found=[down];await checkAlerts(now+63*60_000);assert.equal(hits.length,6);
+ assert.ok(!hits.slice(0,5).some(h=>h.body.id===hits[5]!.body.id),'a recovered incident recurring has a new identity');
 });
 
 test('a timeout or refusal retries the same ID even after the sender restarted, with no claim state',async()=>{
@@ -80,6 +80,8 @@ test('pending dispatch survives recovery and can be flushed without rediscoverin
 test('unknown or non-ASCII identifiers are bounded into safe subject identities',async()=>{
  await wakeAgent({...down,key:'model.模型%abc?x='+ 'x'.repeat(180),since:new Date()});
  const e=hits[0]!.body;assert.ok(e.id.length<=200);assert.ok(e.subject.length<=100);
+ for(const n of [160,170,174,175,176,190])await wakeAgent({...down,key:'k'.repeat(n),since:new Date()},Date.now(),'到点还没好');
+ for(const h of hits.slice(1))assert.ok(h.body.id.length<=200&&h.body.id.endsWith(':again'),`${h.body.id.length}`);
  assert.match(e.subject,/^[A-Za-z0-9#._:/@-]+$/);
 });
 
@@ -108,6 +110,7 @@ test('the 09:00 follow-ups go to the agent alone while it takes them, and to the
 test('an agent-only review stays off the owner alerts and every digest',async()=>{
  const now=Date.now();found=[review];const result=await checkAlerts(now);
  assert.deepEqual(result.sent,[]);assert.equal(hits[0]!.body.type,'alert.review');
+ assert.deepEqual((await checkAlerts(now+5*3600_000)).sent,[]);assert.equal(hits.length,1,'handed over once, however long it stays');
  found=[];assert.deepEqual((await checkAlerts(now+10*60_000)).sent,[]);
  assert.equal((await sendDigest(now)).items,0);
 });
@@ -169,18 +172,123 @@ test('with the agent taking alerts, the owner hears only what needs them; the ag
  found=[];assert.deepEqual((await checkAlerts(now+10*60_000)).sent.sort(),['balance.deepseek:recovered','probe.public:recovered']);
 });
 
-test('an incident still open an hour (now) or three hours (today) after the handoff reaches the owner; ending it is the agent\'s work and stays quiet',async()=>{
- const now=Date.now();found=[{...stuck,since:new Date(now-3*3600_000)}];
+// Until 12-25 the owner was told at this point that the agent was stuck, and had to pass it on: nobody was on it any more.
+test('an incident the agent has not ended in an hour (now) or three (today) is handed over once more; the owner hears of it an hour later, and ending it is the agent\'s work and stays quiet',async()=>{
+ const now=Date.now(),min=60_000,hour=60*min;found=[{...stuck,since:new Date(now-3*hour)}];
  assert.deepEqual((await checkAlerts(now)).sent,[],'counted from the handoff, not from when the problem began');
- assert.deepEqual((await checkAlerts(now+59*60_000)).sent,[]);
- assert.deepEqual((await checkAlerts(now+60*60_000)).sent,['content.process']);
- assert.match(told[0]!.body.text,/AI 接手 1 小时还没修好，也没说卡在哪/);
- assert.match(told[0]!.body.text,/修好后不再另发通知/);
- found=[];assert.deepEqual((await checkAlerts(now+70*60_000)).sent,[]);assert.equal(told.length,1);
- const t=now+2*3600_000;found=[{key:'mp-watch.accounts',level:'today',title:'公众号扫描连续漏识别账号'}];
+ assert.deepEqual((await checkAlerts(now+59*min)).sent,[]);assert.equal(hits.length,1);
+ assert.deepEqual((await checkAlerts(now+60*min)).sent,[]);
+ const [first,again]=hits.map(h=>h.body);
+ assert.deepEqual([again.id,again.type,again.subject,again.summary],[`${first.id}:again`,first.type,first.subject,`再派一次：${stuck.title}`]);
+ assert.equal(again.detail,`${beijingStamp(now)} 派过一次，到点还没好；没有收到进展\n${stuck.impact}`);
+ assert.deepEqual((await checkAlerts(now+70*min)).sent,[]);
+ assert.deepEqual((await checkAlerts(now+119*min)).sent,[]);
+ assert.deepEqual((await checkAlerts(now+120*min)).sent,['content.process']);
+ assert.match(told[0]!.body.text,/AI 接手 2 小时，派了两次还没修好，也没说卡在哪/);
+ assert.match(told[0]!.body.text,/先回卡片；没有就把这条发给 AI 接着查。修好后不再另发通知/);
+ assert.deepEqual((await checkAlerts(now+181*min)).sent,['content.process'],'reminded hourly');
+ assert.equal(hits.length,2,'handed over once more, not with every reminder');
+ found=[];assert.deepEqual((await checkAlerts(now+190*min)).sent,[]);assert.equal(told.length,2);
+ const t=now+5*hour;found=[{key:'mp-watch.accounts',level:'today',title:'公众号扫描连续漏识别账号'}];
  assert.deepEqual((await checkAlerts(t)).sent,[]);
- assert.deepEqual((await checkAlerts(t+3*3600_000-60_000)).sent,[]);
- assert.deepEqual((await checkAlerts(t+3*3600_000)).sent,['mp-watch.accounts']);
+ assert.deepEqual((await checkAlerts(t+3*hour-min)).sent,[]);assert.equal(hits.length,3);
+ assert.deepEqual((await checkAlerts(t+3*hour)).sent,[]);assert.equal(hits.length,4);
+ assert.deepEqual((await checkAlerts(t+4*hour-min)).sent,[]);
+ assert.deepEqual((await checkAlerts(t+4*hour)).sent,['mp-watch.accounts']);
+});
+
+test('what the second handoff ends stays quiet, and is not counted as the problem coming back',async()=>{
+ const t=Date.now(),hour=3600_000;
+ const cycle=async(at:number)=>{found=[stuck];const sent=[...(await checkAlerts(at)).sent,...(await checkAlerts(at+hour)).sent];found=[];return [...sent,...(await checkAlerts(at+1.5*hour)).sent];};
+ assert.deepEqual(await cycle(t),[]);
+ assert.deepEqual(await cycle(t+2*hour),[],'the second incident, though the third event');
+ assert.deepEqual(await cycle(t+4*hour),['content.process:repeated']);
+ assert.equal(new Set(hits.map(h=>h.body.id)).size,6,'each incident is handed over twice');
+});
+
+// "网站停止收录新文章" counts from the last article: with none in between, the next incident starts at the same time.
+test('a problem that comes back with the start it had is a new incident to the agent, both times it is handed over',async()=>{
+ const t=Date.now(),min=60_000,same:Finding={...stuck,agentFirst:true,since:new Date(t-5*3600_000)};
+ for(const at of [t,t+80*min]){
+  found=[same];assert.deepEqual((await checkAlerts(at)).sent,[]);assert.deepEqual((await checkAlerts(at+60*min)).sent,[]);
+  await holdAlert(same.key,'一切正常，在等新文章',new Date(at+20*3600_000),'test',at+61*min);
+  found=[];assert.deepEqual((await checkAlerts(at+70*min)).sent,[]);
+ }
+ assert.equal(new Set(hits.map(h=>h.body.id)).size,4,'nor does the hold on the one before cover it');
+ found=[same];assert.deepEqual((await checkAlerts(t+160*min)).sent,['content.process:repeated']);
+ assert.deepEqual((await checkAlerts(t+220*min)).sent,[]);
+ assert.deepEqual((await checkAlerts(t+280*min)).sent,['content.process']);
+ assert.equal(new Set(hits.map(h=>h.body.id)).size,6,'telling the owner hands nothing over');
+});
+
+test('an incident the owner was told of before the agent had it back is not handed over again: they are reminded as before',async()=>{
+ const now=Date.now(),min=60_000;found=[stuck];await checkAlerts(now);
+ found=[{...stuck,owner:true}];assert.deepEqual((await checkAlerts(now+10*min)).sent,['content.process']);
+ found=[stuck];assert.deepEqual((await checkAlerts(now+60*min)).sent,[]);
+ assert.deepEqual((await checkAlerts(now+71*min)).sent,['content.process']);
+ assert.match(told.at(-1)!.body.text,/AI 接手 1 小时 11 分钟还没修好/);assert.equal(hits.length,1);
+});
+
+test('a second handoff the hub does not take is retried under the same ID; with the channel down for half an hour the owner gets the problem itself',async()=>{
+ const now=Date.now(),min=60_000;found=[stuck];await checkAlerts(now);
+ status=500;assert.deepEqual((await checkAlerts(now+60*min)).sent,[]);assert.deepEqual((await checkAlerts(now+70*min)).sent,[]);
+ status=200;assert.deepEqual((await checkAlerts(now+80*min)).sent,[]);
+ const tries=hits.length;assert.deepEqual((await checkAlerts(now+139*min)).sent,[],'an hour from when the hub took it');
+ assert.equal(hits.length,tries,'taken: not sent again');
+ assert.deepEqual([...new Set(hits.map(h=>h.body.id))],[hits[0]!.body.id,`${hits[0]!.body.id}:again`]);
+ assert.deepEqual((await checkAlerts(now+140*min)).sent,['content.process']);
+ found=[];await checkAlerts(now+150*min);
+ const t=now+5*3600_000;found=[stuck];await checkAlerts(t);
+ status=401;tellStatus=200;assert.deepEqual((await checkAlerts(t+60*min)).sent,[]);
+ assert.deepEqual((await checkAlerts(t+91*min)).sent.sort(),['content.process','webhook.transport']);
+});
+
+test('a second handoff whose answer was lost counts from the next round, though the agent has held the incident by then',async()=>{
+ const now=Date.now(),min=60_000,hour=60*min;found=[stuck];await checkAlerts(now);
+ status=500;await checkAlerts(now+60*min);
+ await holdAlert(stuck.key,'已发卡片问你要不要补发',new Date(now+5*hour),'test',now+65*min);
+ status=200;assert.deepEqual((await checkAlerts(now+70*min)).sent,[]);
+ const tries=hits.length;assert.deepEqual((await checkAlerts(now+4*hour)).sent,[]);assert.equal(hits.length,tries);
+ assert.deepEqual((await checkAlerts(now+5*hour)).sent,['content.process'],'told when the hold ends, not an hour after it');
+});
+
+test('an incident whose first event never left is handed over in order: first, then once more',async t=>{
+ const now=Date.now();found=[stuck];await checkAlerts(now);
+ // The process died between saving the incident and sending its event, and was away for over an hour; the first
+ // request after it fails too, and the hub takes whatever comes next.
+ const [first]=hits.splice(0);await sql`DELETE FROM settings WHERE key LIKE 'webhook.event.%'`;
+ const fetch=globalThis.fetch;let tries=0;
+ t.mock.method(globalThis,'fetch',async(...args:Parameters<typeof fetch>)=>{
+  if(String(args[0])===process.env.WEBHOOK_HUB_URL&&++tries===1)throw new TypeError('connection reset');
+  return fetch(...args);
+ });
+ assert.deepEqual((await checkAlerts(now+70*60_000)).sent,[]);await checkAlerts(now+80*60_000);
+ assert.deepEqual(hits.map(h=>h.body.id),[first!.body.id,`${first!.body.id}:again`]);
+});
+
+test('in its second handoff, an incident that becomes the owner\'s is told at once; one that turns urgent in its first is handed over again right then',async()=>{
+ const now=Date.now(),hour=3600_000;found=[stuck];
+ await checkAlerts(now);await checkAlerts(now+hour);
+ found=[{...stuck,owner:true}];assert.deepEqual((await checkAlerts(now+1.2*hour)).sent,['content.process']);
+ found=[];await checkAlerts(now+2*hour);
+ const t=now+10*hour;hits.length=0;found=[{...stuck,level:'today'}];await checkAlerts(t);
+ found=[stuck];assert.deepEqual((await checkAlerts(t+2*hour)).sent,[]);
+ assert.deepEqual(hits.map(h=>h.body.type),['alert.today','alert.now']);
+ assert.deepEqual((await checkAlerts(t+3*hour)).sent,['content.process']);
+ found=[];await checkAlerts(t+4*hour);
+ const u=t+10*hour;found=[{...stuck,level:'today'}];await checkAlerts(u);await checkAlerts(u+3*hour);
+ found=[stuck];assert.deepEqual((await checkAlerts(u+3.5*hour)).sent,[],'urgent in its second: the agent just got it again, the hour stands');
+ assert.deepEqual((await checkAlerts(u+4*hour)).sent,['content.process']);
+});
+
+test('a second handoff that holds the incident is waited for, and brings no third',async()=>{
+ const now=Date.now(),hour=3600_000;found=[stuck];
+ await checkAlerts(now);await checkAlerts(now+hour);
+ await holdAlert(stuck.key,'要你在手机上点一下验证，已发卡片',new Date(now+9*hour),'test',now+1.2*hour);
+ assert.deepEqual((await checkAlerts(now+8*hour)).sent,[]);
+ assert.deepEqual((await checkAlerts(now+9*hour)).sent,['content.process']);
+ assert.match(told[0]!.body.text,/AI 接手 9 小时，派了两次还没修好；它 .+ 说：要你在手机上点一下验证，已发卡片/);
+ assert.equal(hits.length,2);
 });
 
 test('a problem the agent had that became the owner\'s, or that it could not be given, is reported recovered',async()=>{
@@ -239,27 +347,31 @@ test('an incident the agent judged not a fault stays with it until the hold ends
  await holdAlert(down.key,'周六早上编辑信源本来就安静，采集一切正常',new Date(now+3*3600_000),'test',now+20*60_000);
  assert.deepEqual((await checkAlerts(now+60*60_000)).sent,[],'held: not told an hour after the handoff');
  assert.deepEqual((await checkAlerts(now+3*3600_000-60_000)).sent,[]);
- assert.deepEqual((await checkAlerts(now+3*3600_000)).sent,['content.collect'],'the hold is over and the problem is still there');
+ assert.deepEqual((await checkAlerts(now+3*3600_000)).sent,[],'the hold is over and the problem is still there: the agent looks again first');
+ assert.equal(hits.length,2);
+ assert.deepEqual((await checkAlerts(now+4*3600_000)).sent,['content.collect']);
  const [row]=await sql<{reason:string}[]>`SELECT reason FROM audit_log WHERE action='alert.hold' AND subject='alert:content.collect' ORDER BY id DESC LIMIT 1`;
  assert.equal(row?.reason,'周六早上编辑信源本来就安静，采集一切正常');
 });
 
 // 11-03, 11-09, 12-07: the agent had already asked the owner, and the owner was still told that it was stuck.
-test('an incident waiting for the owner or a booked recheck is not told, nor told again, before the hold ends',async()=>{
- const now=Date.now(),hour=3600_000;found=[stuck];
+test('an incident waiting for the owner or a booked recheck is not handed over again, told or repeated before the hold ends',async()=>{
+ const now=Date.now(),hour=3600_000,word=`${beijingStamp(now+3*60_000)}`;found=[stuck];
  await checkAlerts(now);
  await holdAlert(stuck.key,'已发卡片问你要不要补发',new Date(now+5*hour),'test',now+3*60_000);
- assert.deepEqual((await checkAlerts(now+4*hour)).sent,[]);
- assert.deepEqual((await checkAlerts(now+5*hour)).sent,['content.process']);
+ assert.deepEqual((await checkAlerts(now+4*hour)).sent,[]);assert.equal(hits.length,1);
+ assert.deepEqual((await checkAlerts(now+5*hour)).sent,[]);
+ assert.equal(hits.length,2);assert.ok(hits[1]!.body.detail.startsWith(`${beijingStamp(now)} 派过一次，到点还没好；上次留的话（${word}）：已发卡片问你要不要补发\n`),'the next round goes on from there');
+ assert.deepEqual((await checkAlerts(now+5.9*hour)).sent,[],'an hour from the second handoff, however long the hold was');
+ assert.deepEqual((await checkAlerts(now+6*hour)).sent,['content.process']);
  assert.match(told[0]!.body.text,/影响：12 篇积压文章仍在等待处理/);
- assert.ok(told[0]!.body.text.includes(`AI 接手 5 小时还没修好；它 ${beijingStamp(now+3*60_000)} 说：已发卡片问你要不要补发`));
- assert.match(told[0]!.body.text,/先回卡片；没有的话它可能已经停下/);
- assert.doesNotMatch(told[0]!.body.text,/问问 AI/);
- await holdAlert(stuck.key,'已约晚上复查',new Date(now+9*hour),'test',now+5.5*hour);
- assert.deepEqual((await checkAlerts(now+7*hour)).sent,[],'told already, now waiting: no hourly reminder');
- assert.deepEqual((await checkAlerts(now+9*hour)).sent,['content.process']);
- assert.match(told.at(-1)!.body.text,/ 说：已约晚上复查/);
- found=[];assert.deepEqual((await checkAlerts(now+9.2*hour)).sent,[],'ending it is still the agent\'s');
+ assert.ok(told[0]!.body.text.includes(`AI 接手 6 小时，派了两次还没修好；它 ${word} 说：已发卡片问你要不要补发`));
+ assert.match(told[0]!.body.text,/有 AI 发来的卡片没回，就先回卡片/);
+ await holdAlert(stuck.key,'已约晚上复查',new Date(now+10*hour),'test',now+6.5*hour);
+ assert.deepEqual((await checkAlerts(now+8*hour)).sent,[],'told already, now waiting: no hourly reminder');
+ assert.deepEqual((await checkAlerts(now+10*hour)).sent,['content.process']);
+ assert.match(told.at(-1)!.body.text,/ 说：已约晚上复查/);assert.equal(hits.length,2,'once per incident');
+ found=[];assert.deepEqual((await checkAlerts(now+10.2*hour)).sent,[],'ending it is still the agent\'s');
 });
 
 test('what the agent found is still told after its hold ended and another incident was held',async()=>{
@@ -267,27 +379,28 @@ test('what the agent found is still told after its hold ended and another incide
  await checkAlerts(now);
  await holdAlert(stuck.key,'已发卡片问你要不要补发',new Date(now+5*hour),'test',now);
  await holdAlert(other.key,'已约晚上复查',new Date(now+20*hour),'test',now+5*hour+60_000);
- assert.deepEqual((await checkAlerts(now+5*hour+2*60_000)).sent,[stuck.key]);
+ assert.deepEqual((await checkAlerts(now+5*hour+2*60_000)).sent,[]);
+ assert.deepEqual((await checkAlerts(now+6*hour+2*60_000)).sent,[stuck.key]);
  assert.match(told[0]!.body.text,/ 说：已发卡片问你要不要补发/);
 });
 
 test('a hold on an incident the owner was told of never delays it turning urgent or becoming the owner\'s',async()=>{
  const now=Date.now(),hour=3600_000;
  const toldThenHeld=async(f:Finding,at:number)=>{
-  found=[f];await checkAlerts(at);
-  assert.deepEqual((await checkAlerts(at+3*hour)).sent,[f.key]);
-  await holdAlert(f.key,'已约明天复查',new Date(at+20*hour),'test',at+3*hour);
+  found=[f];await checkAlerts(at);await checkAlerts(at+3*hour);
+  assert.deepEqual((await checkAlerts(at+4*hour)).sent,[f.key]);
+  await holdAlert(f.key,'已约明天复查',new Date(at+20*hour),'test',at+4*hour);
  };
  await toldThenHeld({...stuck,level:'today'},now);
- found=[stuck];assert.deepEqual((await checkAlerts(now+3.5*hour)).sent,['content.process'],'readers affected now');
- found=[];await checkAlerts(now+4*hour);
+ found=[stuck];assert.deepEqual((await checkAlerts(now+4.5*hour)).sent,['content.process'],'readers affected now');
+ found=[];await checkAlerts(now+5*hour);
  await toldThenHeld(stuck,now+30*hour);
- found=[{...stuck,owner:true}];assert.deepEqual((await checkAlerts(now+33.2*hour)).sent,['content.process'],'only the owner can act now: told at once, not an hour after the last reminder');
- assert.deepEqual((await checkAlerts(now+33.4*hour)).sent,[],'then reminded as usual');
- found=[];await checkAlerts(now+35*hour);
+ found=[{...stuck,owner:true}];assert.deepEqual((await checkAlerts(now+34.2*hour)).sent,['content.process'],'only the owner can act now: told at once, not an hour after the last reminder');
+ assert.deepEqual((await checkAlerts(now+34.4*hour)).sent,[],'then reminded as usual');
+ found=[];await checkAlerts(now+36*hour);
  await toldThenHeld({...stuck,level:'today'},now+60*hour);
- found=[{...stuck,level:'today',owner:'private'}];assert.deepEqual((await checkAlerts(now+63.2*hour)).sent,['content.process']);
- assert.deepEqual((await checkAlerts(now+63.4*hour)).sent,[],'the private one is told once too');
+ found=[{...stuck,level:'today',owner:'private'}];assert.deepEqual((await checkAlerts(now+64.2*hour)).sent,['content.process']);
+ assert.deepEqual((await checkAlerts(now+64.4*hour)).sent,[],'the private one is told once too');
 });
 
 test('a hold needs a reason, lasts a day at most and covers only the incident the agent has now',async()=>{
@@ -300,7 +413,9 @@ test('a hold needs a reason, lasts a day at most and covers only the incident th
  await holdAlert(down.key,'安静',new Date(now+6*3600_000),'test',now);
  found=[];assert.deepEqual((await checkAlerts(now+10*60_000)).sent,['probe.public:recovered'],'the held one clears quietly: the owner never heard of it');
  found=[down];assert.deepEqual((await checkAlerts(now+20*60_000)).sent,[]);
- assert.deepEqual((await checkAlerts(now+80*60_000)).sent,['content.collect'],'a new incident is not held by the old one');
+ assert.deepEqual((await checkAlerts(now+80*60_000)).sent,[]);
+ assert.match(hits.at(-1)!.body.detail,/没有收到进展/,'a new incident is not held by the old one, nor takes its word');
+ assert.deepEqual((await checkAlerts(now+140*60_000)).sent,['content.collect']);
 });
 
 test('holds written at the same time for different incidents both stand',async()=>{

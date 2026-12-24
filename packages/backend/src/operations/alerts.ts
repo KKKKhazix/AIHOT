@@ -14,9 +14,12 @@
 // With an agent taking the alerts (notify/agent.ts), a now or today problem that is not the owner's own
 // (Finding.owner) is handed to the agent instead. The owner hears of it when the same problem is handed over
 // a third time in a day, or when it is still open HANDED_MS after the handoff, with the reminders above but no
-// recovery: ending it was the agent's work, not the owner's. An incident the agent judged not a fault (holdAlert)
-// is not told before its hold ends. The agent is not woken for what is the owner's alone (owner "only" or
-// "private"). While the channel to the agent fails, the owner hears everything again, recoveries included.
+// recovery: ending it was the agent's work, not the owner's. An incident the agent holds (holdAlert: judged not a
+// fault, waiting for the owner's answer to its card, or for a booked recheck) is neither told nor repeated before
+// the hold ends; the hub's receipts do not come back here, so the agent places the hold itself, and what the owner
+// is then told does not say whether the agent is still on it. The agent is not woken for what is the owner's alone
+// (owner "only" or "private"). While the channel to the agent fails, the owner hears everything again, recoveries
+// included.
 // The shared hub owns serial execution and retry; accepted events are never dispatched again here.
 // Delivery goes through sendAlert (alert webhook or ops chat, internal-chat fallback; off unless FEISHU_INTERNAL_ENABLED).
 import { collectionEnabled, modelCallsEnabled } from "../config.ts";
@@ -54,9 +57,10 @@ const LEVEL_RANK: Record<Level, number> = { later: 0, today: 1, now: 2 };
 const nearer = (open: AlertEntry | undefined, f: Finding) => f.stage !== undefined && open?.stage !== undefined && f.stage < open.stage;
 /**
  * An open problem told at one level that now needs a more urgent one (a provider's fault turning into the site's own),
- * or that is nearer its end.
+ * told as the agent's to end that is now the owner's (part of the site down, then all of it), or nearer its end.
  */
-const escalated = (open: AlertEntry, f: Finding) => (!!open.level && LEVEL_RANK[f.level] > LEVEL_RANK[open.level]) || nearer(open, f);
+const escalated = (open: AlertEntry, f: Finding) =>
+  (!!open.level && LEVEL_RANK[f.level] > LEVEL_RANK[open.level]) || (!!open.agentHas && !!f.owner) || nearer(open, f);
 
 // Read at call time: only an explicit "true" enables model alerts.
 const modelsOn = modelCallsEnabled;
@@ -649,7 +653,7 @@ async function returnsTold(now: number): Promise<Record<string, string>> {
   return Object.fromEntries(Object.entries(row?.value ?? {}).filter(([, at]) => now - Date.parse(at) < DAY_MS));
 }
 
-/** A handed-over incident the agent judged not a fault: until when and why. `since` ties it to that incident. */
+/** A handed-over incident the owner is not to hear of for now: until when and why. `since` ties it to that incident. */
 export interface HeldAlert { since: string; until: string; reason: string; by: string; at: string }
 
 async function savedHolds(): Promise<Record<string, HeldAlert>> {
@@ -659,21 +663,25 @@ async function savedHolds(): Promise<Record<string, HeldAlert>> {
 
 /**
  * The agent looked at an incident it was handed and judged it not a fault (10-25: a quiet Saturday morning
- * escalated as "停止收录"): the owner is not told of that incident before `until`, a day at most. Past it, or
- * for a later incident, the handoff runs as before. Audited.
+ * escalated as "停止收录"), or has asked the owner or booked a recheck (12-07: the card went out in 3 minutes, and
+ * the owner was still told the agent was stuck): the owner is not told of that incident before `until`, a day at
+ * most, nor reminded when told already. Past it, or for a later incident, the handoff runs as before, and the
+ * owner reads `reason` as what the agent found. Audited.
  */
 export async function holdAlert(key: string, reason: string, until: Date, actor: string, now = Date.now()): Promise<HeldAlert> {
   if (!reason?.trim()) throw new Error("reason is required");
   if (!(until.getTime() > now && until.getTime() <= now + DAY_MS)) throw new Error("hold until a time within the next day");
-  const open = (await alertState())[key];
-  if (!open?.handedAt || open.sentAt) throw new Error(`not an open incident the agent has and the owner was not told of: ${key}`);
+  const state = await alertState();
+  const open = state[key];
+  if (!open?.handedAt || (open.sentAt && !open.agentHas)) throw new Error(`not an open incident the agent has: ${key}`);
   const before = (await savedHolds())[key] ?? null;
   const held: HeldAlert = { since: open.since, until: until.toISOString(), reason: reason.trim(), by: actor, at: new Date(now).toISOString() };
   await sql.begin(async (tx) => {
-    // Merged by key in the row itself, so holds written at the same time all stand; ended ones are dropped here.
+    // Merged by key in the row itself, so holds written at the same time all stand; those of closed
+    // incidents are dropped here. An ended one stays while its incident is open: its reason is what the owner is told.
     await tx`INSERT INTO settings (key, value, updated_by) VALUES ('alerts.held', ${tx.json({ [key]: held } as never)}, ${actor})
              ON CONFLICT (key) DO UPDATE SET value = coalesce((SELECT jsonb_object_agg(k, v) FROM jsonb_each(settings.value) AS e(k, v)
-               WHERE (v->>'until')::timestamptz > ${new Date(now)}), '{}'::jsonb) || EXCLUDED.value,
+               WHERE k = ANY(${sql.array(Object.keys(state))}::text[])), '{}'::jsonb) || EXCLUDED.value,
                updated_by = EXCLUDED.updated_by, updated_at = now()`;
     await audit(actor, "alert.hold", `alert:${key}`, held.reason, before, held, { db: tx });
   });
@@ -778,10 +786,10 @@ export async function checkAlerts(now = Date.now()) {
         continue;
       }
     }
+    const hold = open && holds[f.key]?.since === open.since ? holds[f.key] : undefined;
+    const held = handing && !f.owner && !!hold && now < Date.parse(hold.until);
     if (handing && !f.owner && !open?.sentAt) {
       const handedAt = open?.handedAt ?? new Date(now).toISOString();
-      const hold = holds[f.key];
-      const held = !!hold && hold.since === open?.since && now < Date.parse(hold.until);
       if (held || now - Date.parse(handedAt) < HANDED_MS[f.level]) {
         // Before this round's handoff is published, the earlier ones of the day are counted.
         const earlier = open || returns[f.key] ? 0 : await handoffs(f.key, new Date(now - DAY_MS));
@@ -796,7 +804,7 @@ export async function checkAlerts(now = Date.now()) {
       }
     }
     const accountRefusal = f.key.startsWith(REFUSED_PREFIX) && open?.title === ACCESS_TITLE && f.title !== ACCESS_TITLE;
-    if (open?.sentAt && (f.once || now - Date.parse(open.sentAt) <= REPEAT_MS[f.level]) && !escalated(open, f) && !accountRefusal) continue;
+    if (open?.sentAt && (held || f.once || now - Date.parse(open.sentAt) <= REPEAT_MS[f.level]) && !escalated(open, f) && !accountRefusal) continue;
     const since = open ? new Date(open.since) : (f.since ?? new Date(now));
     // Claim AI was notified only after the hub actually accepts this incident's wake; persist the occurrence
     // timestamp first so a failed owner send or crash after waking cannot mint a second incident ID on retry.
@@ -812,7 +820,8 @@ export async function checkAlerts(now = Date.now()) {
     // A problem the agent has had and not closed: the owner learns it is the agent's, and for how long.
     const agentHas = handing && !f.owner && !!open?.handedAt;
     const shown = agentHas
-      ? { ...f, heals: `AI 接手 ${duration(now - Date.parse(open.handedAt!))} 还没解决`, action: "问问 AI 卡在哪了；需要你动手的它会说明，修好后不再另发通知" }
+      ? { ...f, heals: `AI 接手 ${duration(now - Date.parse(open.handedAt!))}还没修好${hold ? `；它 ${beijingStamp(hold.at)} 说：${hold.reason}` : "，也没说卡在哪"}`,
+          action: "有 AI 发来的卡片没回，就先回卡片；没有的话它可能已经停下，让 AI 接着处理这条。修好后不再另发通知" }
       : woken
         ? { ...f, action: "已自动通知 AI 排查处理，修不好或要你拍板时会再找你；恢复后会再发一条通知" }
         : f;
@@ -820,7 +829,7 @@ export async function checkAlerts(now = Date.now()) {
     const msg = nearer(open, f) ? formatAlert(shown, new Date(now), now) : formatAlert(shown, since, now, !!open?.sentAt);
     const entry = { ...open, title: f.title, since: since.toISOString(), stage: f.stage };
     if (f.owner === "private") {
-      await tellPrivate(f.key, { ...entry, privateOwner: true }, msg);
+      await tellPrivate(f.key, { ...entry, privateOwner: true, agentHas: false }, msg);
       continue;
     }
     await sendAlert(msg.title, msg.lines);

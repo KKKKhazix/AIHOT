@@ -8,6 +8,7 @@ import { after, before, beforeEach, test } from "node:test";
 import { sql, closeDb } from "@aihot/backend/db";
 import { getBoss, stopBoss } from "@aihot/backend/jobs/queue";
 import { installModules, type ServerModule } from "@aihot/backend/modules";
+import { beijingStamp } from "@aihot/contracts/time";
 import type { Finding } from "@aihot/backend/lib/alerts";
 import { wakeAgent, wakeDigest, flushAgentEvents } from "@aihot/backend/notify/agent";
 import { checkAlerts, collectFindings, holdAlert, sendDigest } from "@aihot/backend/operations/alerts";
@@ -173,6 +174,7 @@ test('an incident still open an hour (now) or three hours (today) after the hand
  assert.deepEqual((await checkAlerts(now)).sent,[],'counted from the handoff, not from when the problem began');
  assert.deepEqual((await checkAlerts(now+59*60_000)).sent,[]);
  assert.deepEqual((await checkAlerts(now+60*60_000)).sent,['content.process']);
+ assert.match(told[0]!.body.text,/AI 接手 1 小时还没修好，也没说卡在哪/);
  assert.match(told[0]!.body.text,/修好后不再另发通知/);
  found=[];assert.deepEqual((await checkAlerts(now+70*60_000)).sent,[]);assert.equal(told.length,1);
  const t=now+2*3600_000;found=[{key:'mp-watch.accounts',level:'today',title:'公众号扫描连续漏识别账号'}];
@@ -240,6 +242,52 @@ test('an incident the agent judged not a fault stays with it until the hold ends
  assert.deepEqual((await checkAlerts(now+3*3600_000)).sent,['content.collect'],'the hold is over and the problem is still there');
  const [row]=await sql<{reason:string}[]>`SELECT reason FROM audit_log WHERE action='alert.hold' AND subject='alert:content.collect' ORDER BY id DESC LIMIT 1`;
  assert.equal(row?.reason,'周六早上编辑信源本来就安静，采集一切正常');
+});
+
+// 11-03, 11-09, 12-07: the agent had already asked the owner, and the owner was still told that it was stuck.
+test('an incident waiting for the owner or a booked recheck is not told, nor told again, before the hold ends',async()=>{
+ const now=Date.now(),hour=3600_000;found=[stuck];
+ await checkAlerts(now);
+ await holdAlert(stuck.key,'已发卡片问你要不要补发',new Date(now+5*hour),'test',now+3*60_000);
+ assert.deepEqual((await checkAlerts(now+4*hour)).sent,[]);
+ assert.deepEqual((await checkAlerts(now+5*hour)).sent,['content.process']);
+ assert.match(told[0]!.body.text,/影响：12 篇积压文章仍在等待处理/);
+ assert.ok(told[0]!.body.text.includes(`AI 接手 5 小时还没修好；它 ${beijingStamp(now+3*60_000)} 说：已发卡片问你要不要补发`));
+ assert.match(told[0]!.body.text,/先回卡片；没有的话它可能已经停下/);
+ assert.doesNotMatch(told[0]!.body.text,/问问 AI/);
+ await holdAlert(stuck.key,'已约晚上复查',new Date(now+9*hour),'test',now+5.5*hour);
+ assert.deepEqual((await checkAlerts(now+7*hour)).sent,[],'told already, now waiting: no hourly reminder');
+ assert.deepEqual((await checkAlerts(now+9*hour)).sent,['content.process']);
+ assert.match(told.at(-1)!.body.text,/ 说：已约晚上复查/);
+ found=[];assert.deepEqual((await checkAlerts(now+9.2*hour)).sent,[],'ending it is still the agent\'s');
+});
+
+test('what the agent found is still told after its hold ended and another incident was held',async()=>{
+ const now=Date.now(),hour=3600_000,other:Finding={...stuck,key:'content.process.other'};found=[stuck,other];
+ await checkAlerts(now);
+ await holdAlert(stuck.key,'已发卡片问你要不要补发',new Date(now+5*hour),'test',now);
+ await holdAlert(other.key,'已约晚上复查',new Date(now+20*hour),'test',now+5*hour+60_000);
+ assert.deepEqual((await checkAlerts(now+5*hour+2*60_000)).sent,[stuck.key]);
+ assert.match(told[0]!.body.text,/ 说：已发卡片问你要不要补发/);
+});
+
+test('a hold on an incident the owner was told of never delays it turning urgent or becoming the owner\'s',async()=>{
+ const now=Date.now(),hour=3600_000;
+ const toldThenHeld=async(f:Finding,at:number)=>{
+  found=[f];await checkAlerts(at);
+  assert.deepEqual((await checkAlerts(at+3*hour)).sent,[f.key]);
+  await holdAlert(f.key,'已约明天复查',new Date(at+20*hour),'test',at+3*hour);
+ };
+ await toldThenHeld({...stuck,level:'today'},now);
+ found=[stuck];assert.deepEqual((await checkAlerts(now+3.5*hour)).sent,['content.process'],'readers affected now');
+ found=[];await checkAlerts(now+4*hour);
+ await toldThenHeld(stuck,now+30*hour);
+ found=[{...stuck,owner:true}];assert.deepEqual((await checkAlerts(now+33.2*hour)).sent,['content.process'],'only the owner can act now: told at once, not an hour after the last reminder');
+ assert.deepEqual((await checkAlerts(now+33.4*hour)).sent,[],'then reminded as usual');
+ found=[];await checkAlerts(now+35*hour);
+ await toldThenHeld({...stuck,level:'today'},now+60*hour);
+ found=[{...stuck,level:'today',owner:'private'}];assert.deepEqual((await checkAlerts(now+63.2*hour)).sent,['content.process']);
+ assert.deepEqual((await checkAlerts(now+63.4*hour)).sent,[],'the private one is told once too');
 });
 
 test('a hold needs a reason, lasts a day at most and covers only the incident the agent has now',async()=>{

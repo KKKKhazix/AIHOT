@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { figureProblems, onlyMended, originalFigures } from "@aihot/backend/editorial/figures";
 import { looksZh } from "@aihot/backend/editorial/writing";
 import { isChineseBody, exportTranslation } from "@aihot/backend/publication/items";
-import { stripTags } from "@aihot/backend/lib/text";
+import { htmlBlockText, stripTags } from "@aihot/backend/lib/text";
 import { displayTag } from "@aihot/contracts/taxonomy";
 
 // Regression coverage for HTML attributes that contain `>` in real source pages.
@@ -15,6 +15,11 @@ test("stripTags ignores > inside quoted HTML attributes", () => {
   assert.equal(stripTags("<a title='Platforms > Xbox' href='/xbox'>A > B</a>"), "A > B");
   assert.equal(stripTags(`<a title = "don't > do" href = '/xbox'>Xbox</a>`), "Xbox");
   assert.equal(stripTags(`<a\ttitle\n=\f"Platforms > Xbox" href='/xbox'>Xbox</a>`), "Xbox");
+});
+
+test("htmlBlockText ignores > inside quoted HTML attributes, and block tags still break lines", () => {
+  assert.equal(htmlBlockText('<div title="Platforms > Xbox"><p class="[&>a]:underline">One</p><p data-if=\'a > b\'>Two</p></div>'), "One\nTwo");
+  assert.equal(htmlBlockText('<p title=it\'s>One<br>Two <a title="x > y">link</a></p><!-- <p>no</p> -->'), "One\nTwo link");
 });
 
 test("stripTags does not pair quotes inside unquoted attribute values", () => {

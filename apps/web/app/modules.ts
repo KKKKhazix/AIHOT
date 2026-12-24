@@ -108,6 +108,13 @@ export interface WebModule {
   account?: ComponentType<{ place: AccountPlace }>;
   /** The email of the reader signed in in this browser, or null (read after hydration). */
   signedInEmail?: () => string | null;
+  /**
+   * Signing in from a page's own button, such as one that saves to the account: whether a reader is signed in in this
+   * browser, and `open`, which shows them where to sign in. `owner` is the account this browser's synced data belongs
+   * to, or null: for data that is kept with its account, so that it is nobody else's to see here. Both are read after
+   * hydration; `watch` says when either changes.
+   */
+  signIn?: { signedIn: () => boolean; owner: () => string | null; watch: (changed: () => void) => () => void; open: () => void };
   /** Desktop sidebar: entries in a section between the engine's 内容 and its last one (关于, 更新日志…); modules sharing sectionKey (or section title) share it. */
   sidebar?: { sectionKey?: string; section: Text; items: NavItem[] };
   /** Phone tab bar: tabs before 我的. */

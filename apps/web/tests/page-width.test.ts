@@ -275,6 +275,24 @@ for (const engine of ["Chromium", "WebKit"] as const) test(`${engine}: a reading
   } finally { await context.close(); }
 });
 
+// A side column's thin scrollbar stood beside it all the time, like a rule (2026-12-25): it is drawn while the
+// column moves, and a moment after.
+test("a side column's scrollbar is drawn only while the column moves", async () => {
+  const context = await chrome.newContext({ viewport: { width: 1366, height: 500 }, reducedMotion: "reduce" });
+  try {
+    const page = await context.newPage();
+    await visit(page, `${web.origin}/agent`);
+    const column = page.locator("main aside.scrollbar-thin");
+    const thumb = () => column.evaluate((el) => getComputedStyle(el).scrollbarColor.split(") ")[0] + ")");
+    assert.ok(await column.evaluate((el) => el.scrollHeight > el.clientHeight), "the column is taller than the window");
+    assert.equal(await thumb(), "rgba(0, 0, 0, 0)", "at rest it is not drawn");
+    await column.hover();
+    await page.mouse.wheel(0, 200);
+    await expect.poll(thumb).not.toBe("rgba(0, 0, 0, 0)");
+    await expect.poll(thumb, { timeout: 5_000 }).toBe("rgba(0, 0, 0, 0)");
+  } finally { await context.close(); }
+});
+
 // A browser that draws no text smaller than a size its reader sets pushed the filing numbers under the sidebar's
 // buttons past its edge.
 test("the sidebar's foot stays inside it at a browser's larger minimum font sizes", async () => {

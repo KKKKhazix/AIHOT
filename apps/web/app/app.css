@@ -394,9 +394,13 @@
   .scrollbar-none::-webkit-scrollbar {
     display: none;
   }
-  /* Quiet scrollbars for side columns that scroll on their own. */
+  /* Quiet scrollbars for side columns that scroll on their own: thin, and drawn only while the column moves
+     (lib/scrollbars.ts marks it). */
   .scrollbar-thin {
     scrollbar-width: thin;
+    scrollbar-color: transparent transparent;
+  }
+  .scrollbar-thin[data-scrolling] {
     scrollbar-color: var(--line-strong) transparent;
   }
   /* <details> without the native marker (source lists, method notes). */

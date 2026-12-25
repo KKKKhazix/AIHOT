@@ -20,6 +20,7 @@ test("stripTags ignores > inside quoted HTML attributes", () => {
 test("htmlBlockText ignores > inside quoted HTML attributes, and block tags still break lines", () => {
   assert.equal(htmlBlockText('<div title="Platforms > Xbox"><p class="[&>a]:underline">One</p><p data-if=\'a > b\'>Two</p></div>'), "One\nTwo");
   assert.equal(htmlBlockText('<p title=it\'s>One<br>Two <a title="x > y">link</a></p><!-- <p>no</p> -->'), "One\nTwo link");
+  assert.equal(htmlBlockText("<p>I <3 AI</p><p>a < b</p>"), "I <3 AI\na < b");
 });
 
 test("stripTags does not pair quotes inside unquoted attribute values", () => {

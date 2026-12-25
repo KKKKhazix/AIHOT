@@ -133,7 +133,8 @@ const BLOCK_TAG = /^<\/?(?:p|div|li|h[1-6]|blockquote|figcaption|tr|dt|dd|captio
 /** HTML rendered into newline-separated blocks, every tag a word boundary and entities decoded. */
 export function htmlBlockText(html: string | null | undefined): string {
   if (!html) return "";
-  const visible = html.replace(/<(script|style|noscript)[\s\S]*?<\/\1>/gi, " ");
+  // A bare `<` ("I <3 AI") is text: left as it is, it would take the words up to the next tag's end with it.
+  const visible = html.replace(/<(script|style|noscript)[\s\S]*?<\/\1>/gi, " ").replace(/<(?![a-z/!?])/gi, "&lt;");
   return decodeEntities(stripTagMarkup(visible, (tag) => (BLOCK_TAG.test(tag) ? "\n" : " ")))
     .split(/\n+/)
     .map((line) => collapseWhitespace(line))

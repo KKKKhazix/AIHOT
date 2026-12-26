@@ -7,7 +7,7 @@ import { isBlockedAddress } from "./url.ts";
 
 // HTTP/2 idle-socket cleanup can emit an unhandled stream error after a request has finished.
 // Apply the same protocol restriction to destinations, DNS-over-HTTPS and TLS proxy connections.
-export const OUTBOUND_HTTP_OPTIONS = { allowH2: false, connectTimeout: 8_000 } as const;
+export const OUTBOUND_HTTP_OPTIONS = { allowH2: true, connectTimeout: 8_000 } as const;
 
 type Resolve = (hostname: string) => Promise<string[]>;
 type ConnectOptions = Omit<Dispatcher.ConnectOptions, "origin">;

@@ -4,11 +4,8 @@
 // (never writes PG embeddings) -> Story Core strict margin>=0.06 & LAUNCH-priority attach ->
 // 10-post micro-batched LLM arbitration (flushed on shutdownSignal) -> 48h SignalWaitingRing with
 // fact_evidence_version rematching and cold-start DB hydration.
-//
-// Also hosts shared grouping write primitives (recordSignal, recordDecision, manualDecision,
-// lockCurrentRevision, markGrouped) so signals.ts stays strictly below group.ts in the import DAG.
 import type { Int8Vector } from "@aihot/contracts/grouping";
-import { sql, type Db, type Tx } from "../db.ts";
+import { sql } from "../db.ts";
 import { modelRoute } from "../editorial/models.ts";
 import { isHistorical, newsCondition } from "../content/materials.ts";
 import { quotedTweetId, quotedTweetIdSql } from "../content/posts.ts";
@@ -17,7 +14,7 @@ import { sha256 } from "../lib/ids.ts";
 import { shutdownSignal } from "../lib/shutdown.ts";
 import { chatJson } from "../providers/llm.ts";
 import { embeddingsAvailable, embedTextsEphemeral } from "../providers/embeddings.ts";
-import { completeReceipt, failedReceiptId, failureKind, ReceiptUnknownError } from "../providers/receipts.ts";
+import { completeReceipt, ReceiptUnknownError } from "../providers/receipts.ts";
 import { groupingEvidenceCondition } from "../publication/scope.ts";
 import { HEAT_WINDOW_HOURS } from "./hot.ts";
 import { evaluateSignalAttach, passesSignalPreFilter, primaryRepSignature, THRESHOLDS, type IndexedFact } from "./graph.ts";
@@ -31,43 +28,19 @@ import {
   signalBatchUser,
   signalText,
   type Relation,
-  type SelectionValue,
   type SignalBatchCandidateInput,
   type SignalBatchPostInput,
 } from "./relate.ts";
 import { extractSignature, safeSliceCodePoints } from "./signature.ts";
+import {
+  lockCurrentRevision, manualDecision, markGrouped, markGroupingPending, readGroupingArticle,
+  recordDecision, recordGroupingFailure, recordSignal,
+  type DecisionCandidate, type GroupingArticle, type GroupResult, type RematchTask,
+} from "./grouping-state.ts";
 
-// Shared grouping types and DB write primitives (consumed by group.ts, corrections.ts, jobs/queue.ts)
-
-export type DecisionCandidate = { id: number; score: number; relation?: Relation; confidence?: number };
-
-export interface GroupResult {
-  verdict:
-    | "same-fact" | "same-card" | "same-url" | "new-fact-in-story" | "new-story" | "roundup" | "kept" | "standalone" | "manual" | "skipped"
-    | "signal" | "signal-native" | "signal-unmatched" | "historical";
-  factId?: number;
-  storyId?: number;
-  /** Cards of the author's echo account that gave way to this independent article. */
-  retired?: string[];
-  /** Stories left without reports when this report moved: merged into its story so old public ids redirect. */
-  redirected?: number[];
-  /** Unattached discussion posts close to this new/upgraded fact evidence, queued again. */
-  rematched?: number;
-  /** Earlier discussion posts replying to or quoting this post, queued again. */
-  reclaimed?: number;
-  reclaimError?: string;
-  rematchError?: string;
-}
-
-export interface RematchTask {
-  articleId: string;
-  factId: number;
-  storyId: number;
-  evidenceVersion: number;
-  text: string;
-  minScore?: number;
-  tweetId?: string;
-}
+export { GroupingSupersededError } from "./grouping-state.ts";
+export { lockCurrentRevision, manualDecision, markGrouped, recordDecision, recordSignal };
+export type { DecisionCandidate, GroupResult, RematchTask };
 
 export interface SignalOptions {
   /** An editor asked for this decision again (requestRegroup): clears evaluated fact versions. */
@@ -77,74 +50,6 @@ export interface SignalOptions {
   embedWaitMs?: number;
   /** Max wait window (ms) for 10-post LLM gray-zone micro-batching (0 = microtask coalesce). */
   llmWaitMs?: number;
-}
-
-export class GroupingSupersededError extends Error {}
-
-function participantKey(source: { id: string; signal_group_id: string | null }): string {
-  return source.signal_group_id ? `group:${source.signal_group_id}` : `source:${source.id}`;
-}
-
-export async function recordSignal(
-  db: Tx,
-  storyId: number,
-  articleId: string,
-  source: { id: string; signal_group_id: string | null },
-  kind: "editorial" | "signal",
-  observedAt: Date,
-) {
-  // Lock the story before inserting evidence so a concurrent merge either carries this row with it
-  // or makes this decision retry against the surviving story.
-  const updated = await db`
-    UPDATE stories SET latest_at = GREATEST(coalesce(latest_at, ${observedAt}), ${observedAt}),
-      first_report_at = LEAST(coalesce(first_report_at, ${observedAt}), ${observedAt}), updated_at = now()
-    WHERE id = ${storyId} AND merged_into IS NULL`;
-  if (!updated.count) throw new Error("Grouping target changed; retry against the current story");
-  await db`
-    INSERT INTO story_signals (story_id, article_id, participant_key, source_id, kind, observed_at)
-    VALUES (${storyId}, ${articleId}, ${participantKey(source)}, ${source.id}, ${kind}, ${observedAt})
-    ON CONFLICT (story_id, article_id) DO NOTHING`;
-}
-
-export async function recordDecision(
-  db: Db,
-  articleId: string,
-  factId: number | null,
-  storyId: number | null,
-  verdict: string,
-  candidates: DecisionCandidate[],
-  receiptId: number | null,
-) {
-  await db`
-    INSERT INTO grouping_decisions (article_id, fact_id, story_id, verdict, candidates, receipt_id)
-    VALUES (${articleId}, ${factId}, ${storyId}, ${verdict}, ${db.json(candidates as never)}, ${receiptId})`;
-}
-
-/** A manual membership, or "keep standalone": either wins over any model decision. */
-export async function manualDecision(db: Db, articleId: string): Promise<{ factId: number | undefined } | null> {
-  const [manual] = await db<{ fact_id: number }[]>`SELECT fact_id FROM fact_articles WHERE article_id = ${articleId} AND manual LIMIT 1`;
-  if (manual) return { factId: Number(manual.fact_id) };
-  const [standalone] = await db`SELECT 1 FROM grouping_overrides WHERE article_id = ${articleId}`;
-  return standalone ? { factId: undefined } : null;
-}
-
-export async function lockCurrentRevision(db: Db, articleId: string, revision: number) {
-  const [current] = await db<{ revision: number }[]>`SELECT revision FROM articles WHERE id = ${articleId} FOR UPDATE`;
-  if (current?.revision !== revision) {
-    throw new GroupingSupersededError("Grouping input changed; the replacement revision has its own analysis");
-  }
-}
-
-export async function markGrouped(articleId: string, revision: number, selection?: SelectionValue, db: Db = sql) {
-  const done = await db`
-    UPDATE articles SET grouped_at = coalesce(grouped_at, now()), grouping_status = 'complete',
-      grouping_receipt_id = NULL, grouping_error = NULL,
-      selection_adds_value = CASE WHEN ${!!selection} THEN ${selection?.addsValue ?? null} ELSE selection_adds_value END,
-      selection_value_reason = CASE WHEN ${!!selection} THEN ${selection?.reason ?? null} ELSE selection_value_reason END
-    WHERE id = ${articleId} AND revision = ${revision}`;
-  if (!done.count) {
-    throw new GroupingSupersededError("Grouping input changed; the replacement revision has its own analysis");
-  }
 }
 
 // Micro-batcher for ephemeral 256d signal embeddings (10 texts per HTTP call, zero PG writes)
@@ -405,25 +310,6 @@ export function groupSignal(articleId: string, opts: SignalOptions = {}): Promis
   return promise;
 }
 
-interface SignalArticleRow {
-  id: string;
-  revision: number;
-  title: string;
-  url: string;
-  published_at: Date | null;
-  publication_time: string | null;
-  discovered_at: Date;
-  body_text: string | null;
-  x_post: { tweetId?: string; replyTo?: string | null; quoted?: { tweetId?: string | null; url?: string } | null } | null;
-  backfill: boolean;
-  processing_state: string;
-  source_id: string;
-  source_name: string;
-  signal_group_id: string | null;
-  first_party: boolean;
-  participation_mode: string;
-}
-
 const round3 = (n: number) => Math.round(n * 1000) / 1000;
 
 async function runGroupSignal(articleId: string, opts: SignalOptions): Promise<GroupResult> {
@@ -441,7 +327,7 @@ async function runGroupSignal(articleId: string, opts: SignalOptions): Promise<G
         );
       }
     }
-    await tx`UPDATE articles SET grouping_status = 'pending', grouped_at = NULL, grouping_error = NULL, grouping_receipt_id = NULL WHERE id = ${articleId}`;
+    await markGroupingPending(tx, articleId);
     return { revision: current.revision, hadPriorReceipt: current.grouping_receipt_id !== null };
   });
   if (!input) return { verdict: "skipped" };
@@ -450,12 +336,7 @@ async function runGroupSignal(articleId: string, opts: SignalOptions): Promise<G
   const forceSolo = input.hadPriorReceipt;
 
   try {
-    const [a] = await sql<SignalArticleRow[]>`
-      SELECT a.id, a.revision, a.title, a.url, a.published_at, a.publication_time, a.discovered_at, a.body_text,
-             a.x_post, a.backfill, a.processing_state, s.id AS source_id, s.name AS source_name, s.signal_group_id,
-             (s.tier = 'T1') AS first_party, s.participation_mode
-      FROM articles a JOIN sources s ON s.id = a.source_id WHERE a.id = ${articleId}`;
-    if (a && a.revision !== revision) throw new GroupingSupersededError("Grouping input changed before it was read");
+    const a = await readGroupingArticle(articleId, revision);
     if (!a) return { verdict: "skipped" };
 
     const observedAt = a.published_at ?? a.discovered_at;
@@ -680,15 +561,7 @@ async function runGroupSignal(articleId: string, opts: SignalOptions): Promise<G
     }
     return res;
   } catch (error) {
-    const kind = failureKind(error);
-    const waiting = shutdownSignal.signal.aborted || kind === "budget" || kind === "outage" || kind === "busy";
-    await sql`
-      UPDATE articles SET
-        grouping_status = ${waiting ? "pending" : "failed"},
-        grouped_at = NULL,
-        grouping_receipt_id = ${failedReceiptId(error)},
-        grouping_error = ${String(error).slice(0, 2000)}
-      WHERE id = ${articleId} AND revision = ${revision} AND grouping_status <> 'complete' AND ${!(error instanceof GroupingSupersededError)}`;
+    await recordGroupingFailure(articleId, revision, error);
     throw error;
   }
 }
@@ -743,7 +616,7 @@ async function ensureWaitingRingHydrated(): Promise<void> {
       published_at: Date | null;
       discovered_at: Date;
       publication_time: string | null;
-      x_post: SignalArticleRow["x_post"];
+      x_post: GroupingArticle["x_post"];
     }[]>`
       SELECT a.id, a.revision, a.source_id, (s.tier = 'T1') AS first_party,
              a.title, left(a.body_text, 400) AS body_text, a.url, a.published_at, a.discovered_at,

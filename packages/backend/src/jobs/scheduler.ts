@@ -5,12 +5,14 @@
 import { beijingParts } from "@aihot/contracts/time";
 import type { PgBoss } from "pg-boss";
 import { sql } from "../db.ts";
-import { errorSignature, logError } from "../lib/log-error.ts";
+import { logError } from "../lib/log-error.ts";
 import { shutdownSignal } from "../lib/shutdown.ts";
 import { notifyServerError, type Scheduled } from "../modules.ts";
 import { failureKind } from "../providers/receipts.ts";
-import { recordRun, STOP_TIMEOUT_MS } from "./queue.ts";
-import { runOwner } from "./runs.ts";
+import { STOP_TIMEOUT_MS } from "./queue.ts";
+import { recordScheduledRun, type ThrottleState } from "./runs.ts";
+
+export { recordScheduledRun };
 
 export const WORKER_SCHEDULES_KEY = "worker.schedules";
 
@@ -119,59 +121,6 @@ export function latestCronSlotBetween(cron: ParsedCron, afterMinuteMs: number, u
     if (matchesCron(cron, t)) return t;
   }
   return null;
-}
-
-interface ThrottleState {
-  lastPersistedAt: number;
-  lastWasError: boolean;
-  lastWasAnomaly: boolean;
-}
-
-/**
- * Runs a scheduled task and records its outcome in `job_runs`.
- * Low-frequency tasks (no `quietHeartbeatMs`) keep full `recordRun` semantics with an in-flight
- * `running` row for crash recovery; high-frequency tasks write a single row only on first run,
- * real work, anomaly, error/skip, recovery, or periodic heartbeat.
- */
-export async function recordScheduledRun(schedule: Scheduled, throttle: ThrottleState): Promise<void> {
-  if (schedule.quietHeartbeatMs === undefined) {
-    await recordRun(schedule.name, schedule.run);
-    return;
-  }
-  const startedAt = new Date();
-  const started = performance.now();
-  try {
-    const result = await schedule.run();
-    const finishedAt = new Date();
-    const worked = schedule.hasWork ? schedule.hasWork(result) : false;
-    const anomalous = schedule.isAnomaly ? schedule.isAnomaly(result) : false;
-    const dueHeartbeat = throttle.lastPersistedAt === 0 || (finishedAt.getTime() - throttle.lastPersistedAt >= schedule.quietHeartbeatMs);
-    const recovered = throttle.lastWasError || (throttle.lastWasAnomaly && !anomalous);
-    if (worked || anomalous || recovered || dueHeartbeat) {
-      const detail = result && typeof result === "object" && !Array.isArray(result) ? result : { result };
-      const owner = await runOwner();
-      await sql`INSERT INTO job_runs (job, started_at, finished_at, status, detail)
-                VALUES (${schedule.name}, ${startedAt}, ${finishedAt}, 'ok', ${sql.json({ ...detail, owner } as never)})`;
-      throttle.lastPersistedAt = finishedAt.getTime();
-    }
-    throttle.lastWasError = false;
-    throttle.lastWasAnomaly = anomalous;
-  } catch (error) {
-    const skipped = failureKind(error) === "budget";
-    if (!skipped) {
-      const logged = logError(error);
-      const sig = errorSignature({ scope: "worker", type: logged.type, message: logged.message, top: logged.top });
-      console.error(JSON.stringify({ level: "error", svc: "worker", release: process.env.AIHOT_RELEASE ?? "dev", msg: "scheduled job failed", job: schedule.name, ms: Math.round(performance.now() - started), sig, err: logged }));
-      notifyServerError({ source: "worker", phase: "job", msg: "scheduled job failed", job: schedule.name, ms: Math.round(performance.now() - started), error });
-    }
-    const finishedAt = new Date();
-    const owner = await runOwner();
-    await sql`INSERT INTO job_runs (job, started_at, finished_at, status, detail, error)
-              VALUES (${schedule.name}, ${startedAt}, ${finishedAt}, ${skipped ? "skipped" : "failed"}, ${sql.json({ owner })}, ${String(error).slice(0, 4000)})`;
-    throttle.lastPersistedAt = finishedAt.getTime();
-    throttle.lastWasError = true;
-    throw error;
-  }
 }
 
 export interface SchedulerHandle {
@@ -360,14 +309,14 @@ export async function startScheduler(
           } catch (error) {
             // If failure happened before the task ran (e.g. transient DB error inserting job_runs),
             // log and notify explicitly so no failure disappears without a trace.
-            if (!ranTask && failureKind(error) !== "budget") {
+            const budgetSkip = failureKind(error) === "budget";
+            if (!ranTask && !budgetSkip) {
               console.error(JSON.stringify({
                 level: "error", svc: "worker", release: process.env.AIHOT_RELEASE ?? "dev",
                 msg: "scheduled job bookkeeping failed", job: name, attempt, err: logError(error),
               }));
               notifyServerError({ source: "worker", phase: "job", msg: "scheduled job bookkeeping failed", job: name, error });
             }
-            const budgetSkip = failureKind(error) === "budget";
             const aborted = stopping || shutdownSignal.signal.aborted;
             if (!aborted && !budgetSkip && attempt < maxAttempts) {
               const proceed = await waitRetryDelay(retryDelayMs);

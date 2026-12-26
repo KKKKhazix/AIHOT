@@ -50,6 +50,35 @@ test("the worker warms the API's current public PNG without an HTTP server", asy
   assert.deepEqual(response.rawPayload, png);
   assert.equal(response.headers["cache-control"], "public, max-age=300, s-maxage=3600, must-revalidate");
 
+  // The reverse proxy can serve cached bytes only after the same visibility and ETag checks.
+  const previousAccel = process.env.MEDIA_ACCEL_REDIRECT;
+  const posterUrl = `/og/posters/${articleId}.png`;
+  const local = { remoteAddress: "127.0.0.1", headers: { "x-aihot-accel": "1" } };
+  try {
+    process.env.MEDIA_ACCEL_REDIRECT = "1";
+    const warm = await app.inject({ ...local, url: `/og/items/${articleId}.png` });
+    assert.equal(warm.headers["x-accel-redirect"], `/_internal_ogcache/${buckets[0]}/${files[0]}`);
+    assert.equal(warm.headers.etag, response.headers.etag);
+    const cold = await Promise.all(Array.from({ length: 4 }, () => app.inject({ ...local, url: posterUrl })));
+    const redirect = String(cold[0]!.headers["x-accel-redirect"]);
+    assert.match(redirect, /^\/_internal_ogcache\/([a-f0-9]{2})\/poster-\1[a-f0-9]{22}\.png$/);
+    for (const result of cold) {
+      assert.equal(result.statusCode, 200);
+      assert.equal(result.headers["x-accel-redirect"], redirect);
+      assert.equal(result.rawPayload.length, 0);
+    }
+    const direct = await app.inject({ ...local, remoteAddress: "192.0.2.2", url: posterUrl });
+    assert.equal(direct.headers["x-accel-redirect"], undefined);
+    assert.deepEqual(direct.rawPayload, await readFile(path.join(cache, redirect.slice("/_internal_ogcache/".length))));
+    assert.equal(cold[0]!.headers.etag, direct.headers.etag);
+    const fresh = await app.inject({ ...local, url: posterUrl, headers: { ...local.headers, "if-none-match": direct.headers.etag! } });
+    assert.equal(fresh.statusCode, 304);
+    assert.equal(fresh.headers["x-accel-redirect"], undefined);
+  } finally {
+    if (previousAccel == null) delete process.env.MEDIA_ACCEL_REDIRECT;
+    else process.env.MEDIA_ACCEL_REDIRECT = previousAccel;
+  }
+
   // Historical items (>24h) get 7-day shared CDN caching while keeping private max-age <= 300s.
   await sql`UPDATE publications SET timeline_at = now() - interval '3 days' WHERE article_id = ${articleId}`;
   const historical = await app.inject(`/og/items/${articleId}.png`);
@@ -97,6 +126,7 @@ test("the worker warms the API's current public PNG without an HTTP server", asy
   await sql`UPDATE publications SET visibility = 'withdrawn' WHERE article_id = ${articleId}`;
   assert.equal(await warmShareImage(articleId), false);
   assert.equal((await app.inject(`/og/items/${articleId}.png`)).statusCode, 404);
+  assert.equal((await app.inject(posterUrl)).statusCode, 404);
   assert.equal(await warmShareImage("missing-share-fixture"), false);
 
   await sql`UPDATE publications SET visibility = 'public' WHERE article_id = ${articleId}`;

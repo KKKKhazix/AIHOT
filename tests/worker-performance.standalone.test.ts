@@ -895,3 +895,57 @@ test("unified KeyedCircuit, WindowBudgetCircuit, and gzipped page snapshot store
   assert.equal(await prunePageSnapshots("ns", [{ key: "k1", contentHash: "h2" }], { minAgeMs: 0, now: Date.now() + 10_000 }), 0, "active hash is kept");
   assert.equal(await prunePageSnapshots("ns", [], { minAgeMs: 0, now: Date.now() + 10_000 }), 1, "expired unreferenced hash is reclaimed");
 });
+
+test("signal vocabulary keeps its two time windows, frequency cap and explicit cache invalidation", () => {
+  const index = new ActiveEditorialIndex();
+  const now = Date.UTC(2026, 10, 20);
+  const day = 86_400_000;
+  const insert = (id: number, story: number, age: number | null) => {
+    index.upsertMember(id, story, {
+      ...extractSignature({ id: String(id), title: "Test" }),
+      effMs: age === null ? null : now - age,
+      entities: new Set(["e" + id]),
+      rawProper: new Set(["n" + id]),
+      titleZh: new Set(["热词"]),
+      slotTokens: new Set(["P:" + id, "AD:" + id, "PV:" + id, "A:" + id, "B:" + id]),
+    }, null, { factTitle: "Test" });
+  };
+  insert(1, 1, 7 * day);
+  insert(2, 1, 7 * day + 1);
+  insert(3, 2, 14 * day);
+  insert(4, 2, 14 * day + 1);
+  insert(5, 3, null);
+  const sets = index.preFilterSets(now);
+  assert.deepEqual([...sets.entities], ["e1", "e2", "e3", "e5"]);
+  assert.deepEqual([...sets.proper], ["n1", "n5"]);
+  assert.deepEqual([...sets.slots].filter((s) => s.endsWith(":3")), ["P:3", "PV:3", "A:3", "B:3"]);
+  assert.equal(index.preFilterSets(now - 599_999), sets);
+  assert.equal(index.preFilterSets(now + 599_999), sets);
+  const expired = index.preFilterSets(now + 600_000);
+  assert.deepEqual([...expired.proper], ["n5"]);
+  assert.deepEqual([...expired.entities], ["e1", "e2", "e5"]);
+  for (let i = 6; i <= 28; i++) insert(i, 4, 0);
+  assert.deepEqual([...index.preFilterSets(now).discZh], ["热词"]);
+  insert(29, 4, 0);
+  assert.equal(index.preFilterSets(now).discZh.size, 0);
+  index.invalidateFact(29);
+  assert.deepEqual([...index.preFilterSets(now).discZh], ["热词"]);
+  index.mergeStory(4, 1);
+  index.invalidateStory(1);
+  assert.deepEqual([...index.preFilterSets(now).entities], ["e3", "e5"]);
+  assert.equal(index.size, 3);
+  index.clear();
+  assert.equal(index.preFilterSets(now).slots.size, 0);
+});
+
+test("fact recall indexes AD slots, while the signal vocabulary indexes P slots", () => {
+  const index = new ActiveEditorialIndex();
+  const signature = (id: string, slots: string[]) => ({
+    ...extractSignature({ id, title: "Test" }), entities: new Set<string>(), artifacts: new Set<string>(), slotTokens: new Set(slots),
+  });
+  index.upsertMember(1, 1, signature("first", ["P:x"]), null, { factTitle: "First" });
+  index.upsertMember(2, 2, signature("second", ["AD:x"]), null, { factTitle: "Second" });
+  const query = signature("query", ["P:x", "AD:x"]);
+  assert.deepEqual(index.recallFactCandidates(query, null).map((f) => f.factId), [2]);
+  assert.deepEqual([...index.preFilterSets().slots], ["P:x"]);
+});

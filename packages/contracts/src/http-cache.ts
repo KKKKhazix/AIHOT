@@ -3,6 +3,12 @@
 // scope-based invalidation matching.
 import { PUBLIC_API_CATEGORY_KEYS } from "./taxonomy.ts";
 
+/** Web, site API and share images switch to historical lifetimes together. Stories use the longer heat window. */
+export function isHistoricalDetail(timestamp: string | null | undefined, now = Date.now(), minAgeMs = 86_400_000): boolean {
+  const age = now - Date.parse(timestamp ?? "");
+  return Number.isFinite(age) && age >= minAgeMs;
+}
+
 export type PrecompressedEncoding = "br" | "gzip";
 
 /** Parse an Accept-Encoding header and pick the best supported pre-compressed encoding (or null for identity). */

@@ -35,6 +35,7 @@ type Rel = "SAME_OCCURRENCE" | "SAME_STORY" | "UNRELATED" | "ROUNDUP";
 let relation: Rel = "SAME_OCCURRENCE";
 let pairRelation: Rel | null = null;
 let answerAll = false;
+const grayBatchSizes: number[] = [];
 let selectionValueFn: ((user: string) => boolean) | null = null;
 
 const provider = await stub(async (_hit, req) => {
@@ -59,6 +60,7 @@ const provider = await stub(async (_hit, req) => {
     answer = { a: "发布", b: "发布", relation: pairRelation ?? relation, difference: "", confidence: 0.95 };
   } else {
     const ids = [...user.matchAll(/【候选 (C\d+)】/g)].map((m) => m[1]!);
+    grayBatchSizes.push(ids.length);
     answer = {
       decisions: ids.map((id, index) => ({
         id,
@@ -1278,6 +1280,35 @@ test("an account name that states its owner's product team sets neither their po
   const next = await groupArticle(await report("team-next", "OpenAI 发布旗舰模型 GPT-9.1，付费用户今日可用", details.replace("定价与上一代持平，", "")));
   assert.deepEqual([next.verdict, next.factId], ["same-fact", launch.factId]);
   assert.equal(provider.hits(), asked, "no report of the launch needs the model to join it");
+});
+
+test("a reset while gray judgment is pending reuses the verdict for the same candidate", async () => {
+  const topic = randomText();
+  const root = await storyWithRoot(topic, "gray-drift-root", { ageHours: 80 });
+  const query = await report("gray-drift-query", topic, topic);
+  const prev = relation;
+  relation = "UNRELATED";
+  const start = grayBatchSizes.length;
+  hold = gate();
+  asked = gate();
+  const pending = groupArticle(query);
+  try {
+    try {
+      await Promise.race([asked.promise, pending.then(() => assert.fail("expected gray judgment"))]);
+      await storyWithRoot(topic, "gray-drift-extra", { ageHours: 81 });
+      await activeEditorialIndex.ensureLoaded();
+    } finally {
+      hold.open();
+    }
+    const result = await pending;
+    assert.equal(result.verdict, "new-story");
+    assert.notEqual(result.storyId, root.storyId);
+    // The new root is assessed as a story core, then as a fact on retry. The first fact's answer
+    // stays usable. Counting requests alone would miss a third batch containing both facts.
+    assert.deepEqual(grayBatchSizes.slice(start), [1, 1, 1]);
+  } finally {
+    relation = prev;
+  }
 });
 
 test("DB reloadDirty reset adding a conflicting version to a targeted fact is caught under commit lock", async () => {

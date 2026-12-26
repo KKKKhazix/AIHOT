@@ -607,7 +607,7 @@ export function extractSignature(item: SignatureInput, pack: IndustryGroupingPac
   };
 }
 
-function setsIntersect<T>(a: ReadonlySet<T>, b: ReadonlySet<T>): boolean {
+export function setsIntersect<T>(a: ReadonlySet<T>, b: ReadonlySet<T>): boolean {
   if (a.size === 0 || b.size === 0) return false;
   const [small, big] = a.size <= b.size ? [a, b] : [b, a];
   for (const x of small) if (big.has(x)) return true;

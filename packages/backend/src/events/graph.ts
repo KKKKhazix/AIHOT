@@ -3,7 +3,7 @@
 // pre-filter / margin-guarded attachment. Zero DB, zero paid providers, zero network I/O.
 import { dotInt8, type ActionClass, type ConflictLevel, type IndustryGroupingPack, type Int8Vector } from "@aihot/contracts/grouping";
 import {
-  bilingualSim, extractSignature, hardConflictCheck, hasSharedSpecificSlot, idfPrior,
+  bilingualSim, extractSignature, hardConflictCheck, hasSharedSpecificSlot, idfPrior, setsIntersect,
   type CanonicalSignature, type SignatureInput,
 } from "./signature.ts";
 
@@ -95,13 +95,6 @@ export interface SignalAttachPlan {
 const STORY_FOLLOWUP_ACTIONS = new Set<ActionClass>(["LISTING", "BENCHMARK", "REVIEW", "RESPONSE", "TEASER", "MILESTONE"]);
 /** Actions where sharing a base model PV is expected across distinct platforms/tracks/hardware tests. */
 const NO_PV_AUTO_ACTIONS = new Set<ActionClass>(["LISTING", "REVIEW", "BENCHMARK"]);
-
-function setsIntersect<T>(a: ReadonlySet<T>, b: ReadonlySet<T>): boolean {
-  if (a.size === 0 || b.size === 0) return false;
-  const [small, big] = a.size <= b.size ? [a, b] : [b, a];
-  for (const x of small) if (big.has(x)) return true;
-  return false;
-}
 
 function setsEqual<T>(a: ReadonlySet<T>, b: ReadonlySet<T>): boolean {
   if (a.size !== b.size) return false;
@@ -466,6 +459,15 @@ export function evaluateStoryAttach(
   return { kind: "NEW_STORY", grayCandidates: [] };
 }
 
+// The fact index and signal vocabulary intentionally differ on AD and P slots.
+export function isFactSlot(tok: string): boolean {
+  return tok.startsWith("PV:") || tok.startsWith("AD:") || tok.startsWith("A:") || tok.startsWith("B:");
+}
+
+export function isSignalSlot(tok: string): boolean {
+  return tok.startsWith("PV:") || tok.startsWith("P:") || tok.startsWith("A:") || tok.startsWith("B:");
+}
+
 /**
  * Zero-cost pre-filter gate before micro-batched 256d embedding for hot_signal posts.
  */
@@ -480,7 +482,7 @@ export function passesSignalPreFilter(
   if (setsIntersect(sig.entities, activeEntities)) return true;
   if (setsIntersect(sig.rawProper, activeProper)) return true;
   for (const tok of sig.slotTokens) {
-    if ((tok.startsWith("PV:") || tok.startsWith("P:") || tok.startsWith("A:") || tok.startsWith("B:")) && activeSlots.has(tok)) {
+    if (isSignalSlot(tok) && activeSlots.has(tok)) {
       return true;
     }
   }
@@ -629,7 +631,7 @@ export function runOfflineCgUf(
       if (c !== null && c >= THRESHOLDS.signalMinCos) cands.add(prevId);
     }
     for (const tok of sig.slotTokens) {
-      if (tok.startsWith("PV:") || tok.startsWith("AD:") || tok.startsWith("A:") || tok.startsWith("B:")) {
+      if (isFactSlot(tok)) {
         const list = inv.get(tok);
         if (list) for (let i = Math.max(0, list.length - 30); i < list.length; i++) cands.add(list[i]!);
       }
@@ -734,7 +736,7 @@ export function runOfflineCgUf(
     }
 
     for (const tok of sig.slotTokens) {
-      if (tok.startsWith("PV:") || tok.startsWith("AD:") || tok.startsWith("A:") || tok.startsWith("B:")) {
+      if (isFactSlot(tok)) {
         let list = inv.get(tok);
         if (!list) { list = []; inv.set(tok, list); }
         list.push(u);

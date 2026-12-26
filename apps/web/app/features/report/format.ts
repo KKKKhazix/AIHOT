@@ -20,6 +20,15 @@ export function kindFromPath(pathname: string): ReportKind {
   return "daily";
 }
 
+/** The phone back button names the edition on both the latest and the dated routes. */
+export const reportScreen = {
+  tab: "daily" as const,
+  name: (path: string) => {
+    const kind = kindFromPath(path);
+    return L(REPORT_NAMES[kind], REPORT_NAMES_EN[kind]);
+  },
+};
+
 /** What a kind of report is called: "日报" / "Daily". */
 export const kindName = (kind: ReportKind, locale: Locale): string => (locale === "en" ? REPORT_NAMES_EN : REPORT_NAMES)[kind];
 

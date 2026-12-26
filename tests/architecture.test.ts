@@ -4,21 +4,24 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { assertNoViolations, sourceFiles, stripComments, topLevelCalls, type Violation } from "./source-checks.ts";
+import { assertNoViolations, sourceFiles, stripComments, topLevelCalls, webFiles, type Violation } from "./source-checks.ts";
 import {
+  asyncProviderExports,
   engineRetentionPrunedTables,
   EPHEMERAL_TABLE_PATTERN,
   moduleRetentionPrunedTables,
+  PAID_CALLS,
+  paidTransactionViolations,
   pendingRemovalColumnWriteViolations,
   pgBossScheduleViolations,
   publicCacheViolations,
   sharedFetchAndCircuitViolations,
+  unreceiptedFetchViolations,
 } from "./arch-guards.ts";
 import { LARGE_BLOB_COLUMN_PATTERN } from "../scripts/migration-safety.ts";
 import { presentationAssertions, rawLoaderPaths } from "./lesson-checks.ts";
 import { clockViolationsByFile } from "./test-clock.ts";
 import { after, test } from "node:test";
-import { parse } from "@babel/parser";
 import { importCycles, staticImportGraph, workspaceImportPath } from "./import-graph.ts";
 import { fontSizeViolations } from "./font-size.ts";
 import { cssMotionTokens, motionViolations } from "./motion.ts";
@@ -119,6 +122,13 @@ test("web routes stay isolated from backend internals and the in-process SSR bri
   assert.deepEqual(bridgeViolations, [], "apps/api/src/http/web.ts 只负责进程内分发只读请求与渲染页面，不得直接引入数据库、写模块或付费 provider");
 });
 
+test("module server code and shared rules never depend on web implementations", () => {
+  const web = /^(?:apps\/web\/|modules\/[^/]+\/web(?:\.|\/|$)|site\/modules\/web(?:\.|$))/;
+  const found = violations(modules().filter(({ file }) => !web.test(file)), (file, spec) =>
+    web.test(workspaceImportPath(file, spec) ?? ""));
+  assert.deepEqual(found, [], "模块中的格式化和同步规则由前后端共用时，放入模块的 shared/，不要让后台反向依赖网页");
+});
+
 test("packages never import the apps, contracts stay pure, and nothing below the admin imports it", () => {
   assert.deepEqual(violations(sources("packages"), (file, spec) => workspaceImportPath(file, spec)?.startsWith("apps/") === true),
     [], "共享包依赖应用代码，请将共用定义放回业务包或契约");
@@ -157,13 +167,13 @@ test("backend directories keep decoupled boundaries and shutdownSignal has one s
 // Public routes read through the public read faces; the rest are the reader's own writes (feedback) and
 // the image proxy. Admin and ingest routes may call any backend use case.
 const PRIVATE_ROUTES = new Set(["admin-auth.ts", "ingest.ts"]);
+const publicRoutes = () => sources("apps/api/src/routes").filter(({ file }) => !PRIVATE_ROUTES.has(path.posix.basename(file)));
 const PUBLIC_READS = [
   /^publication\//, /^site\//, /^lib\//, /^config\.ts$/, /^operations\/feedback\.ts$/, /^media\//, /^jobs\/queue\.ts$/, /^modules\.ts$/,
 ];
 
 test("public routes read content only through the public read layer", () => {
-  const routes = sources("apps/api/src/routes").filter(({ file }) => !PRIVATE_ROUTES.has(path.posix.basename(file)));
-  const found = violations(routes, (file, spec) => {
+  const found = violations(publicRoutes(), (file, spec) => {
     const target = backendPath(file, spec);
     return target !== null && !PUBLIC_READS.some((allowed) => allowed.test(target));
   });
@@ -281,8 +291,8 @@ test("WeChat post identity is decoded only by lib/url.ts", () => {
 const PRODUCTION = ["packages/backend/src", "packages/contracts/src", "apps/api/src", "apps/worker/src", "apps/web/app"];
 /** The site's modules (modules/<name>/), their tests and local tools left out. */
 const modules = (kind?: RegExp) => (existsSync(path.join(ROOT, "modules")) ? sources("modules", kind).filter(({ file }) => !/\/(tests|scripts)\//.test(file)) : []);
-/** The modules' pages: each one's web.tsx and web/ folder. */
-const moduleWeb = (kind?: RegExp) => modules(kind).filter(({ file }) => /^modules\/[^/]+\/web(?:\.|\/)/.test(file));
+/** Module components and rules that also ship to browsers. */
+const moduleWeb = (kind?: RegExp) => modules(kind).filter(({ file }) => /^modules\/[^/]+\/(?:web(?:\.|\/)|shared\/)/.test(file));
 const production = () => [...PRODUCTION.flatMap((dir) => sources(dir)), ...modules()];
 const words = (text: string) => new Set(text.match(/[A-Za-z_][A-Za-z0-9_]*/g));
 
@@ -569,7 +579,7 @@ test("single-source server primitives are not duplicated across backend and API"
 
   const jinaUrl = serverCode.filter(({ file, text }) =>
     file !== `${BACKEND}/providers/jina.ts` && /r\.jina\.ai/i.test(stripComments(text))).map(({ file }) => file);
-  assert.deepEqual(jinaUrl, [], "reference Jina Reader through providers/jina.ts (JINA_PREFIX / fetchViaJina)");
+  assert.deepEqual(jinaUrl, [], "reference Jina Reader through providers/jina.ts (JINA_PREFIX / jinaRead)");
 
   const screenshotDir = serverCode.filter(({ file, text }) =>
     file !== `${BACKEND}/operations/feedback.ts` && /["'`]feedback-screenshots["'`]/.test(stripComments(text))).map(({ file }) => file);
@@ -885,14 +895,12 @@ test("public web loaders use loadOr404, meta titles use titled/pageMeta, and tou
   assert.deepEqual(manualMeta, [], "public and gray route meta() exports must build metadata through pageMeta() from lib/seo.ts");
 });
 
+const providerFiles = () => sources(`${BACKEND}/providers`).filter(({ file }) =>
+  !file.endsWith("/receipts.ts") && !file.endsWith("/circuit.ts") && !file.endsWith("/prices.ts"));
+
 test("public read code never transitively imports paid providers", () => {
   const graph = staticImportGraph();
-  const paidProviders = new Set([
-    `${BACKEND}/providers/llm.ts`,
-    `${BACKEND}/providers/embeddings.ts`,
-    `${BACKEND}/providers/jina.ts`,
-    `${BACKEND}/providers/socialdata.ts`,
-  ]);
+  const paidProviders = providerFiles().map(({ file }) => file);
   const reachable = (start: string): Set<string> => {
     const seen = new Set<string>([start]);
     const stack = [start];
@@ -904,12 +912,18 @@ test("public read code never transitively imports paid providers", () => {
     }
     return seen;
   };
+  const publication = [...graph.keys()].filter(file => file.startsWith(`${BACKEND}/publication/`));
+  const web = webFiles();
+  assert.ok(publication.length && web.length, "未找到出版或网页源码");
   const publicEntries = [
-    ...sourceFiles(`${BACKEND}/publication/**/*.ts`),
-    ...["v1.ts", "agent.ts", "feeds.ts", "mcp.ts", "static.ts", "media.ts"].map((f) => `apps/api/src/routes/${f}`),
+    ...publication,
+    ...web,
+    ...[...graph.keys()].filter(file => /^modules\/[^/]+\/backend\/(?:read|site)\.ts$/.test(file)),
+    // Feedback is a write that starts moderation after commit.
+    ...publicRoutes().map(({ file }) => file).filter(file => !file.endsWith("/feedback.ts")),
     "apps/api/src/http/web.ts",
-    ...sourceFiles("apps/web/app/**/*.{ts,tsx}"),
-  ].filter((f) => graph.has(f));
+  ];
+  for (const file of [...publicEntries, ...paidProviders]) assert.ok(graph.has(file), `依赖检查漏掉了 ${file}`);
   const found: string[] = [];
   for (const entry of publicEntries) {
     const reach = reachable(entry);
@@ -921,47 +935,7 @@ test("public read code never transitively imports paid providers", () => {
 });
 
 test("paid providers route through receipts and restrict unknown-outcome re-billing to recover.ts and llm.ts", () => {
-  const providerFiles = sources(`${BACKEND}/providers`).filter(({ file }) =>
-    !file.endsWith("/receipts.ts") && !file.endsWith("/circuit.ts") && !file.endsWith("/prices.ts"));
-  const fetchCallNames = new Set(["fetch", "httpFetch", "guardedFetch"]);
-  const bypassing: string[] = [];
-  for (const { file, text } of providerFiles) {
-    const ast = parse(text, { sourceType: "module", plugins: ["typescript"] });
-    type AstNode = { type: string; loc?: { start: { line: number } }; [key: string]: unknown };
-    const passedToPaid = new Set<string>();
-    const collectPassed = (node: AstNode) => {
-      if (node.type === "CallExpression" && (node.callee as AstNode).type === "Identifier" && (node.callee as AstNode).name === "paidRequest") {
-        const arg = (node.arguments as AstNode[])[1];
-        if (arg?.type === "Identifier") passedToPaid.add(String(arg.name));
-      }
-      for (const key of Object.keys(node)) {
-        if (key === "loc" || key === "start" || key === "end" || key === "extra" || key.endsWith("Comments")) continue;
-        const v = node[key];
-        if (Array.isArray(v)) { for (const x of v) if (x && typeof x === "object" && typeof (x as AstNode).type === "string") collectPassed(x as AstNode); }
-        else if (v && typeof v === "object" && typeof (v as AstNode).type === "string") collectPassed(v as AstNode);
-      }
-    };
-    collectPassed(ast.program as unknown as AstNode);
-
-    const checkCalls = (node: AstNode, insidePaid: boolean) => {
-      let nextPaid = insidePaid;
-      if (node.type === "CallExpression" && (node.callee as AstNode).type === "Identifier") {
-        const name = String((node.callee as AstNode).name);
-        if (name === "paidRequest") nextPaid = true;
-        else if (fetchCallNames.has(name) && !insidePaid) bypassing.push(`${file}:${node.loc?.start.line ?? 0} calls ${name}() outside paidRequest()`);
-      }
-      if (node.type === "VariableDeclarator" && (node.id as AstNode).type === "Identifier" && passedToPaid.has(String((node.id as AstNode).name))) nextPaid = true;
-      if (node.type === "FunctionDeclaration" && (node.id as AstNode | null)?.type === "Identifier" && passedToPaid.has(String((node.id as AstNode).name))) nextPaid = true;
-      for (const key of Object.keys(node)) {
-        if (key === "loc" || key === "start" || key === "end" || key === "extra" || key.endsWith("Comments")) continue;
-        const v = node[key];
-        if (Array.isArray(v)) { for (const x of v) if (x && typeof x === "object" && typeof (x as AstNode).type === "string") checkCalls(x as AstNode, nextPaid); }
-        else if (v && typeof v === "object" && typeof (v as AstNode).type === "string") checkCalls(v as AstNode, nextPaid);
-      }
-    };
-    checkCalls(ast.program as unknown as AstNode, false);
-  }
-  assert.deepEqual(bypassing, [], "every paid external provider fetch must execute inside paidRequest() in providers/receipts.ts");
+  assertNoViolations(new Map(providerFiles().map(({ file, text }) => [file, unreceiptedFetchViolations(file, text)])));
 
   const serverFiles = [...sources(BACKEND), ...sources("apps/api/src"), ...sources("apps/worker/src"), ...modules()];
   const illegalRelease = serverFiles.filter(({ file, text }) =>
@@ -979,50 +953,11 @@ test("paid providers route through receipts and restrict unknown-outcome re-bill
 });
 
 test("paid provider calls never run inside sql.begin transactions", () => {
-  const paidCallNames = new Set([
-    "chatJson", "chatText", "embed", "embedTexts", "embedBatch",
-    "ensureEmbeddings", "ensureInt8Embeddings", "embedTextsEphemeral",
-    "fetchViaJina", "paidRequest", "fetchXPosts", "fetchXUser", "fetchXThread", "socialDataRequest",
-  ]);
-  const found: string[] = [];
-  for (const { file, text } of [...sources(BACKEND), ...modules()]) {
-    if (file.endsWith("providers/receipts.ts") || !text.includes("sql.begin")) continue;
-    const ast = parse(text, { sourceType: "module", plugins: ["typescript", ...(file.endsWith(".tsx") ? ["jsx" as const] : [])] });
-    const importedPaid = new Set<string>();
-    for (const node of ast.program.body) {
-      if (node.type === "ImportDeclaration" && /providers\/(?:llm|embeddings|jina|socialdata|dajiala|receipts)(?:\.ts)?$/.test(node.source.value)) {
-        for (const spec of node.specifiers) {
-          if (spec.type === "ImportSpecifier" && spec.imported.type === "Identifier" && paidCallNames.has(spec.imported.name)) {
-            importedPaid.add(spec.local.name);
-          }
-        }
-      }
-    }
-    if (!importedPaid.size) continue;
-    type AstNode = { type: string; loc?: { start: { line: number } }; [key: string]: unknown };
-    const walk = (node: AstNode, inTx: boolean) => {
-      if (node.type === "CallExpression") {
-        const callee = node.callee as AstNode;
-        if (callee.type === "MemberExpression"
-          && (callee.object as AstNode).type === "Identifier" && (callee.object as AstNode).name === "sql"
-          && (callee.property as AstNode).type === "Identifier" && (callee.property as AstNode).name === "begin") {
-          for (const arg of (node.arguments as AstNode[])) walk(arg, true);
-          return;
-        }
-        if (inTx && callee.type === "Identifier" && importedPaid.has(callee.name as string)) {
-          found.push(`${file}:${node.loc?.start.line ?? 0} calls ${String(callee.name)}() inside sql.begin`);
-        }
-      }
-      for (const key of Object.keys(node)) {
-        if (key === "loc" || key === "start" || key === "end" || key === "extra" || key.endsWith("Comments")) continue;
-        const value = node[key];
-        if (Array.isArray(value)) { for (const item of value) if (item && typeof item === "object" && typeof (item as AstNode).type === "string") walk(item as AstNode, inTx); }
-        else if (value && typeof value === "object" && typeof (value as AstNode).type === "string") walk(value as AstNode, inTx);
-      }
-    };
-    walk(ast.program as unknown as AstNode, false);
-  }
-  assert.deepEqual(found, [], "do not hold a database transaction open across paid network calls");
+  const exports = providerFiles().flatMap(({ file, text }) => asyncProviderExports(file, text));
+  const billable = exports.filter(name => name !== "pruneExpiredEmbeddings");
+  assert.deepEqual(PAID_CALLS, new Set([...billable, "paidRequest"]), "classify new async provider functions in PAID_CALLS");
+  const callers = [...sources(BACKEND), ...sources("apps/api/src"), ...sources("apps/worker/src"), ...modules()].filter(({ file }) => !file.endsWith("providers/receipts.ts"));
+  assertNoViolations(new Map(callers.map(({ file, text }) => [file, paidTransactionViolations(file, text)])));
 });
 
 test("only the worker enables pg-boss supervision", () => {

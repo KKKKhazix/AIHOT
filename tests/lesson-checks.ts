@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { sourceFiles, type Violation } from "./source-checks.ts";
+import { MODULE_WEB_PATHS, sourceFiles, type Violation } from "./source-checks.ts";
 
 const root = new URL("../", import.meta.url);
 const read = (file: string) => readFileSync(new URL(file, root), "utf8");
@@ -7,7 +7,7 @@ const read = (file: string) => readFileSync(new URL(file, root), "utf8");
 /** Only a URL built from the incoming request identifies a route. Links to other sites can read their own pathname. */
 export function rawLoaderPaths(): string[] {
   const found: string[] = [];
-  for (const file of sourceFiles("apps/web/app", "modules/*/web.*", "modules/*/web/**")) {
+  for (const file of sourceFiles("apps/web/app", ...MODULE_WEB_PATHS)) {
     if (!/\.tsx?$/.test(file) || file.includes("/tests/")) continue;
     const text = read(file);
     if (!text.includes("pathname") || !text.includes("loader")) continue;

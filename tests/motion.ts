@@ -1,7 +1,7 @@
 // The site's one motion language (apps/web/app/app.css, "Motion"): every change of state moves on one of its
 // curves and lengths. Written by hand, it drifted into a dozen curves and timings, each place deciding again.
 import { readFileSync } from "node:fs";
-import { sourceFiles, type Violation } from "./source-checks.ts";
+import { MODULE_WEB_PATHS, sourceFiles, type Violation } from "./source-checks.ts";
 
 const APP_CSS = "apps/web/app/app.css";
 const MOTION_TS = "apps/web/app/lib/motion.ts";
@@ -10,7 +10,7 @@ const css = readFileSync(new URL("../" + APP_CSS, import.meta.url), "utf8");
 /** Every class an `fx-*`, `anim-*` or `animate-*` name can refer to: defined in a stylesheet, or Tailwind's spinner. */
 function definedAnimationClasses(): Set<string> {
   const names = new Set(["animate-spin"]);
-  for (const file of sourceFiles("apps/web/app", "modules/*/web/**")) {
+  for (const file of sourceFiles("apps/web/app", ...MODULE_WEB_PATHS)) {
     if (!file.endsWith(".css")) continue;
     for (const m of readFileSync(new URL("../" + file, import.meta.url), "utf8").matchAll(/\.((?:fx|anim|animate)-[\w-]+)/g)) names.add(m[1]!);
   }
@@ -37,7 +37,7 @@ const RULES: Array<{ test: RegExp; fix: string; css?: boolean; script?: boolean 
 export function motionViolations() {
   const defined = definedAnimationClasses();
   const result = new Map<string, Violation[]>();
-  for (const file of sourceFiles("apps/web", "modules/*/web.*", "modules/*/web/**", "site")) {
+  for (const file of sourceFiles("apps/web", ...MODULE_WEB_PATHS, "site")) {
     if (!/\.(?:[jt]sx?|css)$/.test(file) || /\/(?:tests?|__tests__|build)\//.test(file)) continue;
     if (file === MOTION_TS) continue;
     const isCss = file.endsWith(".css");

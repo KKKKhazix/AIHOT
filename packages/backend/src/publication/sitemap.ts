@@ -6,6 +6,7 @@
 // once its full atomic copy is ready in English (matching publication/english.ts) and, for items, only
 // when the page is not a Chinese-origin body-stripped stub. Process and HTTP caches share one five-minute
 // deadline; a saved copy may bridge a restart only for the remainder of that original lifetime.
+import type { StoredReport } from "../reports/content.ts";
 import { mkdir, readFile, stat, utimes, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { STORY_INDEX_MIN_SOURCES } from "@aihot/contracts/site";
@@ -188,7 +189,7 @@ async function loadCoreEntries(at: Date, forSitemap: boolean): Promise<Entry[]> 
 
   const needReportContent = ENGLISH !== null;
   const reports = forSitemap
-    ? await sql<{ kind: ReportKind; key: string; t: Date; changed: Date; content?: Record<string, any>; revision?: string }[]>`
+    ? await sql<{ kind: ReportKind; key: string; t: Date; changed: Date; content?: StoredReport; revision?: string }[]>`
         SELECT r.kind, r.key,
           greatest(r.updated_at, r.generated_at) AS t,
           greatest(r.updated_at, r.generated_at, citations.max_updated_at) AS changed
@@ -198,7 +199,7 @@ async function loadCoreEntries(at: Date, forSitemap: boolean): Promise<Entry[]> 
           FROM publications p WHERE p.article_id IN (
             SELECT value #>> '{}' FROM jsonb_path_query(r.content, '$.**.itemId') AS cited(value))
         ) citations ON true ORDER BY r.kind, r.key DESC`
-    : await sql<{ kind: ReportKind; key: string; t: Date; changed: Date; content?: Record<string, any>; revision?: string }[]>`
+    : await sql<{ kind: ReportKind; key: string; t: Date; changed: Date; content?: StoredReport; revision?: string }[]>`
         SELECT r.kind, r.key,
           greatest(r.updated_at, r.generated_at) AS t,
           greatest(r.updated_at, r.generated_at) AS changed,
@@ -246,7 +247,7 @@ async function loadCoreEntries(at: Date, forSitemap: boolean): Promise<Entry[]> 
       ? await (async () => {
           const recentKeys = reports.filter((r) => r.changed.getTime() >= since);
           if (!recentKeys.length) return [];
-          return sql<{ kind: ReportKind; key: string; content: Record<string, any> }[]>`
+          return sql<{ kind: ReportKind; key: string; content: StoredReport }[]>`
             SELECT r.kind, r.key, r.content FROM reports r
             JOIN jsonb_to_recordset(${sql.json(recentKeys.map((r) => ({ kind: r.kind, key: r.key })))}) AS wanted(kind text, key text)
               ON wanted.kind = r.kind AND wanted.key = r.key`;

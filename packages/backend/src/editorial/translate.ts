@@ -200,7 +200,7 @@ async function suppressFromTranslation(articleId: string, revision: number, rece
   });
 }
 
-export async function translateArticle(articleId: string, expectedRevision?: number, concurrency = 3, signal = shutdownSignal.signal): Promise<TranslateResult> {
+export async function translateArticle(articleId: string, expectedRevision?: number, concurrency = 3, signal: AbortSignal = shutdownSignal.signal): Promise<TranslateResult> {
   const [row] = await sql<{ revision: number; channel: string; language: string | null; body_html: string | null; body_text: string | null; x_post: { text?: string } | null; x_article: { title?: string; text?: string; html?: string } | null; title: string; selected: boolean; body_mode: string; visibility: string }[]>`
     SELECT a.revision, p.channel, a.language, a.body_html, a.body_text, a.x_post, a.x_article, p.title, p.selected, p.body_mode, p.visibility
     FROM publications p JOIN articles a ON a.id = p.article_id WHERE p.article_id = ${articleId}

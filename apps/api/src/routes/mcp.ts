@@ -16,7 +16,7 @@ import { z } from "zod";
 import { DEPLOYMENT, POLICY, SITE } from "@aihot/site";
 import { ENGLISH } from "@aihot/contracts/english";
 import type { Locale } from "@aihot/contracts/i18n";
-import { isReportKey, REPORT_NAMES, REPORT_NAMES_EN } from "@aihot/contracts/reports";
+import { isReportKey } from "@aihot/contracts/reports";
 import { PUBLIC_INTERFACE_VERSION } from "@aihot/contracts/http-policy";
 import { MCP_TOOL_NAMES as T, mcpToolName } from "@aihot/contracts/mcp";
 import { PUBLIC_API_CATEGORY_KEYS } from "@aihot/contracts/taxonomy";
@@ -34,6 +34,7 @@ import { dailyWithNotes, v1Period } from "@aihot/backend/publication/reports";
 import * as english from "@aihot/backend/publication/english";
 import { serverModules } from "@aihot/backend/modules";
 import { inLanguage } from "./v1.ts";
+import { missingPeriod, PERIOD_ROUTES } from "./periods.ts";
 
 /** What each tool is for, in the order the instructions name them; the modules' come last. */
 const USES = [
@@ -271,9 +272,9 @@ function registerTools(server: McpServer) {
   );
 
   for (const p of [
-    { kind: "weekly", tool: T.weekly, input: WEEKLY_INPUT, key: (a: { week?: string }) => a.week, form: "有效的 ISO 周（例如 2026-W39）", formEn: "a real ISO week such as 2026-W39",
+    { ...PERIOD_ROUTES.weekly, tool: T.weekly, input: WEEKLY_INPUT,
       description: `Get ${SITE.name}'s edited weekly report: the week's most important events chosen from its dailies, grouped by section, with an overview. Use this for what happened this week or in a given ISO week; omit week for the latest.` },
-    { kind: "monthly", tool: T.monthly, input: MONTHLY_INPUT, key: (a: { month?: string }) => a.month, form: "有效的月份（例如 2026-09）", formEn: "a real month such as 2026-09",
+    { ...PERIOD_ROUTES.monthly, tool: T.monthly, input: MONTHLY_INPUT,
       description: `Get ${SITE.name}'s edited monthly report: the month's most important events chosen from its dailies, grouped by section, with an overview. Use this for what happened this month or in a given month; omit month for the latest.` },
   ] as const) {
     server.registerTool(
@@ -282,17 +283,12 @@ function registerTools(server: McpServer) {
       safe(p.tool, async (args: { week?: string; month?: string; lang?: Locale }) => {
         const lang = langOf(args);
         const en = lang === "en";
-        const name = REPORT_NAMES_EN[p.kind].toLowerCase();
-        const key = p.key(args);
+        const key = args[p.param];
         if (key && !isReportKey(p.kind, key)) return fail("invalid_request", en ? `${key} is not ${p.formEn}.` : `${key} 不是${p.form}。`);
-        const scopePath = p.kind === "weekly" ? "/api/v1/weeklies" : "/api/v1/monthlies";
+        const scopePath = `/api/v1/${p.path}`;
         return recent(`${p.kind}:${lang}:${key ?? "latest"}`, scopePath, async () => {
           const read = await v1Period(p.kind, key ?? "latest");
-          if (!read) {
-            return fail("not_found", key
-              ? (en ? `There is no ${name} for ${key}; don't pass off another issue.` : `没有 ${key} 的${REPORT_NAMES[p.kind]}；不要换一期冒充。`)
-              : (en ? `No ${name} has been published yet.` : `还没有发布过${REPORT_NAMES[p.kind]}。`));
-          }
+          if (!read) return fail("not_found", missingPeriod(p.kind, lang, key));
           const body = await both(read, (by) => english.v1PeriodAnswer(p.kind, by), lang);
           return ok(periodAnswer(body.text.report, p.kind, "mcp", lang), body.json);
         }, !!key);

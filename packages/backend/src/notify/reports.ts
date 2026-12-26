@@ -1,4 +1,4 @@
-import type { ReportDetail } from "@aihot/contracts/reports";
+import { reportIssueName, type ReportDetail } from "@aihot/contracts/reports";
 import { SITE } from "@aihot/site";
 import { config, credential } from "../config.ts";
 import { sql } from "../db.ts";
@@ -7,8 +7,6 @@ import { dailyUrl, periodUrl } from "../publication/links.ts";
 import { loadReport } from "../publication/reports.ts";
 import { dueDaily, dueMonthly, dueWeekly } from "../reports/compose.ts";
 import { deliverContent, FEISHU_REPORT_TARGET } from "./deliver.ts";
-
-const labels = { daily: "日报", weekly: "周报", monthly: "月报" } as const;
 
 const paragraph = (content: string) => ({ tag: "div", text: { tag: "plain_text", content } });
 const button = (label: string, url: string, type: "primary" | "default") => ({
@@ -68,7 +66,7 @@ export async function pushDueReports(now = new Date()) {
     const report = await loadReport(kind, key);
     if (!report) continue;
     const text = [report.lead?.title, report.overview || report.lead?.leadParagraph].filter(Boolean).join("\n\n").slice(0, 800);
-    const title = `${SITE.name} ${labels[kind]} · ${key}`;
+    const title = reportIssueName(SITE.name, kind, key);
     const cards = kind === "daily" ? dailyCards(report, title, text) : [card(title, [
       ...(text ? [paragraph(text)] : []), button("阅读完整报告", periodUrl(kind, key), "primary"),
     ])];

@@ -4,6 +4,7 @@
 // keep one copy of an image whatever its query.
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { ENGLISH, READER_LANGUAGES, WAITING_ENGLISH_SECONDS, needsEnglish } from "@aihot/contracts/english";
+import { isHistoricalDetail } from "@aihot/contracts/http-cache";
 import { namesEn, type Locale } from "@aihot/contracts/i18n";
 import { isReportKey, isReportKind, REPORT_NAMES, REPORT_NAMES_EN, reportDateLabel, reportDateLabelEn } from "@aihot/contracts/reports";
 import { topicDefinition, topicName } from "@aihot/contracts/taxonomy";
@@ -13,8 +14,8 @@ import { itemOgCard, itemPoster, loadItemShare } from "@aihot/backend/publicatio
 import { loadReport } from "@aihot/backend/publication/reports";
 import { findTopic, TOPIC_GROUPS, TOPICS } from "@aihot/backend/publication/topics";
 import { HEAT_WINDOW_HOURS, loadStoryShare, resolveStory } from "@aihot/backend/publication/stories";
-import { findOgFile, ogCacheRelPath, ogEtag, renderOg, type OgCard } from "@aihot/backend/media/og";
-import { posterEtag, renderPoster } from "@aihot/backend/media/poster";
+import { ensureOgFile, findOgFile, ogEtag, renderOg, type OgCard } from "@aihot/backend/media/og";
+import { ensurePosterFile, posterEtag, renderPoster } from "@aihot/backend/media/poster";
 import { CARDS, REPORTS, SITE, subjectAfter, withSubject } from "@aihot/site";
 import { etagMatches } from "../http/respond.ts";
 import { canAccelRedirect } from "./media.ts";
@@ -38,15 +39,12 @@ const PAGES: Record<Locale, Record<string, OgCard>> = {
  */
 const CONTENT_IMAGE_CACHE = "public, max-age=300, s-maxage=3600, must-revalidate";
 const HISTORICAL_IMAGE_CACHE = "public, max-age=300, s-maxage=604800, must-revalidate";
-const HISTORICAL_AGE_MS = 24 * 3600_000;
 const STORY_HISTORICAL_AGE_MS = HEAT_WINDOW_HOURS * 3600_000;
 /** An English card whose words are not all in English yet: kept a minute, so it turns English soon after they are. */
 const WAITING_IMAGE_CACHE = `public, max-age=${WAITING_ENGLISH_SECONDS}, s-maxage=${WAITING_ENGLISH_SECONDS}, must-revalidate`;
 
-function contentImageCache(timestamp: string | null | undefined, allowHistorical = true, minAgeMs = HISTORICAL_AGE_MS): string {
-  if (!allowHistorical) return CONTENT_IMAGE_CACHE;
-  const ageMs = Date.now() - Date.parse(timestamp ?? "");
-  return Number.isFinite(ageMs) && ageMs >= minAgeMs ? HISTORICAL_IMAGE_CACHE : CONTENT_IMAGE_CACHE;
+function contentImageCache(timestamp: string | null | undefined, allowHistorical = true, minAgeMs?: number): string {
+  return allowHistorical && isHistoricalDetail(timestamp, Date.now(), minAgeMs) ? HISTORICAL_IMAGE_CACHE : CONTENT_IMAGE_CACHE;
 }
 
 const images = new Map<string, Buffer>();
@@ -102,17 +100,15 @@ function pngFor(tag: string, render: () => Promise<{ png: Buffer }>) {
   return pending;
 }
 
-async function accelPathFor(fileName: string, render: () => Promise<{ png: Buffer }>): Promise<string> {
+type EnsureImageFile = () => Promise<{ relPath: string }>;
+
+async function accelPathFor(fileName: string, ensureFile: EnsureImageFile): Promise<string> {
   const cached = await findOgFile(fileName);
   if (cached) return cached.relPath;
   let pending = renderingFile.get(fileName);
   if (!pending) {
-    pending = withRenderSlot(async () => {
-      const hit = await findOgFile(fileName);
-      if (hit) return hit.relPath;
-      await render();
-      return (await findOgFile(fileName))?.relPath ?? ogCacheRelPath(fileName);
-    }).finally(() => renderingFile.delete(fileName));
+    // A file can appear while queued. The backend checks both sharded and legacy paths again.
+    pending = withRenderSlot(ensureFile).then(({ relPath }) => relPath).finally(() => renderingFile.delete(fileName));
     renderingFile.set(fileName, pending);
   }
   return pending;
@@ -121,12 +117,12 @@ async function accelPathFor(fileName: string, render: () => Promise<{ png: Buffe
 async function sendPng(
   req: FastifyRequest,
   reply: FastifyReply,
-  opts: { tag: string; fileName: string; waiting: boolean; cacheControl: string; render: () => Promise<{ png: Buffer }> },
+  opts: { tag: string; fileName: string; waiting: boolean; cacheControl: string; render: () => Promise<{ png: Buffer }>; ensureFile: EnsureImageFile },
 ) {
   reply.header("ETag", opts.tag).header("Cache-Control", opts.waiting ? WAITING_IMAGE_CACHE : opts.cacheControl);
   if (etagMatches(req.headers["if-none-match"], opts.tag)) return reply.code(304).send();
   if (canAccelRedirect(req)) {
-    const relPath = await accelPathFor(opts.fileName, opts.render);
+    const relPath = await accelPathFor(opts.fileName, opts.ensureFile);
     return reply.type("image/png").header("X-Accel-Redirect", `/_internal_ogcache/${relPath}`).send();
   }
   return reply.type("image/png").send(await pngFor(opts.tag, opts.render));
@@ -140,6 +136,7 @@ async function send(req: FastifyRequest, reply: FastifyReply, card: OgCard, maxA
     waiting: card.lang === "en" && (needsEnglish(card.title) || needsEnglish(card.subtitle)),
     cacheControl,
     render: () => renderOg(card),
+    ensureFile: () => ensureOgFile(card),
   });
 }
 
@@ -165,30 +162,27 @@ function registerIn(app: FastifyInstance, lang: Locale) {
     return send(req, reply, card, 86400);
   });
 
-  app.get(`${og}/items/:file`, async (req, reply) => {
-    const file = (req.params as { file: string }).file;
-    if (!file.endsWith(".png")) return notFound(reply);
-    const item = await loadItemShare(file.slice(0, -4), lang);
-    if (!item) return notFound(reply);
-    return send(req, reply, itemOgCard(item, lang), 3600, contentImageCache(item.timelineAt));
-  });
-
-  // Phone share poster for an article (1080×1440), generated on first request and cached by content.
-  app.get(`${og}/posters/:file`, async (req, reply) => {
-    const file = (req.params as { file: string }).file;
-    if (!file.endsWith(".png")) return notFound(reply);
-    const item = await loadItemShare(file.slice(0, -4), lang);
-    if (!item) return notFound(reply);
-    const poster = itemPoster(item, lang);
-    const hash = posterEtag(poster);
-    return sendPng(req, reply, {
-      tag: `"poster-${hash}"`,
-      fileName: `poster-${hash}`,
-      waiting: en && (needsEnglish(poster.title) || needsEnglish(poster.summary)),
-      cacheControl: contentImageCache(item.timelineAt),
-      render: () => renderPoster(poster),
+  // The article card and phone poster share the lookup, visibility check and cache lifetime.
+  for (const kind of ["items", "posters"]) {
+    app.get(`${og}/${kind}/:file`, async (req, reply) => {
+      const file = (req.params as { file: string }).file;
+      if (!file.endsWith(".png")) return notFound(reply);
+      const item = await loadItemShare(file.slice(0, -4), lang);
+      if (!item) return notFound(reply);
+      const cacheControl = contentImageCache(item.timelineAt);
+      if (kind === "items") return send(req, reply, itemOgCard(item, lang), 3600, cacheControl);
+      const poster = itemPoster(item, lang);
+      const fileName = `poster-${posterEtag(poster)}`;
+      return sendPng(req, reply, {
+        tag: `"${fileName}"`,
+        fileName,
+        waiting: en && (needsEnglish(poster.title) || needsEnglish(poster.summary)),
+        cacheControl,
+        render: () => renderPoster(poster),
+        ensureFile: () => ensurePosterFile(poster),
+      });
     });
-  });
+  }
 
   app.get(`${og}/reports/:kind/:file`, async (req, reply) => {
     const { kind, file } = req.params as { kind: string; file: string };

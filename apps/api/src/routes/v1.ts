@@ -9,6 +9,7 @@ import { InvalidCursorError } from "@aihot/backend/lib/cursor";
 import { SearchBusyError } from "@aihot/backend/publication/pool";
 import { selectedChanges, selectedSnapshot, SnapshotRequiredError, v1Items } from "@aihot/backend/publication/v1";
 import { resolveStory, v1HotTopics, v1Story } from "@aihot/backend/publication/stories";
+import { PERIOD_ROUTES, periodKey } from "./periods.ts";
 import { isReportKey } from "@aihot/contracts/reports";
 import { v1Dailies, v1Daily, v1Period, v1Periods } from "@aihot/backend/publication/reports";
 import * as english from "@aihot/backend/publication/english";
@@ -17,7 +18,9 @@ import { applyPublicHeaders, QueryError, sendJsonWithNotice, sendJsonWithEtag, s
 
 type Handler = (req: FastifyRequest, reply: FastifyReply) => Promise<unknown>;
 
-const op = (queryKeys: readonly string[], cacheControl: string) => ({ queryKeys, cacheControl });
+function op(queryKeys: readonly string[], browser: number, shared = browser) {
+  return { queryKeys, cacheControl: `public, max-age=${browser}, s-maxage=${shared}, must-revalidate` };
+}
 
 /**
  * What readers read takes lang on a site with an English edition: lang=en answers in English (publication/english.ts
@@ -35,20 +38,20 @@ export function readerQuery(req: FastifyRequest, keys: readonly string[]): { q: 
 }
 
 export const V1_OPERATIONS = {
-  items: op(["mode", "category", "window", "by", "q", "limit", "cursor", ...LANG], "public, max-age=60, s-maxage=60, must-revalidate"),
-  hotTopics: op([...LANG], "public, max-age=60, s-maxage=60, must-revalidate"),
-  storyByPublicId: op([...LANG], "public, max-age=60, s-maxage=60, must-revalidate"),
-  dailies: op(["limit", ...LANG], "public, max-age=60, s-maxage=60, must-revalidate"),
-  latestDaily: op([...LANG], "public, max-age=60, s-maxage=60, must-revalidate"),
-  dailyByDate: op([...LANG], "public, max-age=300, s-maxage=3600, must-revalidate"),
-  weeklies: op(["limit", ...LANG], "public, max-age=300, s-maxage=600, must-revalidate"),
-  latestWeekly: op([...LANG], "public, max-age=300, s-maxage=600, must-revalidate"),
-  weeklyByWeek: op([...LANG], "public, max-age=300, s-maxage=3600, must-revalidate"),
-  monthlies: op(["limit", ...LANG], "public, max-age=300, s-maxage=600, must-revalidate"),
-  latestMonthly: op([...LANG], "public, max-age=300, s-maxage=600, must-revalidate"),
-  monthlyByMonth: op([...LANG], "public, max-age=300, s-maxage=3600, must-revalidate"),
-  selectedSnapshot: op(["fields", "limit", "page"], "public, max-age=300, s-maxage=300, must-revalidate"),
-  selectedChanges: op(["cursor", "limit"], "public, max-age=60, s-maxage=60, must-revalidate"),
+  items: op(["mode", "category", "window", "by", "q", "limit", "cursor", ...LANG], 60),
+  hotTopics: op(LANG, 60),
+  storyByPublicId: op(LANG, 60),
+  dailies: op(["limit", ...LANG], 60),
+  latestDaily: op(LANG, 60),
+  dailyByDate: op(LANG, 300, 3600),
+  weeklies: op(["limit", ...LANG], 300, 600),
+  latestWeekly: op(LANG, 300, 600),
+  weeklyByWeek: op(LANG, 300, 3600),
+  monthlies: op(["limit", ...LANG], 300, 600),
+  latestMonthly: op(LANG, 300, 600),
+  monthlyByMonth: op(LANG, 300, 3600),
+  selectedSnapshot: op(["fields", "limit", "page"], 300),
+  selectedChanges: op(["cursor", "limit"], 60),
 };
 
 export function intParam(value: string | undefined, name: string, min: number, max: number, fallback: number): number {
@@ -167,29 +170,26 @@ export function registerV1(app: FastifyInstance) {
   }));
 
   // Weeklies and monthlies: an index, the latest issue and one issue by ISO week or month.
-  for (const p of [
-    { kind: "weekly", path: "weeklies", param: "week", name: "weekly", form: "a real ISO week such as 2026-W39", index: V1_OPERATIONS.weeklies, latest: V1_OPERATIONS.latestWeekly, byKey: V1_OPERATIONS.weeklyByWeek },
-    { kind: "monthly", path: "monthlies", param: "month", name: "monthly", form: "a real month such as 2026-09", index: V1_OPERATIONS.monthlies, latest: V1_OPERATIONS.latestMonthly, byKey: V1_OPERATIONS.monthlyByMonth },
-  ] as const) {
+  for (const p of Object.values(PERIOD_ROUTES)) {
+    const index = V1_OPERATIONS[p.path];
     app.get(`/api/v1/${p.path}`, publicHandler(async (req, reply) => {
-      const { q, lang } = readerQuery(req, p.index.queryKeys);
+      const { q, lang } = readerQuery(req, index.queryKeys);
       const limit = intParam(q.limit, "limit", 1, 60, 12);
-      return sendV1(req, reply, await inLanguage(await v1Periods(p.kind, limit), english.v1PeriodIndex, lang), { etagPrefix: `v1-${p.path}`, cacheControl: p.index.cacheControl });
+      return sendV1(req, reply, await inLanguage(await v1Periods(p.kind, limit), english.v1PeriodIndex, lang), { etagPrefix: `v1-${p.path}`, cacheControl: index.cacheControl });
     }));
-    app.get(`/api/v1/${p.path}/latest`, publicHandler(async (req, reply) => {
-      const { lang } = readerQuery(req, p.latest.queryKeys);
-      const body = await v1Period(p.kind, "latest");
-      if (!body) return sendProblem(req, reply, { status: 404, code: "not_found", detail: `No ${p.name} report has been published yet.` });
-      return sendV1(req, reply, await inLanguage(body, english.v1PeriodAnswer(p.kind, "json"), lang), { etagPrefix: `v1-${p.name}`, cacheControl: p.latest.cacheControl });
-    }));
-    app.get(`/api/v1/${p.path}/:${p.param}`, publicHandler(async (req, reply) => {
-      const { lang } = readerQuery(req, p.byKey.queryKeys);
-      const key = (req.params as Record<string, string>)[p.param]!;
-      if (!isReportKey(p.kind, key)) throw new QueryError(`${p.param} must be ${p.form}.`);
-      const body = await v1Period(p.kind, key);
-      if (!body) return sendProblem(req, reply, { status: 404, code: "not_found", detail: `No ${p.name} report exists for ${key}.`, cacheControl: "public, max-age=60" });
-      return sendV1(req, reply, await inLanguage(body, english.v1PeriodAnswer(p.kind, "json"), lang), { etagPrefix: `v1-${p.name}`, cacheControl: p.byKey.cacheControl });
-    }));
+    const issue = (which: "latest" | "byKey") => publicHandler(async (req, reply) => {
+      const op = V1_OPERATIONS[p[which]];
+      const { lang } = readerQuery(req, op.queryKeys);
+      const key = which === "latest" ? undefined : periodKey(req, p);
+      const body = await v1Period(p.kind, key ?? "latest");
+      if (!body) {
+        const detail = key ? `No ${p.kind} report exists for ${key}.` : `No ${p.kind} report has been published yet.`;
+        return sendProblem(req, reply, { status: 404, code: "not_found", detail, cacheControl: key ? "public, max-age=60" : undefined });
+      }
+      return sendV1(req, reply, await inLanguage(body, english.v1PeriodAnswer(p.kind, "json"), lang), { etagPrefix: `v1-${p.kind}`, cacheControl: op.cacheControl });
+    });
+    app.get(`/api/v1/${p.path}/latest`, issue("latest"));
+    app.get(`/api/v1/${p.path}/:${p.param}`, issue("byKey"));
   }
 
   app.get("/api/v1/selected/snapshot", publicHandler(async (req, reply) => {

@@ -20,8 +20,13 @@ export function sha256(value: string | Buffer): string {
   return createHash("sha256").update(value).digest("hex");
 }
 
-export function shortHash(value: string, length = 16): string {
+export function shortHash(value: string | Buffer, length = 16): string {
   return sha256(value).slice(0, length);
+}
+
+/** Tag the uncompressed bytes. Static files have no prefix, unlike namespaced pages and API responses. */
+export function weakEtag(prefix: string | null, body: string | Buffer): string {
+  return `W/"${prefix === null ? "" : prefix + "-"}${shortHash(body)}"`;
 }
 
 export { stableJson } from "@aihot/contracts/sync";

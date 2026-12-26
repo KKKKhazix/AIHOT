@@ -20,6 +20,11 @@ export function isReportKey(kind: ReportKind, key: string): boolean {
 export const REPORT_NAMES: Record<ReportKind, string> = { daily: "日报", weekly: "周报", monthly: "月报" };
 export const REPORT_NAMES_EN: Record<ReportKind, string> = { daily: "Daily", weekly: "Weekly", monthly: "Monthly" };
 
+/** The default issue name used in saved reports and notifications, distinct from an editorial headline. */
+export function reportIssueName(siteName: string, kind: ReportKind, key: string): string {
+  return `${siteName} ${REPORT_NAMES[kind]} · ${key}`;
+}
+
 /** An issue's date as Chinese readers write and search it: "10月17日", "10月12日—18日" (or "9月28日—10月4日"), "2026年10月". */
 export function reportDateLabel(kind: ReportKind, key: string): string {
   if (kind === "daily") return monthDay(key);

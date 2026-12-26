@@ -1,7 +1,6 @@
 // In-process React Router SSR and static client asset handler mounted inside Fastify.
 // Eliminates the separate web HTTP process, loopback JSON serialization, duplicate LRU cache,
 // SSE invalidation stream, and internal bot-read HTTP batching.
-import { createHash } from "node:crypto";
 import { createReadStream, existsSync } from "node:fs";
 import { readdir, stat } from "node:fs/promises";
 import type { IncomingHttpHeaders, IncomingMessage } from "node:http";
@@ -10,6 +9,7 @@ import { pathToFileURL } from "node:url";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { createRequestHandler, type ServerBuild } from "react-router";
 import { etagMatches, isApiOwned, isPrivatePage } from "@aihot/contracts/http-policy";
+import { weakEtag } from "@aihot/backend/lib/ids";
 import { notifyServerError } from "@aihot/backend/modules";
 
 const WEB_BUILD_DIR = path.resolve(import.meta.dirname, "../../../web/build");
@@ -339,8 +339,7 @@ export async function createWebSsrHandler(
       }
 
       const raw = Buffer.from(await response.arrayBuffer());
-      const tag = createHash("sha256").update(normalizeForEtag(raw.toString("utf8"))).digest("hex").slice(0, 16);
-      const etag = `W/"p-${tag}"`;
+      const etag = weakEtag("p", normalizeForEtag(raw.toString("utf8")));
       resHeaders.set("ETag", etag);
       resHeaders.set("Vary", "Accept-Encoding");
 

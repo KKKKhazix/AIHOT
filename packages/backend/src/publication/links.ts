@@ -11,3 +11,16 @@ export const periodUrl = (kind: "weekly" | "monthly", key: string, lang: Locale 
 
 /** A story's v1 address as v1 links it (related stories' links.api). */
 export const v1StoryApiUrl = (publicId: string): string => siteUrl(`/api/v1/stories/${publicId}`);
+
+/** The canonical path on this site a report was sent from, stripping www/case/preview/trailing-slash; null elsewhere. */
+export function sitePath(pageUrl: string | null): string | null {
+  const raw = pageUrl?.trim();
+  if (!raw) return null;
+  if (raw.startsWith("/") ? /^\/[/\\]/.test(raw) : !/^https?:\/\//i.test(raw)) return null;
+  const site = URL.parse(config.siteUrl);
+  const page = URL.parse(raw, config.siteUrl);
+  if (!site || !page || !["http:", "https:"].includes(page.protocol)) return null;
+  const host = (u: URL) => u.hostname.toLowerCase().replace(/^www\./, "");
+  if (host(page) !== host(site) || page.port !== site.port) return null;
+  return page.pathname.toLowerCase().replace(/^\/preview(?=\/|$)/, "").replace(/\/+$/, "") || "/";
+}

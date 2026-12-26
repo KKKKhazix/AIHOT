@@ -103,10 +103,13 @@ export async function registerRecoveryBatch(boss: PgBoss) {
     if (existingQueue && (existingQueue.retryLimit !== 0 || existingQueue.policy !== "short" || existingQueue.deadLetter)) {
       throw new Error("Invalid recovery queue policy");
     }
+    // The shared queues have used this priority band since T. Drain the older runnable
+    // work at R, but keep the terminal history of jobs sent by the same isolation configuration.
     const [collision] = await tx`
       SELECT FROM pgboss.job WHERE name = ANY(${[...newContentQueues]}::text[]) AND priority >= ${NEW_CONTENT_PRIORITY}
-        AND (created_on < ${batch.startedAt}::timestamptz
-          OR NOT coalesce(starts_with(singleton_key, ${batch.since + ":"}), false))
+        AND (created_on < ${batch.since}::timestamptz
+          OR NOT coalesce(starts_with(singleton_key, ${batch.since + ":"}), false)
+          OR (created_on < ${batch.startedAt}::timestamptz AND state IN ('created', 'retry', 'active')))
       LIMIT 1`;
     if (collision) throw new Error("Recovery priority band contains a pre-existing or unrecognized shared job");
     if (!previous) {

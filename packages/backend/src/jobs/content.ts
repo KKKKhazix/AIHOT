@@ -8,7 +8,7 @@ import type { PgBoss } from "pg-boss";
 import { newContentSince, withinNewContentWindow } from "../operations/new-content.ts";
 import { approvedRecoveryJob, recoveryGroup, RecoveryGroupRejected, type RecoveryGroupJob } from "../operations/recovery-group.ts";
 import { ENGLISH } from "@aihot/contracts/english";
-import { sql, type Db } from "../db.ts";
+import { sql, type Db, type Tx } from "../db.ts";
 import { extractArticleBody, pageFetchable } from "../content/extract.ts";
 import { analyzeArticle } from "../editorial/analyze.ts";
 import { translateEnglishDemand } from "../editorial/english.ts";
@@ -168,11 +168,38 @@ export async function processArticle(articleId: string, opts: { attemptTag?: str
   }
 }
 
+async function enqueueRecoveryInput(tx: Tx, approved: RecoveryGroupJob) {
+  // Pg-boss's short policy deduplicates created jobs only. Serialize this check with
+  // the publication producer and retain prior attempts, including failed jobs.
+  const [article] = await tx<{ revision: number; grouping_status: string }[]>`
+    SELECT revision, grouping_status FROM articles WHERE id = ${approved.articleId} FOR UPDATE`;
+  if (!article) return "missing";
+  if (article.revision !== approved.revision) return "revision-mismatch";
+  if (article.grouping_status === "complete") return "complete";
+  if (!(await recoveryInput(tx, approved))) return "ineligible";
+  const queue = recoveryGroup!.queue;
+  const [job] = await tx`SELECT FROM pgboss.job WHERE name = ${queue} AND data = ${tx.json(approved)} LIMIT 1`;
+  if (job) return "already-enqueued";
+  return await enqueue(queue, approved, {}, tx) ? "enqueued" : "already-enqueued";
+}
+
+/** At startup, submit only the already-published versions explicitly approved in the manifest. */
+export async function enqueueApprovedRecoveryInputs(): Promise<void> {
+  if (!recoveryGroup) return;
+  const { articles, batch, since } = recoveryGroup;
+  const samples = [];
+  for (const [index, article] of articles.entries()) {
+    const status = await sql.begin((tx) => enqueueRecoveryInput(tx, { ...article, batch, since }));
+    samples.push({ sample: index + 1, status });
+  }
+  console.log(JSON.stringify({ level: "info", msg: "recovery grouping enrollment", batch, samples }));
+}
+
 async function publishForRecovery(articleId: string, approved: RecoveryGroupJob | null): Promise<{ state: string }> {
   try {
     return await sql.begin(async (tx) => {
       await republishTx(tx, articleId);
-      if (approved && await recoveryInput(tx, approved)) await enqueue(recoveryGroup!.queue, approved, {}, tx);
+      if (approved) await enqueueRecoveryInput(tx, approved);
       return { state: "pass" };
     });
   } catch (error) {

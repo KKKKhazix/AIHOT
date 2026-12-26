@@ -9,7 +9,7 @@ import { getBoss, registerRecoveryBatch, stopBoss, workModuleQueues } from "@aih
 import { stopScheduler } from "@aihot/backend/jobs/scheduler";
 import { installModules, startModules, stopModules } from "@aihot/backend/modules";
 import { SERVER_MODULES } from "@aihot/site/modules/server";
-import { registerContentJobs } from "@aihot/backend/jobs/content";
+import { enqueueApprovedRecoveryInputs, registerContentJobs } from "@aihot/backend/jobs/content";
 import { registerSourceJobs } from "@aihot/backend/jobs/sources";
 import { registerEventJobs, registerRecoveryGroupJob } from "@aihot/backend/jobs/events";
 import { registerNotifyJobs } from "@aihot/backend/jobs/notify";
@@ -36,6 +36,7 @@ if (!newContentSince) {
 }
 const boss = await getBoss({ supervise: !newContentSince });
 await registerRecoveryBatch(boss);
+await enqueueApprovedRecoveryInputs();
 const clearLocalCaches = () => dispatchLocalCacheInvalidation("all");
 const stopCacheListener = await listenPublicCache(dispatchLocalCacheInvalidation, { onConnect: clearLocalCaches, onDisconnect: clearLocalCaches });
 await registerContentJobs(boss);

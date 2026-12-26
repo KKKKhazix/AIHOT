@@ -221,7 +221,7 @@ test("approved editorial grouping uses its own queue, graph, ledger and daily ca
   let stop: (() => Promise<void>) | null = null;
 
   async function article(id: string, at: Date | null, discovered: Date, opts: {
-    url?: string; source?: string; backfill?: boolean; dateOnly?: boolean; selected?: boolean; cover?: string;
+    url?: string; source?: string; backfill?: boolean; dateOnly?: boolean; selected?: boolean; cover?: string; publish?: boolean;
   } = {}) {
     const url = opts.url ?? `https://example.test/${id}`;
     const source = opts.source ?? "batch-source";
@@ -233,7 +233,7 @@ test("approved editorial grouping uses its own queue, graph, ledger and daily ca
     const [analysis] = await sql<{ id: number }[]>`
       INSERT INTO analyses (article_id,input_revision,origin,relevance,category,title_zh,summary_zh,reason_zh,score,selected,output)
       VALUES (${id},1,'rule','pass','industry',${title},${summary},'测试',95,${opts.selected ?? true},${sql.json(scope)}) RETURNING id`;
-    await publishArticle(id, id === "batch-old" ? { releasedAt: reference } : {});
+    if (opts.publish !== false) await publishArticle(id, id === "batch-old" ? { releasedAt: reference } : {});
     return { articleId: id, revision: 1, analysisId: analysis!.id };
   }
 
@@ -264,7 +264,8 @@ test("approved editorial grouping uses its own queue, graph, ledger and daily ca
       (SELECT jsonb_agg(to_jsonb(l) ORDER BY seq) FROM selected_ledger l WHERE l.article_id = ${old.articleId}) AS ledger`;
 
     const at = await article("batch-at", since, since);
-    const plus = await article("batch-plus", after, after, { url: "https://example.test/batch-at", source: "batch-sibling" });
+    const plus = await article("batch-plus", after, after, { url: "https://example.test/batch-at", source: "batch-sibling", publish: false });
+    const pending = await article("batch-pending", after, after, { publish: false });
     const oldReceipt = await article("batch-receipt", after, after);
     const minuteAgo = new Date(+reference - 60_000);
     const unapproved = await article("batch-unapproved", minuteAgo, minuteAgo, { selected: false });
@@ -276,6 +277,11 @@ test("approved editorial grouping uses its own queue, graph, ledger and daily ca
       article("batch-backfill", after, after, { backfill: true }),
       article("batch-old-url", after, after, { url: "https://example.test/batch-old", source: "batch-sibling" }),
     ]);
+    const linked = await article("batch-old-link", after, after);
+    await sql`INSERT INTO fact_articles(fact_id,article_id,role) VALUES (${fact!.id}, ${linked.articleId}, 'mention')`;
+    const wrongRevision = await article("batch-wrong-revision", after, after);
+    const wrongAnalysis = await article("batch-wrong-analysis", after, after);
+    denied.push(linked, { ...wrongRevision, revision: wrongRevision.revision + 1 }, { ...wrongAnalysis, analysisId: wrongAnalysis.analysisId + 1 });
     await sql`INSERT INTO media_revocations(url_hash,expires_at)
       VALUES (${mediaUrlHash(mediaUrl)}, now() + interval '1 day')`;
     await sql`INSERT INTO receipts(logical_key,service,purpose,subject,status,response,created_at,updated_at)
@@ -283,8 +289,9 @@ test("approved editorial grouping uses its own queue, graph, ledger and daily ca
 
     const [water] = await sql`SELECT (SELECT max(id) FROM stories) AS stories,
       (SELECT max(id) FROM facts) AS facts, (SELECT max(id) FROM grouping_decisions) AS decisions`;
-    const manifest = { since: env.AIHOT_NEW_CONTENT_SINCE, startedAt: since.toISOString(), batch, highWater: water,
-      articles: [at, plus, oldReceipt, mediaConflict, ...denied], maxModelCalls: 1 };
+    const startedAt = new Date(+since + 3600_000);
+    const manifest = { since: env.AIHOT_NEW_CONTENT_SINCE, startedAt: startedAt.toISOString(), batch, highWater: water,
+      articles: [at, plus, pending, oldReceipt, mediaConflict, ...denied], maxModelCalls: 1 };
     await writeFile(manifestPath, JSON.stringify(manifest));
     await assert.rejects(child('import("@aihot/backend/operations/recovery-group")', { AIHOT_NEW_CONTENT_SINCE: "" }), /requires AIHOT_NEW_CONTENT_SINCE/);
     await assert.rejects(child('import("@aihot/backend/operations/recovery-group")', { INDEXNOW_SUBMIT_ENABLED: "true" }), /delivery switches off/);
@@ -299,14 +306,41 @@ test("approved editorial grouping uses its own queue, graph, ledger and daily ca
     for (const priority of [0, 2_000_000]) await boss.send(QUEUES.group, { articleId: at.articleId }, { priority, startAfter: 1 });
     const oldJobs = await sql`SELECT * FROM pgboss.job WHERE name = ${QUEUES.group} ORDER BY id`;
     assert.deepEqual([...new Set(oldJobs.map((job) => job.state))].sort(), ["active", "created", "failed", "retry"]);
-    const collided = await boss.send(QUEUES.fetchSource, { sourceId: "batch-source" }, { priority: 2_000_000 });
-    await assert.rejects(child(`import("@aihot/backend/jobs/queue").then(async q => {
-      try { await q.registerRecoveryBatch(await q.getBoss()); } finally { await q.stopBoss(); }
-    })`), /shared job/);
-    assert.ok(!(await boss.getQueue(queue)));
-    await boss.deleteJob(QUEUES.fetchSource, collided!);
 
-    stop = await startWorker(env);
+    type SharedQueue = typeof QUEUES.analyze | typeof QUEUES.extractBody | typeof QUEUES.fetchSource;
+    const key = `${manifest.since}:shared-fixture`;
+    async function sharedJob(name: SharedQueue, state: string, createdAt: Date, singletonKey?: string) {
+      await ensureQueue(name);
+      const data = name === QUEUES.fetchSource ? { sourceId: "shared-fixture" } : { articleId: "shared-fixture" };
+      const id = await boss.send(name, data, { priority: 1_000_100, singletonKey, startAfter: "2100-01-01T00:00:00Z" });
+      assert(id);
+      await sql`UPDATE pgboss.job SET state = ${state}::pgboss.job_state, created_on = ${createdAt} WHERE id = ${id}`;
+      return id;
+    }
+    const sharedHistory = [
+      await sharedJob(QUEUES.analyze, "completed", after, key),
+      await sharedJob(QUEUES.extractBody, "completed", since, key),
+      await sharedJob(QUEUES.fetchSource, "failed", after, key),
+    ];
+    const historicalSharedJobs = () => sql`SELECT * FROM pgboss.job WHERE id = ANY(${sharedHistory}::uuid[]) ORDER BY id`;
+    const sharedSnapshot = await historicalSharedJobs();
+    const bind = () => child(`import("@aihot/backend/jobs/queue").then(async q => {
+      try { await q.registerRecoveryBatch(await q.getBoss()); } finally { await q.stopBoss(); }
+    })`);
+    for (const [state, createdAt, singleton] of [
+      ["completed", before, key],
+      ["completed", after, "wrong-prefix:fixture"],
+      ["failed", after, undefined],
+      ["created", after, key],
+      ["retry", after, key],
+      ["active", after, key],
+    ] as const) {
+      const id = await sharedJob(QUEUES.fetchSource, state, createdAt, singleton);
+      await assert.rejects(bind(), /shared job/, state);
+      assert.ok(!(await boss.getQueue(queue)));
+      await boss.deleteJob(QUEUES.fetchSource, id);
+    }
+
     const observe = async (name: string, articleId: string) => {
       const [job] = await sql`SELECT state, output FROM pgboss.job WHERE name = ${name}
         AND data->>'articleId' = ${articleId} ORDER BY created_on DESC LIMIT 1`;
@@ -316,8 +350,9 @@ test("approved editorial grouping uses its own queue, graph, ledger and daily ca
     const outcome = (id: string) => pollFor(() => observe(queue, id), `grouping ${id}`, 25_000);
     const projection = async (id: string) => (await sql`SELECT visibility, eligible, selected, seat, fact_id, visible_after FROM publications WHERE article_id = ${id}`)[0]!;
     assert.deepEqual({ ...await projection(at.articleId) }, { visibility: "public", eligible: true, selected: false, seat: true, fact_id: null, visible_after: null });
-    await submit(at.articleId);
+    stop = await startWorker(env);
     assert.equal((await outcome(at.articleId)).state, "completed");
+    assert.equal((await sql`SELECT FROM pgboss.job WHERE name = ${QUEUES.analyze} AND data->>'articleId' = ${at.articleId}`).length, 0);
     const chosen = await projection(at.articleId);
     assert.equal(chosen.selected, true);
     assert.equal(chosen.seat, true);
@@ -335,13 +370,36 @@ test("approved editorial grouping uses its own queue, graph, ledger and daily ca
       await publicApi.close();
     }
 
+    const held = await outcome(oldReceipt.articleId);
+    assert.equal(held.state, "failed");
+    assert.match(JSON.stringify(held.output), /unsettled grouping receipt/);
+    const groupingJobs = async (ids: string[]) => [...await sql`SELECT id, state FROM pgboss.job WHERE name = ${queue}
+      AND data->>'articleId' = ANY(${ids}::text[]) ORDER BY id`];
+    const heldIds = [at.articleId, oldReceipt.articleId];
+    const firstRun = await groupingJobs(heldIds);
+    assert.equal(firstRun.length, 2);
+    assert.deepEqual(await groupingJobs([plus.articleId, pending.articleId]), []);
+
     const currentStop = stop;
     stop = null;
     await currentStop();
+    await publishArticle(plus.articleId);
+    await publishArticle(pending.articleId);
+    const pendingJob = await boss.send(queue, { ...pending, since: manifest.since, batch }, {
+      priority: 1_000_100, singletonKey: "already-queued-fixture", startAfter: "2100-01-01T00:00:00Z",
+    });
+    assert(pendingJob);
     stop = await startWorker(env);
-    await submit(plus.articleId);
     assert.equal((await outcome(plus.articleId)).state, "completed");
     assert.equal((await projection(plus.articleId)).fact_id, chosen.fact_id);
+    assert.deepEqual(await groupingJobs([pending.articleId]), [{ id: pendingJob, state: "created" }]);
+    assert.deepEqual(await groupingJobs(heldIds), firstRun);
+    // The analysis producer also observes the same prior job and does not retry it.
+    await submit(oldReceipt.articleId);
+    const analyzed = await pollFor(() => observe(QUEUES.analyze, oldReceipt.articleId), "receipt-fixture analysis job");
+    assert.equal(analyzed.output?.state, "pass", JSON.stringify(analyzed));
+    assert.deepEqual(await groupingJobs(heldIds), firstRun);
+    assert.deepEqual(await groupingJobs([mediaConflict, unapproved, ...denied].map((item) => item.articleId)), []);
     const payload = { ...at, since: manifest.since, batch };
     const duplicate = await boss.send(queue, payload, { priority: 1_000_500, singletonKey: "duplicate-fixture" });
     const malformed = await boss.send(queue, { ...payload, signalOnly: true }, { priority: 1_000_500, singletonKey: "invalid-fixture" });
@@ -349,19 +407,10 @@ test("approved editorial grouping uses its own queue, graph, ledger and daily ca
     await pollFor(async () => (await boss.getJobById(queue, malformed!))?.state === "failed", "invalid payload to fail");
     await pollFor(async () => (await boss.getJobById(queue, duplicate!))?.state === "completed", "duplicate to settle without work");
     assert.equal((await sql`SELECT count(*)::int AS n FROM grouping_decisions WHERE article_id = ${at.articleId}`)[0]?.n, 1);
-    for (const item of [oldReceipt, mediaConflict, ...denied]) await submit(item.articleId);
-    const analyzed = await pollFor(() => observe(QUEUES.analyze, oldReceipt.articleId), "receipt-fixture analysis job");
-    assert.equal(analyzed.output?.state, "pass", JSON.stringify(analyzed));
-    const held = await outcome(oldReceipt.articleId);
-    assert.equal(held.state, "failed");
-    assert.match(JSON.stringify(held.output), /unsettled grouping receipt/);
-    await pollFor(() => observe(QUEUES.analyze, mediaConflict.articleId), "media-conflicted analysis job");
-    for (const item of denied) await pollFor(() => observe(QUEUES.analyze, item.articleId), `screening ${item.articleId}`);
-    for (const item of [mediaConflict, unapproved, ...denied]) assert.equal(await observe(queue, item.articleId), null);
-
     assert.equal(model.hits(), 0);
     assert.equal(embeddings.hits(), 0);
     assert.deepEqual(await sql`SELECT * FROM pgboss.job WHERE name = ${QUEUES.group} ORDER BY id`, oldJobs);
+    assert.deepEqual(await historicalSharedJobs(), sharedSnapshot);
     assert.equal((await sql`SELECT count(*)::int AS n FROM pgboss.job
       WHERE name IN ('notify.selected','media.prepare','events.group-signal','events.rematch','events.digest')`)[0]?.n, 0);
     assert.equal((await sql`SELECT count(*)::int AS n FROM receipt_attempts a JOIN receipts r ON r.id = a.receipt_id

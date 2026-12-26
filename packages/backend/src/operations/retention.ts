@@ -2,6 +2,7 @@
 // derived caches, aged-out recall vectors, expired hot_signal raw payloads, and raw provider payloads on
 // settled receipts past their review window (keeping every receipt row, logical key, request summary, usage
 // and attempt ledger intact), plus the site's modules' own periods (their server.ts retention).
+import type { Stats } from "node:fs";
 import { readdir, stat, unlink } from "node:fs/promises";
 import path from "node:path";
 import { config } from "../config.ts";
@@ -28,25 +29,29 @@ const RECEIPT_COLLECTION_PAYLOAD_DAYS = 3;
 /** Legacy un-slimmed settled chat receipts compact after a month (new completions slim immediately). */
 const RECEIPT_PAYLOAD_DAYS = 30;
 
+/** Walk best-effort caches and uploads in order, without following symlinks into directories. */
+async function visitFiles(dir: string, visit: (file: string, info: Stats) => void | Promise<void>): Promise<void> {
+  const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    const file = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      await visitFiles(file, visit);
+      continue;
+    }
+    const info = await stat(file).catch(() => null);
+    if (info) await visit(file, info);
+  }
+}
+
 /** Removes files under `dir` last written more than `maxAgeMs` ago. */
 async function removeOlderThan(dir: string, maxAgeMs: number, now: number): Promise<number> {
   let removed = 0;
-  const walk = async (d: string): Promise<void> => {
-    const entries = await readdir(d, { withFileTypes: true }).catch(() => []);
-    for (const e of entries) {
-      const p = path.join(d, e.name);
-      if (e.isDirectory()) {
-        await walk(p);
-        continue;
-      }
-      const info = await stat(p).catch(() => null);
-      if (info && now - info.mtimeMs > maxAgeMs) {
-        await unlink(p).catch(() => {});
-        removed += 1;
-      }
+  await visitFiles(dir, async (file, info) => {
+    if (now - info.mtimeMs > maxAgeMs) {
+      await unlink(file).catch(() => {});
+      removed += 1;
     }
-  };
-  await walk(dir);
+  });
   return removed;
 }
 
@@ -61,34 +66,28 @@ export async function pruneDerivedCache(
 ): Promise<number> {
   type Group = { files: string[]; bytes: number; mtimeMs: number };
   const groups = new Map<string, Group>();
-  const walk = async (d: string): Promise<void> => {
-    const entries = await readdir(d, { withFileTypes: true }).catch(() => []);
-    for (const e of entries) {
-      const p = path.join(d, e.name);
-      if (e.isDirectory()) {
-        await walk(p);
-        continue;
-      }
-      const info = await stat(p).catch(() => null);
-      if (!info) continue;
-      const stem = p.replace(/\.(?:type|etag|prepared)$/, "");
-      const g = groups.get(stem) ?? { files: [], bytes: 0, mtimeMs: 0 };
-      g.files.push(p);
-      g.bytes += info.size;
-      if (info.mtimeMs > g.mtimeMs) g.mtimeMs = info.mtimeMs;
-      groups.set(stem, g);
-    }
-  };
-  for (const dir of dirs) await walk(dir);
+  for (const dir of dirs) {
+    await visitFiles(dir, (file, info) => {
+      const stem = file.replace(/\.(?:type|etag|prepared)$/, "");
+      const group = groups.get(stem) ?? { files: [], bytes: 0, mtimeMs: 0 };
+      group.files.push(file);
+      group.bytes += info.size;
+      group.mtimeMs = Math.max(group.mtimeMs, info.mtimeMs);
+      groups.set(stem, group);
+    });
+  }
 
   let removed = 0;
+  const evict = async (group: Group) => {
+    for (const file of group.files) {
+      if (await unlink(file).then(() => true, () => false)) removed += 1;
+    }
+  };
   const live: Group[] = [];
   let totalBytes = 0;
   for (const g of groups.values()) {
     if (opts.now - g.mtimeMs > opts.maxAgeMs) {
-      for (const f of g.files) {
-        if (await unlink(f).then(() => true, () => false)) removed += 1;
-      }
+      await evict(g);
     } else {
       live.push(g);
       totalBytes += g.bytes;
@@ -98,9 +97,7 @@ export async function pruneDerivedCache(
     live.sort((a, b) => a.mtimeMs - b.mtimeMs);
     for (const g of live) {
       if (totalBytes <= opts.maxBytes) break;
-      for (const f of g.files) {
-        if (await unlink(f).then(() => true, () => false)) removed += 1;
-      }
+      await evict(g);
       totalBytes -= g.bytes;
     }
   }

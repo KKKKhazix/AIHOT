@@ -4,7 +4,8 @@
 // modules' abilities answer in Chinese only and refuse it.
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { Locale } from "@aihot/contracts/i18n";
-import { isReportKey, REPORT_NAMES, REPORT_NAMES_EN } from "@aihot/contracts/reports";
+import { missingPeriod, PERIOD_ROUTES, periodKey } from "./periods.ts";
+import { isReportKey } from "@aihot/contracts/reports";
 import { PUBLIC_API_CATEGORY_KEYS, type PublicApiCategoryKey } from "@aihot/contracts/taxonomy";
 import { AGENT_ITEM_LIMIT, agentGuide, dailyAnswer, hotAnswer, latestAnswer, periodAnswer, searchAnswer, searchItems, storyAnswer } from "@aihot/backend/publication/agent";
 import { v1Items } from "@aihot/backend/publication/v1";
@@ -22,12 +23,12 @@ export const AGENT_OPERATIONS = {
   search: { path: "/api/v1/agent/search", queryKeys: ["q", "window", "category", "limit", ...LANG] as readonly string[], cacheControl: V1_OPERATIONS.items.cacheControl },
   hot: { path: "/api/v1/agent/hot", queryKeys: ["limit", ...LANG] as readonly string[], cacheControl: V1_OPERATIONS.hotTopics.cacheControl },
   storyByPublicId: { path: "/api/v1/agent/stories/{publicId}", queryKeys: ["limit", ...LANG] as readonly string[], cacheControl: V1_OPERATIONS.storyByPublicId.cacheControl },
-  latestDaily: { path: "/api/v1/agent/daily", queryKeys: LANG, cacheControl: V1_OPERATIONS.latestDaily.cacheControl },
-  dailyByDate: { path: "/api/v1/agent/daily/{date}", queryKeys: LANG, cacheControl: V1_OPERATIONS.dailyByDate.cacheControl },
-  latestWeekly: { path: "/api/v1/agent/weekly", queryKeys: LANG, cacheControl: V1_OPERATIONS.latestWeekly.cacheControl },
-  weeklyByWeek: { path: "/api/v1/agent/weekly/{week}", queryKeys: LANG, cacheControl: V1_OPERATIONS.weeklyByWeek.cacheControl },
-  latestMonthly: { path: "/api/v1/agent/monthly", queryKeys: LANG, cacheControl: V1_OPERATIONS.latestMonthly.cacheControl },
-  monthlyByMonth: { path: "/api/v1/agent/monthly/{month}", queryKeys: LANG, cacheControl: V1_OPERATIONS.monthlyByMonth.cacheControl },
+  latestDaily: { path: "/api/v1/agent/daily", ...V1_OPERATIONS.latestDaily },
+  dailyByDate: { path: "/api/v1/agent/daily/{date}", ...V1_OPERATIONS.dailyByDate },
+  latestWeekly: { path: "/api/v1/agent/weekly", ...V1_OPERATIONS.latestWeekly },
+  weeklyByWeek: { path: "/api/v1/agent/weekly/{week}", ...V1_OPERATIONS.weeklyByWeek },
+  latestMonthly: { path: "/api/v1/agent/monthly", ...V1_OPERATIONS.latestMonthly },
+  monthlyByMonth: { path: "/api/v1/agent/monthly/{month}", ...V1_OPERATIONS.monthlyByMonth },
 } as const;
 
 function markdown(req: FastifyRequest, reply: FastifyReply, text: string, etagPrefix: string, cacheControl: string) {
@@ -112,30 +113,21 @@ export function registerAgent(app: FastifyInstance) {
     return markdown(req, reply, await dailyText(res, lang), "agent-daily", AGENT_OPERATIONS.dailyByDate.cacheControl);
   }));
 
-  for (const p of [
-    { kind: "weekly", param: "week", form: "a real ISO week such as 2026-W39", latest: AGENT_OPERATIONS.latestWeekly, byKey: AGENT_OPERATIONS.weeklyByWeek },
-    { kind: "monthly", param: "month", form: "a real month such as 2026-09", latest: AGENT_OPERATIONS.latestMonthly, byKey: AGENT_OPERATIONS.monthlyByMonth },
-  ] as const) {
-    const nameEn = REPORT_NAMES_EN[p.kind].toLowerCase();
-    app.get(`/api/v1/agent/${p.kind}`, publicHandler(async (req, reply) => {
-      const { lang } = readerQuery(req, p.latest.queryKeys);
-      const body = await v1Period(p.kind, "latest");
-      if (!body) return sendProblem(req, reply, { status: 404, code: "not_found", detail: lang === "en" ? `No ${nameEn} has been published yet.` : `还没有发布过${REPORT_NAMES[p.kind]}。` });
-      const report = (await inLanguage(body, english.v1PeriodAnswer(p.kind, "text"), lang)).report;
-      return markdown(req, reply, periodAnswer(report, p.kind, "http", lang), `agent-${p.kind}`, p.latest.cacheControl);
-    }));
-    app.get(`/api/v1/agent/${p.kind}/:${p.param}`, publicHandler(async (req, reply) => {
-      const { lang } = readerQuery(req, p.byKey.queryKeys);
-      const key = (req.params as Record<string, string>)[p.param]!;
-      if (!isReportKey(p.kind, key)) throw new QueryError(`${p.param} must be ${p.form}.`);
-      const body = await v1Period(p.kind, key);
+  for (const p of Object.values(PERIOD_ROUTES)) {
+    const issue = (which: "latest" | "byKey") => publicHandler(async (req, reply) => {
+      const op = AGENT_OPERATIONS[p[which]];
+      const { lang } = readerQuery(req, op.queryKeys);
+      const key = which === "latest" ? undefined : periodKey(req, p);
+      const body = await v1Period(p.kind, key ?? "latest");
       if (!body) {
-        const detail = lang === "en" ? `There is no ${nameEn} for ${key}; don't pass off another issue.` : `没有 ${key} 的${REPORT_NAMES[p.kind]}；不要换一期冒充。`;
-        return sendProblem(req, reply, { status: 404, code: "not_found", detail, cacheControl: "public, max-age=60" });
+        const detail = missingPeriod(p.kind, lang, key);
+        return sendProblem(req, reply, { status: 404, code: "not_found", detail, cacheControl: key ? "public, max-age=60" : undefined });
       }
       const report = (await inLanguage(body, english.v1PeriodAnswer(p.kind, "text"), lang)).report;
-      return markdown(req, reply, periodAnswer(report, p.kind, "http", lang), `agent-${p.kind}`, p.byKey.cacheControl);
-    }));
+      return markdown(req, reply, periodAnswer(report, p.kind, "http", lang), `agent-${p.kind}`, op.cacheControl);
+    });
+    app.get(`/api/v1/agent/${p.kind}`, issue("latest"));
+    app.get(`/api/v1/agent/${p.kind}/:${p.param}`, issue("byKey"));
   }
   // The modules' abilities, each answered at its own address.
   for (const ability of serverModules().flatMap((m) => m.agent?.abilities ?? [])) {

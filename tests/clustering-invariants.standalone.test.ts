@@ -929,3 +929,10 @@ test("subjectsCompatible is symmetric for equal-length and longer CJK-prefixed b
   assert.equal(hardConflictCheck(distinctA, distinctB).level, "DIFF_OCC");
   assert.equal(hardConflictCheck(distinctB, distinctA).level, "DIFF_OCC");
 });
+
+test("signal filtering accepts P slots and excludes AD slots even when both occur in the input", () => {
+  for (const [slot, allowed] of [["P:x", true], ["AD:x", false], ["PV:x", true], ["A:x", true], ["B:x", true], ["X:x", false]] as const) {
+    const sig = { ...extractSignature(makeItem({ id: "slot", title: "Signal" })), slotTokens: new Set([slot]) };
+    assert.equal(passesSignalPreFilter(sig, new Set(), new Set(), new Set([slot]), new Set()), allowed, slot);
+  }
+});

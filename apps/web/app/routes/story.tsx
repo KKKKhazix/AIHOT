@@ -4,7 +4,6 @@ import { IntentLink } from "../components/ui/IntentLink";
 import { useLoaderData, useLocation } from "react-router";
 import type { Route } from "./+types/story";
 import { STORY_INDEX_MIN_SOURCES, type StoryDetail, type StoryReportView } from "@aihot/contracts/site";
-import { WAITING_ENGLISH_SECONDS } from "@aihot/contracts/english";
 import { SITE } from "@aihot/site";
 import { linkMentions } from "@aihot/contracts/mentions";
 import { addressRuns } from "@aihot/contracts/addresses";
@@ -46,8 +45,8 @@ export async function loader({ params, request }: Route.LoaderArgs) {
   });
   // Settled historical events change rarely and are explicitly purged on updates; watching/active stay shorter.
   const sharedSeconds = story.status === "settled" ? 21_600 : story.status === "watching" ? 1_800 : 300;
-  const waitingEn = story.sourceCount >= STORY_INDEX_MIN_SOURCES && story.enIndexable === false;
-  const ttl = waitingEn ? Math.min(sharedSeconds, WAITING_ENGLISH_SECONDS) : titleCacheSeconds(sharedSeconds, locale, story.sourceCount >= STORY_INDEX_MIN_SOURCES ? story.title : null);
+  const indexable = story.sourceCount >= STORY_INDEX_MIN_SOURCES;
+  const ttl = titleCacheSeconds(sharedSeconds, locale, indexable ? story.title : null, indexable && story.enIndexable === false);
   return cachedPage(ttl, { story }, upstream);
 }
 

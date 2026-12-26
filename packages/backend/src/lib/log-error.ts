@@ -1,6 +1,6 @@
 // Error diagnostics without database row values, SQL parameters or arbitrary error properties.
 // PostgreSQL may put values in its message as well as detail/where, including through a cause.
-import { createHash } from "node:crypto";
+import { shortHash } from "./ids.ts";
 
 export interface LoggedError {
   [key: string]: unknown;
@@ -63,7 +63,7 @@ export function errorSignature(parts: { scope: string; type: string; message: st
         .replace(/(\/assets\/[A-Za-z0-9._-]+?)-[A-Za-z0-9_-]{8,}(\.js\b)/, "$1$2")
     : "";
   const canonical = `${parts.scope}|${parts.type}|${normalizeErrorText(parts.message)}|${topFile}`;
-  return createHash("sha256").update(canonical).digest("hex").slice(0, 16);
+  return shortHash(canonical);
 }
 
 export function logError(error: unknown, depth = 0): LoggedError {

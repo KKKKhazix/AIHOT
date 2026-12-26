@@ -8,11 +8,12 @@ import { sql } from "../db.ts";
 import { quotedTweetId } from "../content/posts.ts";
 import { sha256 } from "../lib/ids.ts";
 import { EMBEDDING_DIMS, EMBEDDING_MODEL, embeddingsAvailable, ensureInt8Embeddings } from "../providers/embeddings.ts";
-import { failureKind } from "../providers/receipts.ts";
+import { failureKind, isProviderUnavailable } from "../providers/receipts.ts";
 import { isCompositeAnalysis } from "../publication/scope.ts";
 import { reportText } from "./relate.ts";
 import { bilingualSim, extractSignature, idfPrior, type CanonicalSignature } from "./signature.ts";
-import { factCosine, pickStoryCore, THRESHOLDS, type IndexedFact } from "./graph.ts";
+import { SignalVocabulary } from "./signal-vocabulary.ts";
+import { factCosine, isFactSlot, pickStoryCore, THRESHOLDS, type IndexedFact } from "./graph.ts";
 
 export interface WaitingSignalEntry {
   articleId: string;
@@ -27,9 +28,6 @@ export interface WaitingSignalEntry {
 }
 
 const INDEX_WINDOW_DAYS = 60;
-const SIGNAL_PREFILTER_DAYS = 7;
-const SIGNAL_PREFILTER_SLOT_DAYS = 14;
-const SIGNAL_PREFILTER_ZH_DF_CAP = 25;
 const SYNC_INTERVAL_MS = 60_000;
 const SLOT_DF_CAP = 80;
 const MAX_REP_SIGS = 8;
@@ -101,11 +99,6 @@ function decodeLegacyFloatArray(data: Buffer | null): Int8Vector | null {
   return decodeInt8Vector(encodeInt8Vector(vec));
 }
 
-function isOutageLike(error: unknown): boolean {
-  const kind = failureKind(error);
-  return kind === "outage" || kind === "budget" || kind === "off";
-}
-
 function decodeRowVector(vecI8: Buffer | null, legacyVec: Buffer | null): Int8Vector | null {
   const v = decodeInt8Vector(vecI8);
   if (v && (EMBEDDING_DIMS === 0 || v.data.length === EMBEDDING_DIMS)) return v;
@@ -136,6 +129,15 @@ interface IndexDbRow {
   updated_at: Date;
 }
 
+function indexSet<K, V>(index: Map<K, Set<V>>, key: K): Set<V> {
+  let values = index.get(key);
+  if (!values) {
+    values = new Set();
+    index.set(key, values);
+  }
+  return values;
+}
+
 export class ActiveEditorialIndex {
   private readonly facts = new Map<number, IndexedFact>();
   private readonly factSources = new Map<number, Set<string>>();
@@ -151,14 +153,7 @@ export class ActiveEditorialIndex {
   private readonly slotInv = new Map<string, Set<number>>();
   private readonly artifactInv = new Map<string, Set<number>>();
   private readonly entityInv = new Map<string, Set<number>>();
-  private preFilterCache: {
-    entities: ReadonlySet<string>;
-    proper: ReadonlySet<string>;
-    slots: ReadonlySet<string>;
-    discZh: ReadonlySet<string>;
-  } | null = null;
-  private preFilterAnchorMs = 0;
-  private preFilterDirty = true;
+  private readonly vocabulary = new SignalVocabulary(this.facts);
   private latestFactMs = 0;
   private loaded = false;
   private loading: Promise<void> | null = null;
@@ -405,7 +400,7 @@ export class ActiveEditorialIndex {
       this.lastSyncWallMs = Date.now();
       this.lastCursor = dbNow;
       this.lastSelectedCursor = dbNow;
-      this.preFilterDirty = true;
+      this.vocabulary.invalidate();
       if (this.missingVecCandidates.size > 0 && embeddingsAvailable()) {
         await this.hydrateMissingVectorsBestEffort();
       }
@@ -511,7 +506,7 @@ export class ActiveEditorialIndex {
     try {
       await this.hydrateMissingVectors();
     } catch (error) {
-      if (!isOutageLike(error)) throw error;
+      if (!isProviderUnavailable(failureKind(error))) throw error;
     }
   }
 
@@ -728,22 +723,17 @@ export class ActiveEditorialIndex {
         selected: Boolean(meta.selected),
       };
       this.facts.set(factId, fact);
-      let sf = this.storyFacts.get(storyId);
-      if (!sf) { sf = new Set(); this.storyFacts.set(storyId, sf); }
-      sf.add(factId);
+      indexSet(this.storyFacts, storyId).add(factId);
     } else if (fact.storyId !== storyId) {
       this.storyFacts.get(fact.storyId)?.delete(factId);
       this.recomputeStoryCore(fact.storyId);
       fact.storyId = storyId;
-      let sf = this.storyFacts.get(storyId);
-      if (!sf) { sf = new Set(); this.storyFacts.set(storyId, sf); }
-      sf.add(factId);
+      indexSet(this.storyFacts, storyId).add(factId);
     }
 
     const hadFirstParty = fact.hasFirstParty;
     const prevSourceCount = sources.size;
-    let members = this.factMembers.get(factId);
-    if (!members) { members = new Set(); this.factMembers.set(factId, members); }
+    const members = indexSet(this.factMembers, factId);
     const prevMemberSize = members.size;
     members.add(sig.id);
     if (members.size > prevMemberSize) {
@@ -791,24 +781,12 @@ export class ActiveEditorialIndex {
   }
 
   private indexSignature(factId: number, sig: CanonicalSignature): void {
-    for (const e of sig.entities) {
-      let s = this.entityInv.get(e);
-      if (!s) { s = new Set(); this.entityInv.set(e, s); }
-      s.add(factId);
-    }
-    for (const a of sig.artifacts) {
-      let s = this.artifactInv.get(a);
-      if (!s) { s = new Set(); this.artifactInv.set(a, s); }
-      s.add(factId);
-    }
+    for (const e of sig.entities) indexSet(this.entityInv, e).add(factId);
+    for (const a of sig.artifacts) indexSet(this.artifactInv, a).add(factId);
     for (const tok of sig.slotTokens) {
-      if (tok.startsWith("PV:") || tok.startsWith("AD:") || tok.startsWith("A:") || tok.startsWith("B:")) {
-        let s = this.slotInv.get(tok);
-        if (!s) { s = new Set(); this.slotInv.set(tok, s); }
-        s.add(factId);
-      }
+      if (isFactSlot(tok)) indexSet(this.slotInv, tok).add(factId);
     }
-    this.preFilterDirty = true;
+    this.vocabulary.invalidate();
   }
 
   private recomputeStoryCore(storyId: number): void {
@@ -842,7 +820,7 @@ export class ActiveEditorialIndex {
       if (ids) for (const fid of ids) candidateIds.add(fid);
     }
     for (const tok of sig.slotTokens) {
-      if (tok.startsWith("PV:") || tok.startsWith("AD:") || tok.startsWith("A:") || tok.startsWith("B:")) {
+      if (isFactSlot(tok)) {
         const ids = this.slotInv.get(tok);
         if (ids && ids.size <= SLOT_DF_CAP) for (const fid of ids) candidateIds.add(fid);
       }
@@ -918,56 +896,13 @@ export class ActiveEditorialIndex {
     return scored.slice(0, limit).map((s) => s.core);
   }
 
-  /**
-   * Returns O(1) cached active vocabulary sets built strictly from recent 7d active facts for the
-   * hot_signal zero-cost pre-filter gate (avoids 60d proper/bigram vocabulary bloat).
-   */
-  preFilterSets(refNowMs?: number): {
-    entities: ReadonlySet<string>;
-    proper: ReadonlySet<string>;
-    slots: ReadonlySet<string>;
-    discZh: ReadonlySet<string>;
-  } {
-    const anchorMs = refNowMs ?? (this.latestFactMs > 0 ? this.latestFactMs : Date.now());
-    if (!this.preFilterDirty && this.preFilterCache && Math.abs(anchorMs - this.preFilterAnchorMs) < 600_000) {
-      return this.preFilterCache;
-    }
-    const cutoff7d = anchorMs - SIGNAL_PREFILTER_DAYS * 86_400_000;
-    const cutoff14d = anchorMs - SIGNAL_PREFILTER_SLOT_DAYS * 86_400_000;
-    const entities = new Set<string>();
-    const proper = new Set<string>();
-    const slots = new Set<string>();
-    const zhCounts = new Map<string, number>();
-    for (const fact of this.facts.values()) {
-      if (fact.maxMs !== null && fact.maxMs < cutoff14d) continue;
-      const in7d = fact.maxMs === null || fact.maxMs >= cutoff7d;
-      for (const sig of fact.repSigs) {
-        for (const e of sig.entities) entities.add(e);
-        for (const tok of sig.slotTokens) {
-          if (tok.startsWith("PV:") || tok.startsWith("P:") || tok.startsWith("A:") || tok.startsWith("B:")) {
-            slots.add(tok);
-          }
-        }
-        if (in7d) {
-          for (const p of sig.rawProper) proper.add(p);
-          for (const bg of sig.titleZh) zhCounts.set(bg, (zhCounts.get(bg) ?? 0) + 1);
-        }
-      }
-    }
-    const discZh = new Set<string>();
-    for (const [bg, count] of zhCounts) {
-      if (count <= SIGNAL_PREFILTER_ZH_DF_CAP) discZh.add(bg);
-    }
-    this.preFilterCache = { entities, proper, slots, discZh };
-    this.preFilterAnchorMs = anchorMs;
-    this.preFilterDirty = false;
-    return this.preFilterCache;
+  preFilterSets(refNowMs?: number) {
+    return this.vocabulary.at(refNowMs ?? (this.latestFactMs > 0 ? this.latestFactMs : Date.now()));
   }
 
-  private removeFactFromMemory(factId: number): void {
-    const fact = this.facts.get(factId);
-    if (!fact) return;
-    for (const sig of fact.repSigs) {
+  /** Remove per-fact entries together. A whole-story eviction can skip rebuilding its core. */
+  private dropFactData(factId: number, fact: IndexedFact | undefined): void {
+    for (const sig of fact?.repSigs ?? []) {
       for (const e of sig.entities) this.entityInv.get(e)?.delete(factId);
       for (const a of sig.artifacts) this.artifactInv.get(a)?.delete(factId);
       for (const tok of sig.slotTokens) this.slotInv.get(tok)?.delete(factId);
@@ -977,33 +912,22 @@ export class ActiveEditorialIndex {
     this.factMembers.delete(factId);
     this.factRawCounts.delete(factId);
     this.missingVecCandidates.delete(factId);
+  }
+
+  private removeFactFromMemory(factId: number): void {
+    const fact = this.facts.get(factId);
+    if (!fact) return;
+    this.dropFactData(factId, fact);
     this.storyFacts.get(fact.storyId)?.delete(factId);
     this.recomputeStoryCore(fact.storyId);
-    this.preFilterDirty = true;
+    this.vocabulary.invalidate();
   }
 
   private removeStoryFromMemory(storyId: number): void {
-    const fids = this.storyFacts.get(storyId);
-    if (fids) {
-      for (const fid of fids) {
-        const fact = this.facts.get(fid);
-        if (fact) {
-          for (const sig of fact.repSigs) {
-            for (const e of sig.entities) this.entityInv.get(e)?.delete(fid);
-            for (const a of sig.artifacts) this.artifactInv.get(a)?.delete(fid);
-            for (const tok of sig.slotTokens) this.slotInv.get(tok)?.delete(fid);
-          }
-        }
-        this.facts.delete(fid);
-        this.factSources.delete(fid);
-        this.factMembers.delete(fid);
-        this.factRawCounts.delete(fid);
-        this.missingVecCandidates.delete(fid);
-      }
-      this.storyFacts.delete(storyId);
-    }
+    for (const fid of this.storyFacts.get(storyId) ?? []) this.dropFactData(fid, this.facts.get(fid));
+    this.storyFacts.delete(storyId);
     this.storyCores.delete(storyId);
-    this.preFilterDirty = true;
+    this.vocabulary.invalidate();
   }
 
   invalidateFact(factId: number): void {
@@ -1025,8 +949,7 @@ export class ActiveEditorialIndex {
       this.storyCores.delete(fromStoryId);
       return;
     }
-    let target = this.storyFacts.get(intoStoryId);
-    if (!target) { target = new Set(); this.storyFacts.set(intoStoryId, target); }
+    const target = indexSet(this.storyFacts, intoStoryId);
     for (const fid of fromFacts) {
       const fact = this.facts.get(fid);
       if (fact) {
@@ -1052,9 +975,7 @@ export class ActiveEditorialIndex {
     this.slotInv.clear();
     this.artifactInv.clear();
     this.entityInv.clear();
-    this.preFilterCache = null;
-    this.preFilterAnchorMs = 0;
-    this.preFilterDirty = true;
+    this.vocabulary.invalidate();
     this.latestFactMs = 0;
   }
 

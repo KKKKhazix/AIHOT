@@ -18,12 +18,11 @@ import { sql, type Db, type Tx } from "../db.ts";
 import { modelRoute } from "../editorial/models.ts";
 import { enqueue, QUEUES } from "../jobs/queue.ts";
 import { newShortId, newUuid } from "../lib/ids.ts";
-import { shutdownSignal } from "../lib/shutdown.ts";
 import { collapseWhitespace } from "../lib/text.ts";
 import { editorialPolicy } from "../modules.ts";
 import { embeddingsAvailable, ensureInt8Embeddings } from "../providers/embeddings.ts";
 import { chatJson } from "../providers/llm.ts";
-import { completeReceipt, failedReceiptId, failureKind } from "../providers/receipts.ts";
+import { completeReceipt, failureKind, isProviderUnavailable } from "../providers/receipts.ts";
 import { publishArticle, publishArticleTx, republishTx, type PublishResult } from "../publication/publish.ts";
 import { echoesOfIndependent, independentOfEcho, isIndependentSelectedSource } from "../publication/rules.ts";
 import { latestCompositeCondition } from "../publication/scope.ts";
@@ -68,44 +67,17 @@ import {
   type Reader,
 } from "./selection-value.ts";
 import { extractSignature, isRollingUrl, safeSliceCodePoints } from "./signature.ts";
+import { finishRematch, groupSignal } from "./signals.ts";
 import {
-  finishRematch,
-  GroupingSupersededError,
-  groupSignal,
-  lockCurrentRevision,
-  manualDecision,
-  markGrouped,
-  recordDecision,
-  recordSignal,
-  type DecisionCandidate,
-  type GroupResult,
-  type RematchTask,
-} from "./signals.ts";
+  GroupingSupersededError, lockCurrentRevision, manualDecision, markGrouped, markGroupingPending,
+  readGroupingArticle, recordDecision, recordGroupingFailure, recordSignal,
+  type DecisionCandidate, type GroupResult, type RematchTask,
+} from "./grouping-state.ts";
 
 export { finishRematch, recordSignal, type GroupResult, type RematchTask };
 
 const GRAY_SAME_OCC_MIN_CONF = 0.78;
 const GRAY_SAME_STORY_MIN_CONF = 0.82;
-
-interface ArticleRow {
-  id: string;
-  revision: number;
-  title: string;
-  url: string;
-  published_at: Date | null;
-  publication_time: string | null;
-  discovered_at: Date;
-  grouped_at: Date | null;
-  body_text: string | null;
-  x_post: { tweetId?: string; replyTo?: string | null; quoted?: { tweetId?: string | null; url?: string } | null } | null;
-  source_id: string;
-  source_name: string;
-  signal_group_id: string | null;
-  first_party: boolean;
-  participation_mode: string;
-  processing_state: string;
-  backfill: boolean;
-}
 
 type Decision = GroupResult & { followUp?: RematchTask };
 
@@ -119,35 +91,53 @@ export interface GroupOptions {
 
 const round3 = (n: number) => Math.round(n * 1000) / 1000;
 
-function isOutageLike(error: unknown): boolean {
-  const kind = failureKind(error);
-  return kind === "outage" || kind === "budget" || kind === "off";
+// Paid answers are scoped to one article and one question. A fact and a story core can have
+// the same id without being interchangeable. Keep both sets across commit-conflict retries.
+interface GrayReview {
+  articleId: string;
+  query: ReportView;
+  selectionCandidate: boolean;
+  receipts: number[];
+  fact: Map<number, Verdict>;
+  story: Map<number, Verdict>;
 }
 
-// Compact gray-zone identity judgement (single call with modelRoute("group") failover)
+async function judgeGray(review: GrayReview, mode: "fact" | "story", cands: CandidateView[]): Promise<void> {
+  try {
+    const res = await chatJson({
+      ...(await modelRoute("group")),
+      purpose: "group_gray",
+      subject: `article:${review.articleId}:${mode}`,
+      attemptTag: review.articleId,
+      promptVersion: GRAY_PROMPT_VERSION,
+      system: GRAY_SYSTEM,
+      user: grayJudgeUser(review.query, cands, mode),
+      schema: GraySchema.refine(
+        (value) => completeDecisions(value.decisions, cands.length),
+        "Every candidate requires exactly one decision",
+      ),
+      temperature: 0,
+      maxTokens: 512,
+    });
+    const verdicts = verdictsByFact(res.data.decisions, cands);
+    review.receipts.push(res.receiptId);
+    for (const [id, verdict] of verdicts) review[mode].set(id, verdict);
+  } catch (error) {
+    // A provider outage permits conservative deterministic matching only outside selection.
+    if (review.selectionCandidate || !isProviderUnavailable(failureKind(error))) throw error;
+  }
+}
 
-async function judgeGray(
-  articleId: string,
-  query: ReportView,
-  cands: CandidateView[],
-  mode: "fact" | "story",
-): Promise<{ verdicts: Map<number, Verdict>; receiptId: number }> {
-  const res = await chatJson({
-    ...(await modelRoute("group")),
-    purpose: "group_gray",
-    subject: `article:${articleId}:${mode}`,
-    attemptTag: articleId,
-    promptVersion: GRAY_PROMPT_VERSION,
-    system: GRAY_SYSTEM,
-    user: grayJudgeUser(query, cands, mode),
-    schema: GraySchema.refine(
-      (value) => completeDecisions(value.decisions, cands.length),
-      "Every candidate requires exactly one decision",
-    ),
-    temperature: 0,
-    maxTokens: 512,
-  });
-  return { verdicts: verdictsByFact(res.data.decisions, cands), receiptId: res.receiptId };
+/** Keep the current candidates' order and scores. Earlier retries may have considered different facts. */
+function collectGrayDecisions(cands: CandidateView[], cache: ReadonlyMap<number, Verdict>, decisions: DecisionCandidate[]) {
+  const verdicts = new Map<number, Verdict>();
+  for (const c of cands) {
+    const v = cache.get(c.factId);
+    if (!v) continue;
+    verdicts.set(c.factId, v);
+    decisions.push({ id: c.factId, score: round3(c.score), relation: v.relation, confidence: v.confidence });
+  }
+  return verdicts;
 }
 
 // Story/Fact creation and membership helpers
@@ -341,7 +331,7 @@ async function runGroupArticle(articleId: string, opts: GroupOptions): Promise<D
       WHERE a.id = ${articleId} FOR UPDATE OF a`;
     if (!current) return null;
     if (current.participation_mode !== "editorial") return current;
-    await tx`UPDATE articles SET grouping_status = 'pending', grouped_at = NULL, grouping_error = NULL, grouping_receipt_id = NULL WHERE id = ${articleId}`;
+    await markGroupingPending(tx, articleId);
     // An unfinished decision on a previously selected article (revision, explicit regroup) withdraws its
     // old public seat in this transaction. Brand-new ungrouped articles skip premature publication and
     // publish once after grouping settles (failure catch below falls back to publishArticle).
@@ -365,18 +355,7 @@ async function runGroupArticle(articleId: string, opts: GroupOptions): Promise<D
   try {
     return await decide(articleId, revision, recheckSelection, input.selection_adds_value, Boolean(opts.deferRematch));
   } catch (error) {
-    // A late failed model call must not undo an editor's completed decision, or a fact already
-    // committed before an optional downstream operation failed. Shutdown, budget waits, transient
-    // contention, and an unbilled provider outage leave work pending for retry/sweep.
-    const kind = failureKind(error);
-    const waiting = shutdownSignal.signal.aborted || kind === "budget" || kind === "outage" || kind === "busy";
-    await sql`
-      UPDATE articles SET
-        grouping_status = ${waiting ? "pending" : "failed"},
-        grouped_at = NULL,
-        grouping_receipt_id = ${failedReceiptId(error)},
-        grouping_error = ${String(error).slice(0, 2000)}
-      WHERE id = ${articleId} AND revision = ${revision} AND grouping_status <> 'complete' AND ${!(error instanceof GroupingSupersededError)}`;
+    await recordGroupingFailure(articleId, revision, error);
     await publishArticle(articleId);
     throw error;
   }
@@ -434,11 +413,7 @@ async function decide(
   addedValue: boolean | null,
   deferRematch: boolean,
 ): Promise<Decision> {
-  const [a] = await sql<ArticleRow[]>`
-    SELECT a.id, a.revision, a.title, a.url, a.published_at, a.publication_time, a.discovered_at, a.grouped_at, a.body_text, a.x_post, a.backfill, a.processing_state,
-           s.id AS source_id, s.name AS source_name, s.signal_group_id, (s.tier = 'T1') AS first_party, s.participation_mode
-    FROM articles a JOIN sources s ON s.id = a.source_id WHERE a.id = ${articleId}`;
-  if (a && a.revision !== revision) throw new GroupingSupersededError("Grouping input changed before it was read");
+  const a = await readGroupingArticle(articleId, revision);
   if (!a) return { verdict: "skipped" };
 
   const observedAt = a.published_at ?? a.discovered_at;
@@ -642,7 +617,7 @@ async function decide(
     try {
       queryVec = await embedEditorialText(articleId, embedText);
     } catch (error) {
-      if (reader || !isOutageLike(error)) throw error;
+      if (reader || !isProviderUnavailable(failureKind(error))) throw error;
       queryVec = null;
     }
   }
@@ -650,25 +625,21 @@ async function decide(
   await activeEditorialIndex.ensureLoaded();
 
   const receipts: number[] = [];
+  const gray: GrayReview = {
+    articleId, query: queryView, selectionCandidate: !!reader, receipts,
+    fact: new Map(), story: new Map(),
+  };
 
   // Composite (multi-topic roundup): never founds or joins a fact/story; only records mention links and runs Plane 4.
   if (composite) {
     const recalled = activeEditorialIndex.recallFactCandidates(sig, queryVec, 8);
     let cands: CandidateView[] = [];
-    let verdicts = new Map<number, Verdict>();
+    const verdicts = gray.fact;
     if (recalled.length > 0) {
       cands = await candidateViews(
         recalled.slice(0, 5).map((f) => ({ factId: f.factId, storyId: f.storyId, factTitle: f.factTitle, score: 0.8 })),
       );
-      if (cands.length > 0) {
-        try {
-          const judged = await judgeGray(articleId, queryView, cands, "fact");
-          verdicts = judged.verdicts;
-          receipts.push(judged.receiptId);
-        } catch (error) {
-          if (reader || !isOutageLike(error)) throw error;
-        }
-      }
+      if (cands.length > 0) await judgeGray(gray, "fact", cands);
     }
     const commitComposite = async (selection: SelectionValue, replaces?: { ids: string[]; title: string }) => {
       const committed = await sql.begin(async (tx) => {
@@ -736,11 +707,7 @@ async function decide(
     replaces?: { ids: string[]; title: string };
   };
 
-  // Per-article verdict caches preserve every paid gray-zone LLM answer across incremental retries
-  // so no previously judged candidate is ever billed twice; `blockedFactIds` holds facts whose
-  // mid-flight evidence became incompatible under complete-link conflict checks.
-  const cachedFactVerdicts = new Map<number, Verdict>();
-  const cachedStoryVerdicts = new Map<number, Verdict>();
+  // Exclude facts whose evidence became incompatible during an earlier attempt.
   const blockedFactIds = new Set<number>();
 
   const matchSingle = async (): Promise<SingleMatch> => {
@@ -805,34 +772,13 @@ async function decide(
           })),
         );
         if (cands.length > 0) {
-          const uncached = cands.filter((c) => !cachedFactVerdicts.has(c.factId));
-          if (uncached.length > 0) {
-            try {
-              const judged = await judgeGray(articleId, queryView, uncached, "fact");
-              receipts.push(judged.receiptId);
-              for (const [fid, v] of judged.verdicts) cachedFactVerdicts.set(fid, v);
-            } catch (error) {
-              // 6h outage degradation: non-selected /all degrades to conservative 0%-HardFP deterministic;
-              // selection candidates MUST stay pending until a provider returns.
-              if (reader || !isOutageLike(error)) throw error;
-            }
-          }
-          const verdicts = new Map<number, Verdict>();
-          for (const c of cands) {
-            const v = cachedFactVerdicts.get(c.factId);
-            if (v) verdicts.set(c.factId, v);
-          }
+          const uncached = cands.filter((c) => !gray.fact.has(c.factId));
+          if (uncached.length) await judgeGray(gray, "fact", uncached);
+          const verdicts = collectGrayDecisions(cands, gray.fact, decisionCandidates);
           if (verdicts.size > 0) {
             for (const c of cands) {
-              const v = verdicts.get(c.factId);
-              if (!v) continue;
+              if (!verdicts.has(c.factId)) continue;
               judgedFactIds.add(c.factId);
-              decisionCandidates.push({
-                id: c.factId,
-                score: round3(c.score),
-                relation: v.relation,
-                confidence: v.confidence,
-              });
               const core = activeEditorialIndex.getStoryCore(c.storyId);
               if (!core || core.factId === c.factId) judgedStoryIds.add(c.storyId);
             }
@@ -900,32 +846,10 @@ async function decide(
             })),
           );
           if (coreCands.length > 0) {
-            const uncached = coreCands.filter((c) => !cachedStoryVerdicts.has(c.factId));
-            if (uncached.length > 0) {
-              try {
-                const judged = await judgeGray(articleId, queryView, uncached, "story");
-                receipts.push(judged.receiptId);
-                for (const [fid, v] of judged.verdicts) cachedStoryVerdicts.set(fid, v);
-              } catch (error) {
-                if (reader || !isOutageLike(error)) throw error;
-              }
-            }
-            const verdicts = new Map<number, Verdict>();
-            for (const c of coreCands) {
-              const v = cachedStoryVerdicts.get(c.factId);
-              if (v) verdicts.set(c.factId, v);
-            }
+            const uncached = coreCands.filter((c) => !gray.story.has(c.factId));
+            if (uncached.length) await judgeGray(gray, "story", uncached);
+            const verdicts = collectGrayDecisions(coreCands, gray.story, decisionCandidates);
             if (verdicts.size > 0) {
-              for (const c of coreCands) {
-                const v = verdicts.get(c.factId);
-                if (!v) continue;
-                decisionCandidates.push({
-                  id: c.factId,
-                  score: round3(c.score),
-                  relation: v.relation,
-                  confidence: v.confidence,
-                });
-              }
               // If gray story LLM found a confident SAME_OCCURRENCE on a conflict-free core, merge into its fact;
               // otherwise accept confident SAME_STORY (>= 0.82) as a new fact in that story.
               const occ = sameOccurrence(coreCands, verdicts).find(

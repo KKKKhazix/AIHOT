@@ -111,8 +111,8 @@ function waitingForTitle(locale: Locale, title?: string | null) {
   return locale === "en" && needsEnglish(title);
 }
 
-export function titleCacheSeconds(seconds: number, locale: Locale, indexableTitle: string | null) {
-  return waitingForTitle(locale, indexableTitle) ? Math.min(seconds, WAITING_ENGLISH_SECONDS) : seconds;
+export function titleCacheSeconds(seconds: number, locale: Locale, indexableTitle: string | null, waitingForEnglish = false) {
+  return waitingForEnglish || waitingForTitle(locale, indexableTitle) ? Math.min(seconds, WAITING_ENGLISH_SECONDS) : seconds;
 }
 
 export function pageMeta(input: PageMetaInput): MetaDescriptor[] {
@@ -414,17 +414,23 @@ export function reportLd(r: ReportDetail, path: string, description: string, loc
   });
 }
 
-/** The latest-issue hub (`/daily`, `/weekly`, `/monthly`): a CollectionPage pointing at the dated issue canonical. */
-export function reportHubLd(r: ReportDetail, hubPath: string, title: string, description: string, locale: Locale) {
-  const base = siteUrl();
-  const url = address(hubPath, locale);
-  const issueUrl = address(`/${r.kind}/${r.key}`, locale);
+function collectionIdentity(path: string, name: string, locale: Locale) {
+  const url = address(path, locale);
   return {
     "@context": "https://schema.org",
     "@type": "CollectionPage",
     "@id": `${url}#collection`,
     url,
-    name: title,
+    name,
+  };
+}
+
+/** The latest-issue hub (`/daily`, `/weekly`, `/monthly`): a CollectionPage pointing at the dated issue canonical. */
+export function reportHubLd(r: ReportDetail, hubPath: string, title: string, description: string, locale: Locale) {
+  const base = siteUrl();
+  const issueUrl = address(`/${r.kind}/${r.key}`, locale);
+  return {
+    ...collectionIdentity(hubPath, title, locale),
     description,
     inLanguage: inLanguage(locale),
     isPartOf: websiteRef(locale),
@@ -445,17 +451,12 @@ export function reportHubLd(r: ReportDetail, hubPath: string, title: string, des
 export function storyLd(story: StoryDetail, locale: Locale) {
   const base = siteUrl();
   const t = translator(locale);
-  const url = address(`/story/${story.publicId}`, locale);
   const description = story.digest ?? story.summary ?? story.excerpt?.text;
   const updated = [story.latestAt, story.digest ? story.digestUpdatedAt : null]
     .filter((at): at is string => !!at).sort((a, b) => Date.parse(b) - Date.parse(a))[0];
   const reports = [...story.timeline].sort((a, b) => Date.parse(b.publishedAt) - Date.parse(a.publishedAt));
   return {
-    "@context": "https://schema.org",
-    "@type": "CollectionPage",
-    "@id": `${url}#collection`,
-    url,
-    name: story.title,
+    ...collectionIdentity(`/story/${story.publicId}`, story.title, locale),
     ...(description ? { description } : {}),
     image: `${base}${ogPath(`/og/stories/${story.publicId}.png`, locale)}`,
     inLanguage: inLanguage(locale),
@@ -496,26 +497,30 @@ export function storyArticleLd(story: StoryDetail, locale: Locale) {
   });
 }
 
-/** A browseable multi-source stories archive page (`/stories` / `/en/stories`): CollectionPage with ItemList. */
-export function storiesArchiveLd(input: {
+interface CollectionDetails {
   locale: Locale;
   path: string;
   name: string;
   description: string;
   dateModified: string | null;
-  entries: Array<{ publicId: string; title: string }>;
-}) {
-  const url = address(input.path, input.locale);
+}
+
+function collectionDetails(input: CollectionDetails) {
   return {
-    "@context": "https://schema.org",
-    "@type": "CollectionPage",
-    "@id": `${url}#collection`,
-    url,
-    name: input.name,
+    ...collectionIdentity(input.path, input.name, input.locale),
     description: input.description,
     inLanguage: inLanguage(input.locale),
     isPartOf: websiteRef(input.locale),
     ...(input.dateModified ? { dateModified: input.dateModified } : {}),
+  };
+}
+
+/** A browseable multi-source stories archive page (`/stories` / `/en/stories`): CollectionPage with ItemList. */
+export function storiesArchiveLd(input: CollectionDetails & {
+  entries: Array<{ publicId: string; title: string }>;
+}) {
+  return {
+    ...collectionDetails(input),
     ...(input.entries.length > 0 ? {
       mainEntity: {
         "@type": "ItemList",
@@ -533,15 +538,9 @@ export function storiesArchiveLd(input: {
 }
 
 /** A topic page: the collection, when a report last reached it, and the lists its parts show. */
-export function topicLd(input: {
-  locale: Locale;
-  path: string;
-  name: string;
-  description: string;
-  dateModified: string | null;
+export function topicLd(input: CollectionDetails & {
   lists: Array<{ name: string; entries: Array<{ title: string; href: string | null }> }>;
 }) {
-  const url = address(input.path, input.locale);
   // Entries name their event page when they have one (event pages are indexable, most article pages are not).
   const lists = input.lists.filter((l) => l.entries.length > 0).map((l) => ({
     "@type": "ItemList",
@@ -555,15 +554,7 @@ export function topicLd(input: {
     })),
   }));
   return {
-    "@context": "https://schema.org",
-    "@type": "CollectionPage",
-    "@id": `${url}#collection`,
-    url,
-    name: input.name,
-    description: input.description,
-    inLanguage: inLanguage(input.locale),
-    isPartOf: websiteRef(input.locale),
-    ...(input.dateModified ? { dateModified: input.dateModified } : {}),
+    ...collectionDetails(input),
     ...(lists.length > 0 ? { mainEntity: lists.length === 1 ? lists[0] : lists } : {}),
   };
 }

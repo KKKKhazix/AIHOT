@@ -112,6 +112,11 @@ export function failureKind(error: unknown): FailureKind {
   return "other";
 }
 
+/** Further work using this provider cannot proceed. An in-flight or refused item alone is not an outage. */
+export function isProviderUnavailable(kind: FailureKind): boolean {
+  return kind === "off" || kind === "budget" || kind === "outage";
+}
+
 /** The receipt a failed call leaves to look at: its unusable answer, or the request whose outcome is unknown. */
 export function failedReceiptId(error: unknown): number | null {
   return error instanceof ModelOutputError || error instanceof ReceiptUnknownError ? error.receiptId : null;
@@ -122,7 +127,8 @@ export function failedReceiptId(error: unknown): number | null {
  * budget, an account refusal, the same request in flight, or the provider down for now.
  */
 export function stopsBatchRun(error: unknown): boolean {
-  return ["off", "budget", "busy", "outage"].includes(failureKind(error))
+  const kind = failureKind(error);
+  return isProviderUnavailable(kind) || kind === "busy"
     || (error instanceof ProviderRejectedError && error.accessRefused);
 }
 

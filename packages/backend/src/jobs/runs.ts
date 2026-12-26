@@ -6,6 +6,9 @@ import { hostname } from "node:os";
 import { promisify } from "node:util";
 import { audit } from "../audit.ts";
 import { sql } from "../db.ts";
+import { errorSignature, logError } from "../lib/log-error.ts";
+import { notifyServerError, type Scheduled } from "../modules.ts";
+import { failureKind } from "../providers/receipts.ts";
 
 type RunOwner = { host: string; platform: string; pid: number; birth: string | null };
 const exec = promisify(execFile);
@@ -90,4 +93,82 @@ export async function closeInterruptedRuns(): Promise<{ jobs: number; fetches: n
     });
   }
   return result;
+}
+
+/** A paid-call budget pauses work without alarming. The caller still rethrows the original error. */
+export function reportJobFailure(job: string, msg: string, started: number, error: unknown): "skipped" | "failed" {
+  if (failureKind(error) === "budget") return "skipped";
+  const logged = logError(error);
+  const sig = errorSignature({ scope: "worker", type: logged.type, message: logged.message, top: logged.top });
+  const ms = Math.round(performance.now() - started);
+  console.error(JSON.stringify({ level: "error", svc: "worker", release: process.env.AIHOT_RELEASE ?? "dev", msg, job, ms, sig, err: logged }));
+  notifyServerError({ source: "worker", phase: "job", msg, job, ms, error });
+  return "failed";
+}
+
+function runDetail(result: unknown) {
+  return result && typeof result === "object" && !Array.isArray(result) ? result : { result };
+}
+
+/** Ordinary jobs keep a running row so a process exit can be distinguished from an idle schedule. */
+export async function recordRun<T>(job: string, fn: () => Promise<T>): Promise<T> {
+  const started = performance.now();
+  const [row] = await sql<{ id: number }[]>`INSERT INTO job_runs (job, detail) VALUES (${job}, ${sql.json({ owner: await runOwner() })}) RETURNING id`;
+  try {
+    const result = await fn();
+    const detail = runDetail(result);
+    await sql`UPDATE job_runs SET status = 'ok', finished_at = now(), detail = ${sql.json(detail as never)} || jsonb_build_object('owner', detail->'owner') WHERE id = ${row!.id} AND status = 'running'`;
+    return result;
+  } catch (error) {
+    const status = reportJobFailure(job, "scheduled job failed", started, error);
+    await sql`UPDATE job_runs SET status = ${status}, finished_at = now(), error = ${String(error).slice(0, 4000)} WHERE id = ${row!.id} AND status = 'running'`;
+    throw error;
+  }
+}
+
+export interface ThrottleState {
+  lastPersistedAt: number;
+  lastWasError: boolean;
+  lastWasAnomaly: boolean;
+}
+
+/**
+ * Runs a scheduled task and records its outcome in `job_runs`.
+ * Low-frequency tasks (no `quietHeartbeatMs`) keep full `recordRun` semantics with an in-flight
+ * `running` row for crash recovery; high-frequency tasks write a single row only on first run,
+ * real work, anomaly, error/skip, recovery, or periodic heartbeat.
+ */
+export async function recordScheduledRun(schedule: Scheduled, throttle: ThrottleState): Promise<void> {
+  if (schedule.quietHeartbeatMs === undefined) {
+    await recordRun(schedule.name, schedule.run);
+    return;
+  }
+  const startedAt = new Date();
+  const started = performance.now();
+  try {
+    const result = await schedule.run();
+    const finishedAt = new Date();
+    const worked = schedule.hasWork ? schedule.hasWork(result) : false;
+    const anomalous = schedule.isAnomaly ? schedule.isAnomaly(result) : false;
+    const dueHeartbeat = throttle.lastPersistedAt === 0 || (finishedAt.getTime() - throttle.lastPersistedAt >= schedule.quietHeartbeatMs);
+    const recovered = throttle.lastWasError || (throttle.lastWasAnomaly && !anomalous);
+    if (worked || anomalous || recovered || dueHeartbeat) {
+      const detail = runDetail(result);
+      const owner = await runOwner();
+      await sql`INSERT INTO job_runs (job, started_at, finished_at, status, detail)
+                VALUES (${schedule.name}, ${startedAt}, ${finishedAt}, 'ok', ${sql.json({ ...detail, owner } as never)})`;
+      throttle.lastPersistedAt = finishedAt.getTime();
+    }
+    throttle.lastWasError = false;
+    throttle.lastWasAnomaly = anomalous;
+  } catch (error) {
+    const status = reportJobFailure(schedule.name, "scheduled job failed", started, error);
+    const finishedAt = new Date();
+    const owner = await runOwner();
+    await sql`INSERT INTO job_runs (job, started_at, finished_at, status, detail, error)
+              VALUES (${schedule.name}, ${startedAt}, ${finishedAt}, ${status}, ${sql.json({ owner })}, ${String(error).slice(0, 4000)})`;
+    throttle.lastPersistedAt = finishedAt.getTime();
+    throttle.lastWasError = true;
+    throw error;
+  }
 }

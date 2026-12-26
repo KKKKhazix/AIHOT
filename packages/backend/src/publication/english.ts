@@ -13,7 +13,7 @@ import type {
   TopicGroup, TopicLink, TopicPage, TopicSummary, TopicsResponse,
 } from "@aihot/contracts/site";
 import {
-  REPORT_NAMES_EN, type ReportCitation, type ReportDetail, type ReportIndexResponse, type ReportKind, type ReportLatestPage, type ReportNavigationResponse,
+  reportIssueName, REPORT_NAMES_EN, type ReportCitation, type ReportDetail, type ReportIndexResponse, type ReportKind, type ReportLatestPage, type ReportNavigationResponse,
 } from "@aihot/contracts/reports";
 import { ENGLISH, HAN, needsEnglish } from "@aihot/contracts/english";
 
@@ -357,7 +357,7 @@ const citation = (x: ReportCitation, c: Copy): ReportCitation => {
 /** The issue's own name: a daily's, or the composer's for a weekly or monthly without a headline of its own. */
 function issueTitle(r: ReportDetail, c: Copy): string {
   if (r.kind === "daily") return `${withSubject(REPORT_NAMES_EN.daily)} · ${r.key}`;
-  const composed = `${SITE.name} ${r.kind === "weekly" ? "周报" : "月报"} · ${r.key}`;
+  const composed = reportIssueName(SITE.name, r.kind, r.key);
   return r.title === composed ? `${SITE.name} ${REPORT_NAMES_EN[r.kind]} · ${r.key}` : c.one("headline", r.title);
 }
 
@@ -737,7 +737,7 @@ export async function storiesArchiveLastPageEn(now?: Date): Promise<number> {
 export function reportAtomicTexts(r: ReportDetail): Array<string | null | undefined> {
   const texts: Array<string | null | undefined> = [];
   if (r.kind !== "daily") {
-    const defaultTitle = `${SITE.name} ${r.kind === "weekly" ? "周报" : "月报"} · ${r.key}`;
+    const defaultTitle = reportIssueName(SITE.name, r.kind, r.key);
     if (r.title !== defaultTitle) texts.push(r.title);
   }
   if (r.kind === "daily") {

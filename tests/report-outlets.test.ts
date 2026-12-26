@@ -131,6 +131,18 @@ test('a daily citation without a frozen summary, and a flash with an earlier fro
   assert.equal(v1.sections[0]!.items[0]!.summary, site.sections[0]!.items[0]!.summary);
   assert.equal(new Date(site.flashes[0]!.publishedAt!).toISOString(), generatedAt.toISOString(), 'the corrected publication date');
   assert.equal(v1.flashes[0]!.publishedAt, site.flashes[0]!.publishedAt);
+  assert.deepEqual(v1.highlights[0], v1.sections[0]!.items[0]);
+  assert.ok(!('publishedAt' in v1.highlights[0]!));
+  assert.ok(!('summary' in v1.flashes[0]!));
+});
+
+test('daily flashes ignore unused summary metadata and keep the original wire field order', async () => {
+  const key = '2096-01-05';
+  const flash = { title: 'A flash', sourceName: 'Historical source', summary: { toString: 'unused' } };
+  await issue('daily', key, { sections: [], flashes: [flash] });
+  const [item] = (await v1Daily(key))!.report.flashes;
+  assert.deepEqual(Object.keys(item!), ['id', 'title', 'source', 'links', 'publishedAt', 'attribution']);
+  assert.equal(item!.publishedAt, generatedAt.toISOString());
 });
 
 test('discovery counts exactly the publicly indexed topics it lists', () => {

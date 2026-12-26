@@ -8,14 +8,17 @@ import { etagMatches } from "@aihot/contracts/http-policy";
 import { monthRange } from "@aihot/contracts/time";
 import { topLevelCalls } from "./source-checks.ts";
 import {
+  asyncProviderExports,
   engineRetentionPrunedTables,
   EPHEMERAL_TABLE_PATTERN,
   moduleRetentionPrunedTables,
+  paidTransactionViolations,
   pendingRemovalColumnWriteViolations,
   pgBossScheduleViolations,
   publicCacheViolations,
   rawGlobalFetchViolations,
   sharedFetchAndCircuitViolations,
+  unreceiptedFetchViolations,
 } from "./arch-guards.ts";
 import { clockViolations } from "./test-clock.ts";
 import { fileRouterLinkViolations } from "./web-text.ts";
@@ -41,6 +44,50 @@ test("etagMatches obeys RFC 9110 quote boundaries and wildcard rules", () => {
   assert.equal(etagMatches('W/"a,b", "c"', 'W/"c"'), true);
   assert.equal(etagMatches('W/"a,b", "c"', '"b"'), false);
   assert.equal(etagMatches(undefined, '"a"'), false);
+});
+
+test("only the deferred receipt callback can issue a paid fetch", () => {
+  const issues = unreceiptedFetchViolations("provider.ts", [
+    "const run = async () => guardedFetch(url);",
+    "await paidRequest(meta, run);",
+    "await paidRequest(meta, async () => fetch(url));",
+    "await paidRequest({ key: await fetch(url) }, async () => {});",
+    "await paidRequest(meta, guardedFetch(url));",
+    "const result = httpFetch(url);",
+    "await paidRequest(meta, result);",
+    "globalThis.fetch(url);",
+  ].join("\n"));
+  assert.deepEqual(issues.map(issue => issue.line), [4, 5, 6, 8]);
+});
+
+test("paid transaction checks cover live provider exports, import aliases and computed access", () => {
+  assert.deepEqual(asyncProviderExports("provider.ts", [
+    "// export async function oldName() {}",
+    "export async function request() {}",
+    "export const fetchPage = async () => {}, local = () => {};",
+  ].join("\n")), ["request", "fetchPage"]);
+  const issues = paidTransactionViolations("caller.ts", [
+    'import { sql as db } from "@aihot/backend/db";',
+    'import { jinaRead as read } from "../providers/jina.ts";',
+    'import * as social from "@aihot/backend/providers/socialdata";',
+    'import { chatJson } from "@aihot/backend/providers/llm";',
+    'import { embedTextsEphemeral } from "@aihot/backend/providers/embeddings";',
+    "await read();",
+    'await db["begin"](async () => {',
+    "  await read();",
+    "  await social.searchTweets();",
+    '  await social["getTweet"]();',
+    "  await social.getArticle();",
+    "  await chatJson();",
+    "  await embedTextsEphemeral();",
+    "  social.tweetText();",
+    "  getTweet();",
+    "});",
+    "other.begin(() => read());",
+    "await sql . begin(() => read());",
+    "await social.getArticle();",
+  ].join("\n"));
+  assert.deepEqual(issues.map(issue => issue.line), [8, 9, 10, 11, 12, 13, 18]);
 });
 
 test("architecture guards catch real counterexamples", () => {

@@ -1,5 +1,5 @@
 import { redirect } from "react-router";
-import { WAITING_ENGLISH_SECONDS } from "@aihot/contracts/english";
+import { isHistoricalDetail } from "@aihot/contracts/http-cache";
 import type { SiteItemDetail, StoryFollowupsResponse } from "@aihot/contracts/site";
 import { apiGet, cachedPage, englishDemandHeaders, loadOr404, pagePathname } from "../../lib/api.server";
 import { apiIn, localeOf, localizePath, type Locale } from "../../lib/i18n";
@@ -16,9 +16,6 @@ function loadFollowups(item: SiteItemDetail, locale: Locale, signal: AbortSignal
   const query = listed.length ? `?exclude=${listed.map(encodeURIComponent).join(",")}` : "";
   return apiGet<StoryFollowupsResponse>(apiIn(`/stories/${item.story.publicId}/followups${query}`, locale), { signal }).catch(() => null);
 }
-
-const HISTORICAL_ARTICLE_AGE_MS = 24 * 3600_000;
-const HISTORICAL_ARTICLE_SHARED_SECONDS = 86_400;
 
 /** Both article views read the same detail and follow-ups. English redirects /original to its canonical page. */
 export async function loadItemPage(request: Request, id: string, edition: "default" | "original") {
@@ -51,14 +48,11 @@ export async function loadItemPage(request: Request, id: string, edition: "defau
       attachServerBody(item, activeHtml);
     }
   }
-  // Historical articles (>24 h old) rarely change and are purged explicitly by ops.purge on edits/withdrawals;
+  // Historical articles (at least 24 h old) rarely change and are purged explicitly by ops.purge on edits/withdrawals;
   // browser reuse remains capped at BROWSER_MAX_SECONDS (5 min).
-  const publishedMs = Date.parse(item.timelineAt ?? item.publishedAt ?? "");
-  const sharedSeconds = Number.isFinite(publishedMs) && Date.now() - publishedMs >= HISTORICAL_ARTICLE_AGE_MS
-    ? HISTORICAL_ARTICLE_SHARED_SECONDS
-    : 600;
+  const sharedSeconds = isHistoricalDetail(item.timelineAt ?? item.publishedAt) ? 86_400 : 600;
   const waitingEn = locale === "en" && item.indexable && !item.thinEnglish && item.enIndexable === false;
   const titleToCheck = item.indexable && !(locale === "en" && item.thinEnglish) ? item.title : null;
-  const ttl = waitingEn ? Math.min(sharedSeconds, WAITING_ENGLISH_SECONDS) : titleCacheSeconds(sharedSeconds, locale, titleToCheck);
+  const ttl = titleCacheSeconds(sharedSeconds, locale, titleToCheck, waitingEn);
   return cachedPage(ttl, { item, followups }, upstream);
 }

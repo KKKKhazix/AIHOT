@@ -6,10 +6,11 @@ import { once } from "node:events";
 import http from "node:http";
 import { after, test } from "node:test";
 import { config } from "@aihot/backend/config";
-import { getBoss, enqueue, QUEUES, recordRun, stopBoss } from "@aihot/backend/jobs/queue";
+import { getBoss, enqueue, QUEUES, stopBoss } from "@aihot/backend/jobs/queue";
 
 import { closeDb, sql } from "@aihot/backend/db";
-import { closeInterruptedRuns, runOwner } from "@aihot/backend/jobs/runs";
+import { closeInterruptedRuns, recordRun, recordScheduledRun, runOwner } from "@aihot/backend/jobs/runs";
+import { installModules } from "@aihot/backend/modules";
 import { BudgetExceededError } from "@aihot/backend/providers/receipts";
 
 after(async () => { await stopBoss(); await closeDb(); });
@@ -23,17 +24,25 @@ test("an array-valued schedule result keeps its owner without adding a false res
   assert.deepEqual(row!.detail, { result, owner: await runOwner() });
 });
 
-test("a run stopped by a paid-call budget is recorded as skipped, not failed", async () => {
-  const job = `budget-${tag()}`;
-  await assert.rejects(recordRun(job, async () => { throw new BudgetExceededError("socialdata", "hour", 600); }), /Budget/);
-  const [skipped] = await sql`SELECT status,error FROM job_runs WHERE job=${job}`;
-  assert.equal(skipped!.status, "skipped", "a budget pause is not a failure");
-  assert.match(String(skipped!.error), /Budget/);
-  const failedJob = `${job}-failed`;
-  await assert.rejects(recordRun(failedJob, async () => { throw new Error("real failure"); }), /real failure/);
-  const [failed] = await sql`SELECT status FROM job_runs WHERE job=${failedJob}`;
-  assert.equal(failed!.status, "failed", "other errors still fail");
-  await sql`DELETE FROM job_runs WHERE job IN (${job}, ${failedJob})`;
+test("quiet and ordinary schedules both record budget pauses silently, then report one real failure and its recovery", async (t) => {
+  const alarms: string[] = [];
+  installModules([{ name: "capture", on: { serverError: event => alarms.push(`${event.job}: ${event.msg}`) } }]);
+  t.after(() => installModules([]));
+  for (const quietHeartbeatMs of [undefined, 3600_000]) {
+    const name = `job-${tag()}`;
+    const throttle = { lastPersistedAt: 0, lastWasError: false, lastWasAnomaly: false };
+    const run = (fn: () => Promise<unknown>) => recordScheduledRun({ name, cron: "* * * * *", quietHeartbeatMs, run: fn }, throttle);
+    await assert.rejects(run(async () => { throw new BudgetExceededError("socialdata", "hour", 600); }), /Budget/);
+    assert.deepEqual(alarms, []);
+    await assert.rejects(run(async () => { throw new Error("broken"); }), /broken/);
+    assert.deepEqual(alarms.splice(0), [`${name}: scheduled job failed`]);
+    await run(async () => ["recovered"]);
+    const rows = await sql`SELECT status,detail,error FROM job_runs WHERE job = ${name} ORDER BY id`;
+    assert.deepEqual(rows.map(r => r.status), ["skipped", "failed", "ok"]);
+    assert.match(rows[0]!.error, /Budget/);
+    assert.match(rows[1]!.error, /broken/);
+    assert.deepEqual(rows[2]!.detail, { result: ["recovered"], owner: await runOwner() });
+  }
 });
 
 test("recovery closes a killed process's runs, preserves live and foreign owners and retains evidence", { skip: !["linux", "darwin"].includes(process.platform) }, async (t) => {
@@ -48,7 +57,7 @@ test("recovery closes a killed process's runs, preserves live and foreign owners
   const script = `
     import { config } from '@aihot/backend/config';
     import { sql } from '@aihot/backend/db';
-    import { recordRun } from '@aihot/backend/jobs/queue';
+    import { recordRun } from '@aihot/backend/jobs/runs';
     import { collectSource } from '@aihot/backend/sources/collect';
     config.allowPrivateNetworkFetch = true;
     const id = process.argv[1];

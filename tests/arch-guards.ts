@@ -2,34 +2,8 @@
 // tests/governance-guards.standalone.test.ts, and production-only standalone guards.
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { parse } from "@babel/parser";
 import { PREFIXED_CACHE_SCOPES, STATIC_CACHE_SCOPES } from "@aihot/contracts/http-cache";
-import { stripComments, type Violation } from "./source-checks.ts";
-
-type AstNode = { type: string; start?: number; end?: number; loc?: { start: { line: number } }; [key: string]: unknown };
-
-function parseTs(source: string, file: string): AstNode {
-  return parse(source, {
-    sourceType: "module",
-    plugins: ["typescript", ...(file.endsWith(".tsx") || file.endsWith(".jsx") ? ["jsx" as const] : [])],
-    errorRecovery: false,
-  }) as unknown as AstNode;
-}
-
-function walk(node: AstNode, visit: (node: AstNode) => void): void {
-  visit(node);
-  for (const key of Object.keys(node)) {
-    if (key === "loc" || key === "start" || key === "end" || key === "extra" || key.endsWith("Comments")) continue;
-    const value = node[key];
-    if (Array.isArray(value)) {
-      for (const item of value) {
-        if (item && typeof item === "object" && typeof (item as AstNode).type === "string") walk(item as AstNode, visit);
-      }
-    } else if (value && typeof value === "object" && typeof (value as AstNode).type === "string") {
-      walk(value as AstNode, visit);
-    }
-  }
-}
+import { forEachChild, FUNCTION_NODES, parseTs, stripComments, walk, type AstNode, type Violation } from "./source-checks.ts";
 
 function unwrapTs(node: AstNode | undefined): AstNode | undefined {
   let cur = node;
@@ -70,6 +44,107 @@ function isCallNode(node: AstNode): boolean {
 
 function lineOf(node: AstNode): number {
   return node.loc?.start.line ?? 0;
+}
+
+const FETCH_CALLS = new Set(["fetch", "httpFetch", "guardedFetch"]);
+
+/** The receipt must be acquired before the fetch. Only the deferred callback runs under it. */
+export function unreceiptedFetchViolations(file: string, source: string): Violation[] {
+  const ast = parseTs(source, file);
+  const callbacks = new Set<AstNode>();
+  const named = new Set<string>();
+  walk(ast, (node) => {
+    if (!isCallNode(node)) return;
+    const callee = node.callee as AstNode;
+    if (callee.type !== "Identifier" || callee.name !== "paidRequest") return;
+    const run = unwrapTs((node.arguments as AstNode[])[1]);
+    if (run?.type === "Identifier") named.add(String(run.name));
+    else if (run && FUNCTION_NODES.has(run.type)) callbacks.add(run);
+  });
+  const hits: Violation[] = [];
+  const visit = (node: AstNode) => {
+    if (callbacks.has(node)) return;
+    if (node.type === "VariableDeclarator" || node.type === "FunctionDeclaration") {
+      const id = node.id as AstNode | undefined;
+      const fn = node.type === "VariableDeclarator" ? unwrapTs(node.init as AstNode) : node;
+      if (id?.type === "Identifier" && named.has(String(id.name)) && fn && FUNCTION_NODES.has(fn.type)) return;
+    }
+    if (isCallNode(node)) {
+      const callee = node.callee as AstNode;
+      const name = callee.type === "Identifier" ? String(callee.name) : memberPropertyName(callee);
+      if (name && FETCH_CALLS.has(name)) hits.push({ line: lineOf(node), fix: `calls ${name}() outside paidRequest()` });
+    }
+    forEachChild(node, visit);
+  };
+  visit(ast);
+  return hits;
+}
+
+/** Inventory declared async provider APIs so a rename cannot silently bypass the transaction guard. */
+export function asyncProviderExports(file: string, source: string): string[] {
+  const names: string[] = [];
+  for (const node of (parseTs(source, file).program as AstNode).body as AstNode[]) {
+    if (node.type !== "ExportNamedDeclaration") continue;
+    const decl = node.declaration as AstNode | undefined;
+    if (decl?.type === "FunctionDeclaration" && decl.async) names.push(String((decl.id as AstNode).name));
+    if (decl?.type === "VariableDeclaration") {
+      for (const binding of decl.declarations as AstNode[]) {
+        if (unwrapTs(binding.init as AstNode)?.async) names.push(String((binding.id as AstNode).name));
+      }
+    }
+  }
+  return names;
+}
+
+export const PAID_CALLS = new Set([
+  "chatJson", "ensureEmbeddings", "ensureInt8Embeddings", "embedTextsEphemeral",
+  "jinaRead", "getArticle", "getTweet", "searchTweets", "paidRequest",
+]);
+
+/** Track direct and namespace imports, including renamed bindings. Keep local lookalikes out. */
+export function paidTransactionViolations(file: string, source: string): Violation[] {
+  if (!source.includes("begin") || !source.includes("providers/")) return [];
+  const ast = parseTs(source, file);
+  const imported = new Set<string>();
+  const namespaces = new Set<string>();
+  const databases = new Set(["sql"]);
+  for (const node of (ast.program as AstNode).body as AstNode[]) {
+    if (node.type !== "ImportDeclaration" || node.importKind === "type") continue;
+    const from = String((node.source as AstNode).value);
+    const provider = /providers\/[^/]+$/.test(from);
+    for (const spec of node.specifiers as AstNode[]) {
+      if (spec.importKind === "type") continue;
+      const local = String((spec.local as AstNode).name);
+      if (provider && spec.type === "ImportNamespaceSpecifier") namespaces.add(local);
+      if (spec.type !== "ImportSpecifier") continue;
+      const name = String((spec.imported as AstNode).name);
+      if (name === "sql" && /\/db(?:\.ts)?$/.test(from)) databases.add(local);
+      if (provider && PAID_CALLS.has(name)) imported.add(local);
+    }
+  }
+  if (!imported.size && !namespaces.size) return [];
+  const hits: Violation[] = [];
+  const visit = (node: AstNode, inTx: boolean) => {
+    if (isCallNode(node)) {
+      const callee = node.callee as AstNode;
+      const owner = callee.object as AstNode | undefined;
+      const object = owner?.type === "Identifier" ? String(owner.name) : "";
+      const key = memberPropertyName(callee);
+      if (key === "begin" && databases.has(object)) {
+        for (const arg of node.arguments as AstNode[]) visit(arg, true);
+        return;
+      }
+      if (inTx) {
+        const direct = callee.type === "Identifier" && imported.has(String(callee.name));
+        if (direct || (key && namespaces.has(object) && PAID_CALLS.has(key))) {
+          hits.push({ line: lineOf(node), fix: `calls ${direct ? callee.name : key}() inside sql.begin` });
+        }
+      }
+    }
+    forEachChild(node, (child) => visit(child, inTx));
+  };
+  visit(ast, false);
+  return hits;
 }
 
 function isPgBossTypeAnnotation(typeAnn: AstNode | undefined, pgBossNames: ReadonlySet<string>, pgBossNamespaces: ReadonlySet<string>): boolean {
@@ -695,14 +770,6 @@ function indexFileForCallGraph(root: string, file: string, cache: Map<string, In
   return indexed;
 }
 
-const NESTED_FN_TYPES = new Set([
-  "FunctionDeclaration",
-  "FunctionExpression",
-  "ArrowFunctionExpression",
-  "ObjectMethod",
-  "ClassMethod",
-]);
-
 const IMMEDIATE_CALLBACK_EXECUTORS = new Set([
   "inBatches",
   "begin",
@@ -731,7 +798,7 @@ function walkExecutableBody(
   onCall: (callNode: AstNode) => void,
 ): void {
   const visit = (node: AstNode, isEntry: boolean) => {
-    if (!isEntry && NESTED_FN_TYPES.has(node.type)) return;
+    if (!isEntry && FUNCTION_NODES.has(node.type)) return;
     if (node.type === "TemplateLiteral" && node.start !== undefined && node.end !== undefined) {
       onSqlTemplate(stripComments(src.slice(node.start, node.end)));
     }
@@ -742,7 +809,7 @@ function walkExecutableBody(
       if (callee && typeof callee === "object" && typeof callee.type === "string") visit(callee, false);
       for (const arg of (node.arguments as AstNode[]) ?? []) {
         if (!arg || typeof arg !== "object" || typeof arg.type !== "string") continue;
-        if (NESTED_FN_TYPES.has(arg.type)) {
+        if (FUNCTION_NODES.has(arg.type)) {
           if (executesInlineCallback) visit(arg, true);
         } else {
           visit(arg, false);
@@ -750,17 +817,7 @@ function walkExecutableBody(
       }
       return;
     }
-    for (const key of Object.keys(node)) {
-      if (key === "loc" || key === "start" || key === "end" || key === "extra" || key.endsWith("Comments")) continue;
-      const value = node[key];
-      if (Array.isArray(value)) {
-        for (const item of value) {
-          if (item && typeof item === "object" && typeof (item as AstNode).type === "string") visit(item as AstNode, false);
-        }
-      } else if (value && typeof value === "object" && typeof (value as AstNode).type === "string") {
-        visit(value as AstNode, false);
-      }
-    }
+    forEachChild(node, (child) => visit(child, false));
   };
   visit(rootNode, true);
 }

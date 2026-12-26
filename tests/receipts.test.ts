@@ -10,7 +10,7 @@ import { closeDb, sql } from "@aihot/backend/db";
 import { chatJson } from "@aihot/backend/providers/llm";
 import { embeddingsAvailable, ensureEmbeddings } from "@aihot/backend/providers/embeddings";
 import { estimatedCharge, freshTokens } from "@aihot/backend/providers/prices";
-import { assertAccepted, completeReceipt, failureKind, isArchivedReceiptResponse, ModelUnavailableError, ProviderRejectedError, BudgetExceededError, logicalKeyFor, markStalePendingReceipts, ModelOutputError, paidRequest, providerStopKey, pruneCompletedReceiptResponses, ReceiptArchivedError, ReceiptUnknownError, stopsBatchRun } from "@aihot/backend/providers/receipts";
+import { assertAccepted, completeReceipt, failureKind, isArchivedReceiptResponse, isProviderUnavailable, ModelUnavailableError, ProviderRejectedError, BudgetExceededError, logicalKeyFor, markStalePendingReceipts, ModelOutputError, paidRequest, providerStopKey, pruneCompletedReceiptResponses, ReceiptArchivedError, ReceiptBusyError, ReceiptUnknownError, stopsBatchRun } from "@aihot/backend/providers/receipts";
 import { autoReleaseUnknownReceipts } from "@aihot/backend/operations/recover";
 
 const usage = { prompt_tokens: 80, completion_tokens: 20, total_tokens: 100 };
@@ -502,13 +502,20 @@ test("freshTokens clamps cached > prompt to zero and stopsBatchRun classifies ru
   assert.ok(charge >= 0);
   assert.equal(charge, (150 / 1e6) * 0.5);
 
-  assert.equal(stopsBatchRun(new ModelUnavailableError("off")), true);
-  assert.equal(stopsBatchRun(new BudgetExceededError("s", "minute", 60)), true);
-  assert.equal(stopsBatchRun(new ProviderRejectedError("503", 503, true)), true);
-  assert.equal(stopsBatchRun(new ProviderRejectedError("402", 402, false, true)), true);
-  assert.equal(stopsBatchRun(new ProviderRejectedError("400", 400, false, false)), false);
-  assert.equal(stopsBatchRun(new ModelOutputError("bad json")), false);
-  assert.equal(stopsBatchRun(new ReceiptUnknownError(1, "lost")), false);
+  for (const [error, unavailable, stopsBatch] of [
+    [new ModelUnavailableError("off"), true, true],
+    [new BudgetExceededError("s", "minute", 60), true, true],
+    [new ProviderRejectedError("503", 503, true), true, true],
+    [new ReceiptBusyError("in flight"), false, true],
+    [new ProviderRejectedError("402", 402, false, true), false, true],
+    [new ProviderRejectedError("400", 400, false, false), false, false],
+    [new ModelOutputError("bad json"), false, false],
+    [new ReceiptUnknownError(1, "lost"), false, false],
+    [new Error("storage error"), false, false],
+  ] as const) {
+    assert.equal(isProviderUnavailable(failureKind(error)), unavailable, error.message);
+    assert.equal(stopsBatchRun(error), stopsBatch, error.message);
+  }
 });
 
 test("paidRequest slims chat responses before Tx 2 write while completeReceipt and pruneCompletedReceiptResponses compact legacy rows without paying twice", async () => {

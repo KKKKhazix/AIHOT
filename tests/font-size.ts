@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { sourceFiles, type Violation } from "./source-checks.ts";
+import { MODULE_WEB_PATHS, sourceFiles, type Violation } from "./source-checks.ts";
 
 const css = readFileSync(new URL("../apps/web/app/app.css", import.meta.url), "utf8");
 const scale = new Map([...css.matchAll(/--(text-ui-[\w-]+):\s*([\d.]+)px;/g)].map(m => [m[2]!, m[1]!]));
@@ -15,7 +15,7 @@ const writtenSize = new RegExp([
 
 export function fontSizeViolations() {
   const result = new Map<string, Violation[]>();
-  for (const file of sourceFiles("apps/web", "modules/*/web.*", "modules/*/web/**", "site")) {
+  for (const file of sourceFiles("apps/web", ...MODULE_WEB_PATHS, "site")) {
     if (!/\.(?:[jt]sx?|css)$/.test(file) || /\/(?:tests?|__tests__)\//.test(file)) continue;
     const hits: Violation[] = [];
     const withoutComments = readFileSync(new URL("../" + file, import.meta.url), "utf8")

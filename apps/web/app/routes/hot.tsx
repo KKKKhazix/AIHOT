@@ -117,9 +117,9 @@ function Badges({ e }: { e: HotEntryView }) {
 }
 
 /** The whole card opens the event; the title carries the link and stretches over the card. */
-function StoryLink({ e, className }: { e: HotEntryView; className: string }) {
+function StoryLink({ e }: { e: HotEntryView }) {
   return (
-    <IntentLink viewTransition to={`/story/${e.story.publicId}`} className={`transition-colors after:absolute after:inset-0 after:content-[''] ${className}`}>
+    <IntentLink viewTransition to={`/story/${e.story.publicId}`} className="transition-colors after:absolute after:inset-0 after:content-[''] group-hover:text-accent">
       {e.story.title}
     </IntentLink>
   );
@@ -153,6 +153,16 @@ function HeatPanel({ e }: { e: HotEntryView }) {
   );
 }
 
+function RankLine({ e }: { e: HotEntryView }) {
+  return (
+    <div className="flex items-center gap-2.5">
+      <span className={`mono text-ui-caption font-bold tracking-[0.16em] ${rankColor(e.rank)}`}>NO.{pad(e.rank)}</span>
+      <Badges e={e} />
+      <Delta trend={e.trend} pct={e.trendPct} className="ml-auto" />
+    </div>
+  );
+}
+
 /** No. 1: the event people are talking about most, with its picture, digest, latest turn and day of heat. */
 function Lead({ e }: { e: HotEntryView }) {
   const t = useT();
@@ -160,15 +170,11 @@ function Lead({ e }: { e: HotEntryView }) {
   const panel = !e.cover && e.spark.filter((v) => v !== null).length >= 3;
   return (
     <article className="card card-hover group relative flex flex-col overflow-hidden p-5 sm:p-6">
-      <div className="flex items-center gap-2.5">
-        <span className={`mono text-ui-caption font-bold tracking-[0.16em] ${rankColor(e.rank)}`}>NO.{pad(e.rank)}</span>
-        <Badges e={e} />
-        <Delta trend={e.trend} pct={e.trendPct} className="ml-auto" />
-      </div>
+      <RankLine e={e} />
       <div className={`mt-4 grid gap-5 ${e.cover || panel ? "xl:grid-cols-[minmax(0,1fr)_minmax(0,0.72fr)] xl:gap-7" : ""}`}>
         <div className="min-w-0">
           <h2 className="text-ui-heading-plus font-bold leading-[1.4] tracking-[-0.01em] text-ink sm:text-ui-heading-lg-md lg:text-ui-title-1 lg:leading-[1.38]">
-            <StoryLink e={e} className="group-hover:text-accent" />
+            <StoryLink e={e} />
           </h2>
           {e.summary && <p className="mt-3 line-clamp-3 text-ui-body-sm leading-[1.75] text-ink-3">{shortAddresses(e.summary)}</p>}
         </div>
@@ -214,13 +220,9 @@ function Runner({ e }: { e: HotEntryView }) {
   const locale = useLocale();
   return (
     <article className="card card-hover group relative flex flex-col px-5 py-4">
-      <div className="flex items-center gap-2.5">
-        <span className={`mono text-ui-caption font-bold tracking-[0.16em] ${rankColor(e.rank)}`}>NO.{pad(e.rank)}</span>
-        <Badges e={e} />
-        <Delta trend={e.trend} pct={e.trendPct} className="ml-auto" />
-      </div>
+      <RankLine e={e} />
       <h2 className="mt-2.5 line-clamp-2 text-ui-body-lg font-[650] leading-[1.5] text-ink">
-        <StoryLink e={e} className="group-hover:text-accent" />
+        <StoryLink e={e} />
       </h2>
       {e.summary && <p className="mt-1.5 line-clamp-2 text-ui-label leading-[1.7] text-ink-3 lg:line-clamp-1">{shortAddresses(e.summary)}</p>}
       <div className="mt-auto flex flex-wrap items-end justify-between gap-x-4 gap-y-2 pt-3">
@@ -251,7 +253,7 @@ function Row({ e }: { e: HotEntryView }) {
       </span>
       <div className="min-w-0">
         <h3 className="text-ui-body font-[650] leading-[1.55] text-ink">
-          <StoryLink e={e} className="group-hover:text-accent" />
+          <StoryLink e={e} />
           {e.badges.length > 0 && (
             <span className="ml-2 inline-flex translate-y-[-2px] gap-1 align-middle">
               <Badges e={e} />

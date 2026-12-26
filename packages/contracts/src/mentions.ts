@@ -22,18 +22,17 @@ const SEPARATOR = new RegExp(`[\\s${HYPHENS}]`);
 const WORD = /[A-Za-z0-9]/;
 const JOINER = /[-_./]/;
 
-/** A text without its separators, lowercased, and where each of its characters came from. */
-function skeleton(text: string): { text: string; at: number[] } {
+/** Fold separators and case. Only link placement needs the original character offsets. */
+function skeleton(text: string, offsets?: number[]): string {
   let out = "";
-  const at: number[] = [];
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
     if (SEPARATOR.test(c)) continue;
     const lower = c.toLowerCase();
     out += lower.length === 1 ? lower : c;
-    at.push(i);
+    offsets?.push(i);
   }
-  return { text: out, at };
+  return out;
 }
 
 const stripped = (s: string) => [...s].filter((c) => !SEPARATOR.test(c)).join("");
@@ -44,7 +43,7 @@ const stripped = (s: string) => [...s].filter((c) => !SEPARATOR.test(c)).join(""
  * reads the edges and the case.
  */
 export function mentionSearch(name: string): { key: string; separators: string } {
-  return { key: skeleton(name).text, separators: ` ${HYPHENS}` };
+  return { key: skeleton(name), separators: ` ${HYPHENS}` };
 }
 
 interface Name {
@@ -56,7 +55,7 @@ interface Name {
 }
 
 function namesOf(targets: readonly MentionTarget[]): Name[] {
-  const names = targets.flatMap((t) => t.names.map((text) => ({ text, key: skeleton(text).text, exact: /\d/.test(text) ? null : stripped(text), href: t.href })));
+  const names = targets.flatMap((t) => t.names.map((text) => ({ text, key: skeleton(text), exact: /\d/.test(text) ? null : stripped(text), href: t.href })));
   return names.filter((n) => n.key).sort((a, b) => b.key.length - a.key.length);
 }
 
@@ -89,12 +88,13 @@ interface Span {
  * instead ("阿里" in "阿里巴巴 Qwen").
  */
 function spans(text: string, names: readonly Name[]): Span[] {
-  const sk = skeleton(text);
+  const offsets: number[] = [];
+  const key = skeleton(text, offsets);
   const found: Span[] = [];
   for (const name of names) {
-    for (let i = sk.text.indexOf(name.key); i !== -1; i = sk.text.indexOf(name.key, i + 1)) {
-      const start = sk.at[i];
-      const end = sk.at[i + name.key.length - 1] + 1;
+    for (let i = key.indexOf(name.key); i !== -1; i = key.indexOf(name.key, i + 1)) {
+      const start = offsets[i];
+      const end = offsets[i + name.key.length - 1] + 1;
       const held = name.href === null || !bounded(text, start, end) || (name.exact !== null && stripped(text.slice(start, end)) !== name.exact);
       found.push({ start, end, name, held });
     }
@@ -170,13 +170,13 @@ export function withoutSharedNames(targets: readonly MentionTarget[]): MentionTa
   const owners = new Map<string, Set<string | null>>();
   for (const t of targets) {
     for (const name of t.names) {
-      const key = skeleton(name).text;
+      const key = skeleton(name);
       const set = owners.get(key) ?? new Set<string | null>();
       set.add(t.href);
       owners.set(key, set);
     }
   }
-  const sole = (name: string) => owners.get(skeleton(name).text)?.size === 1;
+  const sole = (name: string) => owners.get(skeleton(name))?.size === 1;
   const shared = [...new Set(targets.flatMap((t) => t.names.filter((name) => !sole(name))))];
   return [
     ...targets.map((t) => ({ href: t.href, names: [...new Set(t.names)].filter(sole) })).filter((t) => t.names.length > 0),

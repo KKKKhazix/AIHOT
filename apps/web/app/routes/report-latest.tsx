@@ -10,19 +10,19 @@ import { beijingDate } from "@aihot/contracts/time";
 import { EmptyState } from "../components/ui/Page";
 import { ReportLayout } from "../features/report/ReportLayout";
 import { ReportPaper, reportOutline } from "../features/report/ReportPaper";
-import { KIND_PATH, archiveGroups, feedLink, kindFromPath, trimReportForLoader } from "../features/report/format";
+import { KIND_PATH, archiveGroups, feedLink, kindFromPath, reportScreen, trimReportForLoader } from "../features/report/format";
 import type { Screen } from "../components/shell/screens";
-import { apiIn, L, localeOf, translator, useLocale, useT } from "../lib/i18n";
+import { apiIn, localeOf, translator, useLocale, useT } from "../lib/i18n";
 
-// One module serves 日报, 周报 and 月报: a back button names the one it leads to.
-export const handle: Screen = { tab: "daily", name: (path) => L(REPORT_NAMES[kindFromPath(path)], REPORT_NAMES_EN[kindFromPath(path)]) };
+export const handle: Screen = reportScreen;
 export { pageHeaders as headers } from "../lib/api.server";
 export const { clientLoader, shouldRevalidate } = pageReuse<typeof loader>();
 
 export async function loader({ request }: Route.LoaderArgs) {
   const upstream = new Headers();
-  const kind = kindFromPath(pagePathname(request));
-  const { index, report } = await loadOr404<ReportLatestPage>(apiIn(`/reports/${kind}/latest-page`, localeOf(pagePathname(request))), { responseHeaders: upstream, signal: request.signal });
+  const pathname = pagePathname(request);
+  const kind = kindFromPath(pathname);
+  const { index, report } = await loadOr404<ReportLatestPage>(apiIn(`/reports/${kind}/latest-page`, localeOf(pathname)), { responseHeaders: upstream, signal: request.signal });
   const ttl = report?.enIndexable === false ? Math.min(600, WAITING_ENGLISH_SECONDS) : 600;
   return cachedPage(ttl, { kind, report: report ? trimReportForLoader(report) : null, index, today: beijingDate(Date.now()) }, upstream);
 }

@@ -2,16 +2,17 @@
 // retry policy: business code enqueues by name, the worker registers one handler per queue (jobs/*.ts),
 // and both sides are checked against JobData, so a payload cannot drift between producer and consumer.
 // A module declares its own queues (modules.ts ModuleQueue), typed by the queue in the same way.
-import type { RematchTask } from "../events/signals.ts";
+import type { RematchTask } from "../events/grouping-state.ts";
 import { PgBoss, type SendOptions, type WorkOptions } from "pg-boss";
 import { config } from "../config.ts";
 import { sql, type Db } from "../db.ts";
 import { shutdownSignal } from "../lib/shutdown.ts";
 import { notifyPublicCache } from "../lib/cache-notify.ts";
-import { failureKind } from "../providers/receipts.ts";
-import { errorSignature, logError } from "../lib/log-error.ts";
-import { notifyServerError, serverModules, type ModuleQueue } from "../modules.ts";
-import { runOwner } from "./runs.ts";
+import { logError } from "../lib/log-error.ts";
+import { serverModules, type ModuleQueue } from "../modules.ts";
+import { reportJobFailure } from "./runs.ts";
+
+export { recordRun } from "./runs.ts";
 
 let boss: PgBoss | null = null;
 let starting: Promise<PgBoss> | null = null;
@@ -252,12 +253,7 @@ export async function work<Q extends QueueName>(boss: PgBoss, name: Q, options: 
     try {
       return await handler(job.data);
     } catch (error) {
-      if (failureKind(error) !== "budget") {
-        const logged = logError(error);
-        const sig = errorSignature({ scope: "worker", type: logged.type, message: logged.message, top: logged.top });
-        console.error(JSON.stringify({ level: "error", svc: "worker", release: process.env.AIHOT_RELEASE ?? "dev", msg: "queue job failed", job: name, ms: Math.round(performance.now() - started), sig, err: logged }));
-        notifyServerError({ source: "worker", phase: "job", msg: "queue job failed", job: name, ms: Math.round(performance.now() - started), error });
-      }
+      reportJobFailure(name, "queue job failed", started, error);
       throw error;
     }
   });
@@ -273,39 +269,9 @@ export async function workModuleQueues(boss: PgBoss): Promise<void> {
         const output = await queue.run(jobs.map(job => job.data) as never[]);
         return jobs.map(job => ({ id: job.id, status: "completed" as const, output }));
       } catch (error) {
-        if (failureKind(error) !== "budget") {
-          const logged = logError(error);
-          const sig = errorSignature({ scope: "worker", type: logged.type, message: logged.message, top: logged.top });
-          console.error(JSON.stringify({ level: "error", svc: "worker", release: process.env.AIHOT_RELEASE ?? "dev", msg: "module queue failed", job: queue.name, ms: Math.round(performance.now() - started), sig, err: logged }));
-          notifyServerError({ source: "worker", phase: "job", msg: "module queue failed", job: queue.name, ms: Math.round(performance.now() - started), error });
-        }
+        reportJobFailure(queue.name, "module queue failed", started, error);
         throw error;
       }
     });
-  }
-}
-
-// Scheduled task bookkeeping: every run leaves a row, so operators see the latest result.
-
-export async function recordRun<T>(job: string, fn: () => Promise<T>): Promise<T> {
-  const started = performance.now();
-  const [row] = await sql<{ id: number }[]>`INSERT INTO job_runs (job, detail) VALUES (${job}, ${sql.json({ owner: await runOwner() })}) RETURNING id`;
-  try {
-    const result = await fn();
-    const detail = result && typeof result === "object" && !Array.isArray(result) ? result : { result };
-    await sql`UPDATE job_runs SET status = 'ok', finished_at = now(), detail = ${sql.json(detail as never)} || jsonb_build_object('owner', detail->'owner') WHERE id = ${row!.id} AND status = 'running'`;
-    return result;
-  } catch (error) {
-    // A paid-call budget is an expected pause, not a failure: record it as skipped so the runs page
-    // keeps its alarms for real failures. Other errors stay failures.
-    const skipped = failureKind(error) === "budget";
-    if (!skipped) {
-      const logged = logError(error);
-      const sig = errorSignature({ scope: "worker", type: logged.type, message: logged.message, top: logged.top });
-      console.error(JSON.stringify({ level: "error", svc: "worker", release: process.env.AIHOT_RELEASE ?? "dev", msg: "scheduled job failed", job, ms: Math.round(performance.now() - started), sig, err: logged }));
-      notifyServerError({ source: "worker", phase: "job", msg: "scheduled job failed", job, ms: Math.round(performance.now() - started), error });
-    }
-    await sql`UPDATE job_runs SET status = ${skipped ? "skipped" : "failed"}, finished_at = now(), error = ${String(error).slice(0, 4000)} WHERE id = ${row!.id} AND status = 'running'`;
-    throw error;
   }
 }

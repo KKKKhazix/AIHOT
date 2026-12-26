@@ -6,19 +6,36 @@ import { test } from "node:test";
 import Fastify, { type InjectOptions } from "fastify";
 import { z } from "zod";
 import { gunzipSync, brotliDecompressSync } from "node:zlib";
-import { originCacheKey, pageCacheKey, PREFIXED_CACHE_SCOPES, shouldEvictPath, STATIC_CACHE_SCOPES } from "@aihot/contracts/http-cache";
+import { isHistoricalDetail, originCacheKey, pageCacheKey, PREFIXED_CACHE_SCOPES, shouldEvictPath, STATIC_CACHE_SCOPES } from "@aihot/contracts/http-cache";
 import { ResponseStore, type CachedResponse } from "@aihot/contracts/response-cache";
 import { resolveRedirect } from "@aihot/contracts/http-policy";
 import { installModules } from "@aihot/backend/modules";
 import { dispatchLocalCacheInvalidation, matchesCacheScope } from "@aihot/backend/lib/cache-notify";
 import { mcpToolName } from "@aihot/contracts/mcp";
 import { attachOriginCache, isInternalPrefresh } from "../apps/api/src/http/origin-cache.ts";
-import { strictQuery } from "../apps/api/src/http/respond.ts";
+import { strictQuery, weakEtag } from "../apps/api/src/http/respond.ts";
 import { buildApp } from "../apps/api/src/app.ts";
 import { buildMediaApp } from "../apps/api/src/media-main.ts";
 import { registerOg } from "../apps/api/src/routes/og.ts";
 import { registerMcp } from "../apps/api/src/routes/mcp.ts";
 import { pollFor } from "./poll.ts";
+
+test("live UTF-8 responses and prebuilt bytes share their historical weak ETag format", () => {
+  const text = "reader 报道\n";
+  const bytes = Buffer.from(text);
+  assert.equal(weakEtag("lb", text), 'W/"lb-f0148026ff470175"');
+  assert.equal(weakEtag("lb", bytes), weakEtag("lb", text));
+  assert.equal(weakEtag(null, bytes), 'W/"f0148026ff470175"');
+  assert.equal(weakEtag("", text), 'W/"-f0148026ff470175"');
+});
+
+test("only valid article and report dates at least one day old get longer cache lifetimes", () => {
+  const now = Date.parse("2026-01-02T00:00:00Z");
+  assert.ok(isHistoricalDetail("2026-01-01T08:00:00+08:00", now));
+  for (const date of ["2026-01-01T00:00:00.001Z", "2026-01-03", "unknown", null, undefined]) {
+    assert.equal(isHistoricalDetail(date, now), false);
+  }
+});
 
 test("scope matching covers both languages, feeds, pages, JSON and Agent Markdown", () => {
   for (const path of ["/", "/_.data", "/en", "/en/", "/en.data", "/api/v1/hot-topics", "/api/site/hot", "/api/site/groups/abc/reports",
@@ -337,6 +354,34 @@ test("retired internal bot-reads endpoint stays 404, central web redirects skip 
   }
   assert.equal(recorded.some(([p]) => p === "/about/" || p === "/terms/"), false, "central web redirects must not enter bot-read analytics");
   for (const { server } of [app, media]) assert.deepEqual([server.keepAliveTimeout, server.headersTimeout, server.requestTimeout], [65000, 66000, 65000]);
+});
+
+test("API and media keep their own request limits, diagnostics and discovery responses", async (t) => {
+  const errors: string[] = [];
+  installModules([{ name: "capture-errors", on: { serverError({ source, path, reqId }) {
+    errors.push(`${source} ${path} ${reqId}`);
+  } } }]);
+  t.after(() => installModules([]));
+  for (const service of ["api", "media"] as const) {
+    const app = service === "api" ? await buildApp() : await buildMediaApp();
+    t.after(() => app.close());
+    app.get("/failure", async () => { throw new Error("test failure"); });
+    app.post("/upload", async () => "accepted");
+    const res = await app.inject({ url: "/failure?token=secret", headers: { "x-request-id": "test.id-01" } });
+    assert.equal(res.statusCode, 503);
+    assert.equal(res.headers["retry-after"], "30");
+    assert.equal(res.json().requestId, "test.id-01");
+    const invalid = await app.inject({ url: "/api/unknown", headers: { "x-request-id": "short" } });
+    assert.equal(invalid.statusCode, 404);
+    assert.equal(invalid.json().code, "not_found");
+    assert.notEqual(invalid.json().requestId, "short");
+    const large = await app.inject({ method: "POST", url: "/upload", payload: { text: "a".repeat(1024 * 1024) } });
+    assert.equal(large.statusCode, service === "api" ? 200 : 413);
+    const probe = await app.inject({ url: "/.well-known/openid-configuration" });
+    assert.equal(probe.statusCode, 404);
+    assert.equal(probe.body, service === "api" ? '{"error":"not_found"}' : "Not found");
+  }
+  assert.deepEqual(errors, ["api /failure test.id-01", "media /failure test.id-01"]);
 });
 
 test("clean ASCII needs no pasted-tail correction; trailing dots, punctuation and malformed escapes retain their semantics", () => {

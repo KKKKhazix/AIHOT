@@ -18,6 +18,9 @@ import { currentSignals } from "../events/hot.ts";
 import { pickRepresentative, representativePriority, REPRESENTATIVE_COLUMNS, type RepresentativeIdentity } from "../publication/representative.ts";
 import { factSources } from "../publication/coverage.ts";
 import { evidenceCondition, listedCondition, ownFactEvidenceCondition } from "../publication/scope.ts";
+import { entriesOf, hasItemId, type DailyEntry, type RelatedReport, type ReportEntry, type StoredCitation, type StoredReport } from "./content.ts";
+
+export type { DailyEntry, RelatedReport, ReportEntry } from "./content.ts";
 
 export interface ReportSectionDef { key: string; label: string }
 
@@ -50,42 +53,9 @@ const COMMENTARY = new Set<string>(CATEGORIES.filter((c) => "commentary" in c).m
 /** Earlier issues a daily remembers. */
 const MEMORY_DAYS = 7;
 
-export interface ReportEntry {
-  itemId: string;
-  factId: string | null;
-  storyPublicId: string | null;
-  title: string;
-  summary: string;
-  sourceName: string;
-  sourceUrl: string;
-  sourceId: string;
-  firstParty: boolean;
-  /** Official first-hand maker or spokesperson (representativePriority < 3); replaces role-text checks. */
-  official?: boolean;
-  role: string;
-  score: number | null;
-  publishedAt: string;
-}
-
 export interface Candidate extends ReportEntry {
   category: string | null;
   factKey: string;
-}
-
-/** Another development of an entry's event, or a report of the launch it was merged with. */
-export type RelatedReport = Pick<ReportEntry, "itemId" | "factId" | "storyPublicId" | "title" | "sourceName" | "sourceUrl" | "sourceId">;
-
-/** One event of a daily as stored. */
-export interface DailyEntry extends ReportEntry {
-  /** Sources that reported the event by the cutoff, this one included. */
-  sources: number;
-  related?: RelatedReport[];
-  /** The latest earlier issue that covered this event. */
-  followUp?: string;
-  /** Carried for its official post and independent coverage, though none of its reports was selected. */
-  fillIn?: true;
-  /** Event aligned into the pack's headline release kind from same-fact or sibling-official release evidence. */
-  release?: true;
 }
 
 /** An entry while its issue is edited: what ranking and the editors need besides what is stored. */
@@ -190,15 +160,15 @@ export async function candidates(start: Date, end: Date): Promise<Candidate[]> {
  * highlight, the days it was carried), its coverage and its best score. Reports withdrawn since drop out.
  */
 export async function periodEntries(startDate: string, endDate: string): Promise<{ entries: Candidate[]; issues: number; hasEntries: boolean }> {
-  const issues = await sql<{ key: string; content: Record<string, any> }[]>`
+  const issues = await sql<{ key: string; content: StoredReport }[]>`
     SELECT key, content FROM reports WHERE kind = 'daily' AND key >= ${startDate} AND key <= ${endDate} ORDER BY key`;
-  const carried = issues.flatMap((issue) => (issue.content.sections ?? []).flatMap((s: any) => (s.items ?? []).filter((it: any) => it.itemId).map((it: any) => ({
+  const carried = issues.flatMap((issue) => entriesOf(issue.content, "daily").filter(hasItemId).map((it) => ({
     id: String(it.itemId),
     key: issue.key,
     sources: Number(it.sources) || 1,
     lead: issue.content.leadItemId === it.itemId,
     highlight: (issue.content.highlights ?? []).includes(it.itemId),
-  }))));
+  })));
   if (carried.length === 0) return { entries: [], issues: issues.length, hasEntries: false };
   const rows = await sql<ReportRow[]>`
     SELECT ${REPORT_FIELDS}
@@ -223,9 +193,9 @@ export async function periodEntries(startDate: string, endDate: string): Promise
 }
 
 /** Every report an issue cites: its entries, what is listed under them, its flashes. */
-export function citedIn(content: Record<string, any>): Array<Record<string, any>> {
-  const entries = [...(content.sections ?? []).flatMap((s: any) => s.items ?? []), ...(content.flashes ?? [])];
-  return [...entries, ...entries.flatMap((e: any) => e.related ?? [])];
+export function citedIn(content: StoredReport): StoredCitation[] {
+  const entries = [...entriesOf(content, "daily"), ...(content.flashes ?? [])];
+  return [...entries, ...entries.flatMap((e) => e.related ?? [])];
 }
 
 /** A report a thin issue's highlights are filled with scored at least what any source needs to be selected. */
@@ -275,7 +245,7 @@ export async function dailyPicks(date: string, start: Date, end: Date, issue: Ed
  * current grouping, so a later merge or regrouping still counts.
  */
 export async function dailyMemory(date: string, picks = false): Promise<{ keys: Set<string>; stories: Map<number, { key: string; title: string }> }> {
-  const issues = await sql<{ key: string; content: Record<string, any> }[]>`
+  const issues = await sql<{ key: string; content: StoredReport }[]>`
     SELECT key, content FROM reports WHERE kind = 'daily' AND key < ${date} AND key >= ${addDays(date, -MEMORY_DAYS)} ORDER BY key DESC`;
   const keys = new Set<string>();
   const cited = new Map<string, { key: string; title: string }>();

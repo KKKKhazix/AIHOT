@@ -5,6 +5,7 @@
 // an article wait and retry with backoff; only a permanent refusal, exhausted retries or a report with
 // nothing to judge on end in "failed", which the admin re-queues in bulk.
 import type { PgBoss } from "pg-boss";
+import { newContentSince, withinNewContentWindow } from "../operations/new-content.ts";
 import { ENGLISH } from "@aihot/contracts/english";
 import { sql, type Db } from "../db.ts";
 import { extractArticleBody, pageFetchable } from "../content/extract.ts";
@@ -85,7 +86,7 @@ function route(row: RouteRow): Route {
 export async function queueProcessing(articleId: string, opts: { step?: Step; attemptTag?: string; db?: Db } = {}): Promise<string | null> {
   const db = opts.db ?? sql;
   const [row] = await db<RouteRow[]>`${routeRows} WHERE a.id = ${articleId}`;
-  if (!row) return null;
+  if (!row || !withinNewContentWindow(row.published_at, row.discovered_at) || (newContentSince && opts.attemptTag)) return null;
   const r = route(row);
   const [queued] = await db<{ processing_attempt_tag: string | null }[]>`
     UPDATE articles SET processing_queued_at = now(), processing_attempt_tag = coalesce(${opts.attemptTag ?? null}, processing_attempt_tag)
@@ -145,6 +146,7 @@ async function processingInput(articleId: string) {
 export async function processArticle(articleId: string, opts: { attemptTag?: string } = {}): Promise<{ state: string; retryAt?: Date }> {
   const row = await processingInput(articleId);
   if (!row) return { state: "missing" };
+  if (!withinNewContentWindow(row.published_at, row.discovered_at) || (newContentSince && opts.attemptTag)) return { state: "outside-new-content-window" };
   try {
     return await processRevision(articleId, row, opts);
   } catch (error) {
@@ -169,7 +171,7 @@ async function processRevision(articleId: string, row: NonNullable<Awaited<Retur
     }
     if (result.stale) return { state: "stale" }; // the newer revision has its own job
     const willGroup = needsGrouping({ participationMode: row.participation_mode, historical: row.historical, relevance: result.output.relevance });
-    if (willGroup) {
+    if (willGroup && !newContentSince) {
       // Brand-new editorial reports publish once after grouping settles fact_id/story_id/selected,
       // eliminating redundant double publications/pool_search writes and cache purges. Existing
       // rows (revisions, re-evaluations, withdrawals) publish immediately so stale copy retracts at once.
@@ -257,8 +259,10 @@ async function failIfNothingToJudge(articleId: string, revision: number, error =
  */
 export async function registerExtractionJobs(boss: PgBoss) {
   await work(boss, QUEUES.extractBody, { localConcurrency: 4, pollingIntervalSeconds: 2 }, async ({ articleId }) => {
-    const [input] = await sql<{ revision: number }[]>`SELECT revision FROM articles WHERE id = ${articleId}`;
+    const [input] = await sql<{ revision: number; published_at: Date | null; discovered_at: Date }[]>`
+      SELECT revision, published_at, discovered_at FROM articles WHERE id = ${articleId}`;
     if (!input) return { state: "missing" };
+    if (!withinNewContentWindow(input.published_at, input.discovered_at)) return { state: "outside-new-content-window" };
     try {
       const state = await extractArticleBody(articleId);
       // Extraction's failures do not count against the analysis that follows (a new revision starts over anyway).
@@ -299,6 +303,7 @@ export async function sweepUnprocessed(): Promise<{ enqueued: number }> {
   return sql.begin(async tx => {
     const rows = await tx<(RouteRow & { id: string })[]>`${routeRows}
       WHERE a.processing_state = 'new' AND a.created_at < now() - interval '3 minutes'
+        AND (${newContentSince}::timestamptz IS NULL OR (a.published_at >= ${newContentSince} AND a.discovered_at >= ${newContentSince} AND a.processing_attempt_tag IS NULL))
         AND (a.processing_retry_at IS NULL OR a.processing_retry_at <= now())
         AND (a.processing_queued_at IS NULL OR a.processing_queued_at < now() - ${QUEUED_STALE}::interval)
       ORDER BY a.discovered_at DESC LIMIT 500 FOR UPDATE OF a SKIP LOCKED`;

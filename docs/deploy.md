@@ -99,6 +99,8 @@ try { console.log(await auditHistory("notify-target:feishu-reports")); } finally
 
 ### 更新
 
+如果停机后需要先恢复新内容处理，可以按[新内容隔离恢复](2026-12-23-windows-reinstall-restore.md)配置 `AIHOT_NEW_CONTENT_SINCE`。它默认关闭，无需迁移数据库。正常启动前应核对待处理队列和未决付费回执，退出隔离模式后常规补跑会恢复。
+
 **2026 年 10 月 31 日的引擎同步**有三个数据库迁移（`0090`–`0092`），照下面的命令更新时 setup 会跑它们：信源多一列可选的类别 `selection_class`，反馈多了 `kind`（类型）和 `idea`（归入的建议）两列，都可以为空，旧数据不用改。没有必填的新环境变量。要注意的变化：
 
 - **`industry/selection.ts` 多了 `classes` 和 `browseFloor`**，见 [精选与校准](selection.md#门槛industryselectionts)；自己改过这个文件的，合并时补上这两项，不补通不过类型检查。

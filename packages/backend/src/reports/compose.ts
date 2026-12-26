@@ -4,6 +4,7 @@
 // dailies and a model only writes its overview and introductions, from the brief in the industry pack
 // (industry/prompts/report-period*.md).
 import { z } from "zod";
+import { withinNewContentWindow, OutsideNewContentWindow } from "../operations/new-content.ts";
 import { EDITION_TIMES, REPORTS, SITE } from "@aihot/site";
 import { PLAIN_TERMS, RELEASE } from "@aihot/industry/taxonomy";
 import { promptText, promptVersion } from "../editorial/prompts.ts";
@@ -96,10 +97,11 @@ const DAILY_HIGHLIGHTS = 3;
  * with nothing new in it still has its issue: no entries, no highlights, and a lead that says so (REPORTS.quiet).
  */
 export async function composeDaily(date: string, reason?: string): Promise<{ key: string; entries: number }> {
+  if (!withinNewContentWindow(editionWindowStart(date))) throw new OutsideNewContentWindow();
   const previous = await savedReport("daily", date);
   if (previous && reason === undefined) return { key: date, entries: previous.entries };
   const end = beijingAt(date, EDITION_TIMES.daily);
-  const start = new Date(end.getTime() - 86400000);
+  const start = editionWindowStart(date);
   const edition = await dailyEdition(date, start, end);
   // Nothing judged in the window is a failure upstream, not a quiet day: the run fails and is caught up later.
   if (edition.entries.length === 0 && edition.stats.judgedReports === 0) throw new Error(`daily ${date}: nothing judged in its window`);
@@ -204,10 +206,11 @@ export function fitted(text: string, max: number): string | null {
  * An automatic run skips a complete period of quiet dailies without publishing an empty issue.
  */
 async function composePeriod(kind: "weekly" | "monthly", key: string, startDate: string, endDateInclusive: string, reason: string | undefined) {
+  const start = editionWindowStart(startDate);
+  if (!withinNewContentWindow(start)) throw new OutsideNewContentWindow();
   const previous = await savedReport(kind, key);
   if (previous && reason === undefined) return { key, entries: previous.entries };
   // The dailies' windows run from the edition time the day before the first to that time on the last.
-  const start = beijingAt(addDays(startDate, -1), EDITION_TIMES.daily);
   const end = beijingAt(endDateInclusive, EDITION_TIMES.daily);
   const { entries, issues, hasEntries } = await periodEntries(startDate, endDateInclusive);
   const top = entries.slice(0, PERIOD_EVENTS[kind]);
@@ -302,6 +305,8 @@ export function dueMonthly(now = new Date()): string {
   return `${Math.floor(month / 12)}-${String((month % 12) + 1).padStart(2, "0")}`;
 }
 
+const editionWindowStart = (date: string) => beijingAt(addDays(date, -1), EDITION_TIMES.daily);
+
 const nextWeek = (label: string) => isoWeekLabel(addDays(isoWeekRange(label)!.start, 7));
 const nextMonth = (label: string) => {
   const [y, m] = label.split("-").map(Number) as [number, number];
@@ -330,6 +335,8 @@ export async function composeDueReports(now = new Date(), limit = 8): Promise<{ 
     const first = [...have].sort()[0] ?? k.due;
     for (let key = first; key <= k.due; key = k.next(key)) {
       if (have.has(key)) continue;
+      const firstDay = k.kind === "daily" ? key : k.kind === "weekly" ? isoWeekRange(key)!.start : monthRange(key)!.start;
+      if (!withinNewContentWindow(editionWindowStart(firstDay))) continue;
       if (k.kind !== "daily" && (!firstDaily || k.end(key) < firstDaily)) continue;
       if (shutdownSignal.signal.aborted || generated.length >= limit) break kinds;
       try {

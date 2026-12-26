@@ -3,6 +3,7 @@
 // timer, per-task non-reentrant locking, `missed: "once"` checkpoints in `settings['worker.schedules']`,
 // graceful shutdown drain, and `job_runs` write throttling for idle high-frequency heartbeats.
 import { beijingParts } from "@aihot/contracts/time";
+import { newContentSince } from "../operations/new-content.ts";
 import type { PgBoss } from "pg-boss";
 import { sql } from "../db.ts";
 import { errorSignature, logError } from "../lib/log-error.ts";
@@ -284,7 +285,10 @@ export async function startScheduler(
       const savedSlot = prev[name]?.lastSlot;
       const okSlot = seededLastRun.get(name);
       const latestCompleted = savedSlot && okSlot ? (okSlot > savedSlot ? okSlot : savedSlot) : (savedSlot ?? okSlot);
-      const priorSlot = latestCompleted ?? legacyFloor(name) ?? currentMinuteIso;
+      let priorSlot = latestCompleted ?? legacyFloor(name) ?? currentMinuteIso;
+      if (newContentSince && Date.parse(priorSlot) < newContentSince.getTime()) {
+        priorSlot = newContentSince.toISOString();
+      }
       registry[name] = { cron, createdAt, lastSlot: priorSlot };
       const afterMs = Date.parse(priorSlot);
       if (Number.isFinite(afterMs)) {
@@ -303,15 +307,13 @@ export async function startScheduler(
 
   // 2. Purge all legacy `cron.*` schedules/queues and explicitly retired non-cron queues from pg-boss.
   //    Durable run history in `job_runs` is untouched.
-  const retired = new Set(opts.retiredQueues ?? ["sources.mp", "free-tokens.verify-page"]);
-  for (const old of await boss.getQueues()) {
-    if (old.name.startsWith("cron.") || retired.has(old.name)) {
-      await boss.deleteQueue(old.name);
+  if (!newContentSince) {
+    const retired = new Set(opts.retiredQueues ?? ["sources.mp", "free-tokens.verify-page"]);
+    for (const old of await boss.getQueues()) {
+      if (old.name.startsWith("cron.") || retired.has(old.name)) await boss.deleteQueue(old.name);
     }
-  }
-  for (const ls of legacySchedules) {
-    if (ls.name.startsWith("cron.")) {
-      await boss.unschedule(ls.name, ls.key).catch(() => {});
+    for (const ls of legacySchedules) {
+      if (ls.name.startsWith("cron.")) await boss.unschedule(ls.name, ls.key).catch(() => {});
     }
   }
 
@@ -341,7 +343,7 @@ export async function startScheduler(
 
   const launch = (entry: Entry, slotMs: number): Promise<void> | null => {
     const { name, missed } = entry.schedule;
-    if (stopping || shutdownSignal.signal.aborted) return null;
+    if (stopping || shutdownSignal.signal.aborted || (newContentSince && slotMs < newContentSince.getTime())) return null;
     if (running.has(name)) return null; // non-reentrant singleton guard
     const startedAt = nowFn();
     const slotIso = new Date(slotMs).toISOString();

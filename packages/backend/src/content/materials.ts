@@ -11,6 +11,7 @@ import { groupingReset, reconcileMaterialSource } from "./provenance.ts";
 import { editorialPolicy, emit } from "../modules.ts";
 import { presentationAddsMaterial, rebaseTranslation } from "./presentation.ts";
 import { xArticleBody } from "./posts.ts";
+import { newContentSince, withinNewContentWindow, OutsideNewContentWindow } from "../operations/new-content.ts";
 
 export interface MediaItem {
   kind: "image" | "video";
@@ -141,6 +142,7 @@ export async function fillPublicationTime(db: Db, articleId: string, claimed: Da
  * caller queues the returned articles). A date further ahead (an event page) stays refused.
  */
 export async function fillScheduledPublications(sourceId: string): Promise<string[]> {
+  if (newContentSince) return [];
   const due = await sql<{ id: string }[]>`SELECT id FROM articles WHERE source_id = ${sourceId} AND published_at IS NULL
     AND ${scheduledPublicationClaim}
     AND published_at_claim <= now() + ${FUTURE_TOLERANCE_MS / 1000} * interval '1 second'`;
@@ -305,6 +307,9 @@ async function upsertIn(db: Db, m: MaterialInput): Promise<MaterialResult> {
   const title = collapseWhitespace(m.title).slice(0, 1000) || m.url;
 
   const t = decideTimeline(m.publishedAt, discoveredAt, m.backfill);
+  if ((newContentSince && m.backfill) || !withinNewContentWindow(t.publishedAt, discoveredAt)) {
+    throw new OutsideNewContentWindow();
+  }
   // Most listing entries are already stored. Lock and reuse those rows without attempting an
   // insert of their body and raw payload on every collection. The unique key still arbitrates
   // concurrent first discoveries; after losing that insert, read and lock its winner.
@@ -333,6 +338,7 @@ async function upsertIn(db: Db, m: MaterialInput): Promise<MaterialResult> {
     }
     existing = await lockMaterial(db, identityKey, presentation);
   }
+  if (!withinNewContentWindow(existing!.published_at, existing!.discovered_at)) throw new OutsideNewContentWindow();
   await db`INSERT INTO article_discoveries (article_id, source_id, via, discovered_at)
            VALUES (${existing!.id}, ${m.sourceId}, ${m.via}, ${discoveredAt}) ON CONFLICT DO NOTHING`;
   const unchanged = materialResult(existing!.id, "unchanged", existing!.backfill);

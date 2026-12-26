@@ -12,6 +12,7 @@ import { enqueue, QUEUES } from "../jobs/queue.ts";
 import { shutdownSignal } from "../lib/shutdown.ts";
 import { runOwner } from "../jobs/runs.ts";
 import { queueProcessing } from "../jobs/content.ts";
+import { newContentSince, withinNewContentWindow, OutsideNewContentWindow } from "../operations/new-content.ts";
 import { JINA_URL_PATTERN } from "../providers/jina.ts";
 import { BudgetExceededError, completeReceipt } from "../providers/receipts.ts";
 import { socialdataServerError } from "../providers/socialdata.ts";
@@ -46,6 +47,7 @@ export async function loadSource(id: string): Promise<SourceRow | null> {
 export interface StoredDetail {
   identity_key: string;
   source_id: string;
+  discovered_at?: Date;
   title: string;
   published_at: Date | null;
   publication_time?: string | null;
@@ -58,7 +60,7 @@ export interface StoredDetail {
 export async function storedDetails(identities: string[]): Promise<Map<string, StoredDetail>> {
   if (identities.length === 0) return new Map();
   // One array parameter: a long listing would exceed the query's parameter limit.
-  const rows = await sql<StoredDetail[]>`SELECT identity_key, source_id, title, published_at, publication_time, excerpt, body_status,
+  const rows = await sql<StoredDetail[]>`SELECT identity_key, source_id, discovered_at, title, published_at, publication_time, excerpt, body_status,
     raw->'collectionDetail'->>'rules' AS rules
     FROM articles WHERE identity_key = ANY(${identities}::text[])`;
   return new Map(rows.map((r) => [r.identity_key, r]));
@@ -105,8 +107,14 @@ function admission(source: SourceRow, known: Map<string, StoredDetail>, firstImp
   const months = Number(source.config._aihot?.initialBackfillMonths ?? 12);
   const floor = firstImport ? Date.now() - months * 30 * DAY_MS
     : source.kind === "x_search" ? null : Date.parse(String(source.cursor!.initializedAt)) - STALE_ON_DISCOVERY_MS;
-  const byListing = (c: Candidate) => floor === null || !firstImport && known.has(c.identityKey!) || !(c.publishedAt && c.publishedAt.getTime() < floor);
-  return { byListing, admits: (c: Candidate) => byListing(c) && filterPublicationWindow([c], source.config.publishedAfter).length > 0 };
+  const byListing = (c: Candidate) => {
+    const prior = known.get(c.identityKey!);
+    if (prior && !withinNewContentWindow(prior.published_at, prior.discovered_at)) return false;
+    if (c.publishedAt && !withinNewContentWindow(c.publishedAt)) return false;
+    return floor === null || !firstImport && !!prior || !(c.publishedAt && c.publishedAt.getTime() < floor);
+  };
+  return { byListing, admits: (c: Candidate) => byListing(c) && withinNewContentWindow(c.publishedAt)
+    && filterPublicationWindow([c], source.config.publishedAfter).length > 0 };
 }
 
 /** Excluded detail dates expire: an undated listing cannot reveal a corrected date on the page. */
@@ -285,6 +293,7 @@ async function store(source: Pick<SourceRow, "id" | "kind" | "participation_mode
     let res;
     try { res = await upsertMaterial(material); }
     catch (error) {
+      if (error instanceof OutsideNewContentWindow) continue;
       if (!(error instanceof PresentationMismatch)) throw error;
       // Same wording, a layout the translation cannot follow: the article's transaction retained the
       // consistent original and translation, which is the outcome; later articles are still stored.
@@ -444,6 +453,7 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; x
 
   const startedAt = new Date();
   const isHttp = source.kind === "rss" || source.kind === "web_list" || source.kind === "json_list";
+  if (newContentSince && !isHttp) return { sourceId, status: "skipped", found: 0, created: 0, revised: 0 };
   const firstImport = !source.cursor?.initializedAt;
   // Already-healthy recurring HTTP polls defer writing fetch_runs until we know whether anything changed or failed,
   // avoiding per-poll INSERT+UPDATE churn and cursor rewrites on HTTP 304 / empty checks.
@@ -513,7 +523,7 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; x
     candidates = await listingEntries(source, candidates);
     // Admission of old archive entries and detail recovery both need the same stored identities.
     // A later date correction must still reach material that was already admitted without a date.
-    const known = d || (!firstImport && source.kind !== "x_search")
+    const known = newContentSince || d || (!firstImport && source.kind !== "x_search")
       ? await storedDetails(candidates.map((c) => c.identityKey!)) : new Map<string, StoredDetail>();
     const { byListing, admits } = admission(source, known, firstImport);
     candidates = candidates.filter(byListing);
@@ -548,7 +558,7 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; x
     if (found) { nextCursor.detailDatedOut = datedOut; nextCursor.detailRetries = reads.retries; }
     if (!d || !Object.keys(nextCursor.detailDatedOut ?? {}).length) delete nextCursor.detailDatedOut;
     if (!d || !Object.keys(nextCursor.detailRetries ?? {}).length) delete nextCursor.detailRetries;
-    const stored = await store(source, candidates, firstImport ? "first-import" : null);
+    const stored = await store(source, candidates, firstImport && !newContentSince ? "first-import" : null);
     ({ created, revised } = stored);
     const scheduled = await fillScheduledPublications(sourceId);
     for (const id of scheduled) await queueProcessing(id);
@@ -778,6 +788,7 @@ export async function scheduleDueSources(): Promise<{ enqueued: number; shards: 
     const rows = await tx<{ id: string }[]>`
       SELECT id FROM sources
       WHERE enabled AND kind IN ('rss', 'web_list', 'json_list', 'x_search') AND (next_fetch_at IS NULL OR next_fetch_at <= now()) AND NOT (${sharded()})
+        AND (${newContentSince}::timestamptz IS NULL OR kind <> 'x_search')
       ORDER BY next_fetch_at NULLS FIRST LIMIT 80 FOR UPDATE SKIP LOCKED`;
     let enqueued = 0;
     for (const r of rows) {
@@ -787,7 +798,7 @@ export async function scheduleDueSources(): Promise<{ enqueued: number; shards: 
     if (rows.length) await tx`UPDATE sources SET next_fetch_at = now() + make_interval(mins => least(greatest(interval_minutes, 1), 10)) WHERE id = ANY(${rows.map(r => r.id)}::text[])`;
     return enqueued;
   });
-  return { enqueued, shards: await scheduleXShards() };
+  return { enqueued, shards: newContentSince ? 0 : await scheduleXShards() };
 }
 
 /**

@@ -4,6 +4,7 @@
 // (site/models.ts).
 import type { z } from "zod";
 import type { ModelPreset } from "@aihot/contracts/site-config";
+import { newContentSince } from "../operations/new-content.ts";
 import { PRESETS } from "@aihot/site/models";
 import { credential, modelCallsEnabled } from "../config.ts";
 import { sha256 } from "../lib/ids.ts";
@@ -169,7 +170,7 @@ const FAILOVER_TIMEOUT_MS = 30_000;
  * followed by a second paid request.
  */
 export async function chatJson<S extends z.ZodType>(opts: ChatJsonOptions<S>): Promise<ChatJsonResult<z.infer<S>>> {
-  if (!opts.fallbackModel) return chatOnce(opts);
+  if (newContentSince || !opts.fallbackModel) return chatOnce(opts);
   const prompt = preparePrompt(opts);
   const primary = requestFor(opts, modelSpec(opts.model), prompt);
   const backup = requestFor(opts, modelSpec(opts.fallbackModel), prompt);

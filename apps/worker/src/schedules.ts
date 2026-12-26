@@ -1,6 +1,7 @@
 // Cron-style schedules (Asia/Shanghai), the engine's and then the site's modules'. Runs inside the
 // single worker's EventLoopScheduler; high-frequency ticks throttle idle job_runs heartbeats to 1h.
 import { collectionEnabled } from "@aihot/backend/config";
+import { newContentSince } from "@aihot/backend/operations/new-content";
 import type { PgBoss } from "pg-boss";
 import { startScheduler, type SchedulerHandle } from "@aihot/backend/jobs/scheduler";
 import { serverModules, type Scheduled } from "@aihot/backend/modules";
@@ -34,7 +35,7 @@ const asRecord = (value: unknown): Record<string, any> =>
 export const ENGINE_SCHEDULES: Scheduled[] = [
   {
     name: "content.sweep", cron: "*/5 * * * *",
-    run: async () => ({ ...(await sweepUnprocessed()), published: await publishDelayedUngrouped(2) }),
+    run: async () => ({ ...(await sweepUnprocessed()), published: newContentSince ? 0 : await publishDelayedUngrouped(2) }),
     quietHeartbeatMs: QUIET_HEARTBEAT_MS,
     hasWork: (r) => Number(asRecord(r).enqueued ?? 0) > 0 || Number(asRecord(r).published ?? 0) > 0,
   },
@@ -87,7 +88,11 @@ export const ENGINE_SCHEDULES: Scheduled[] = [
   { name: "sources.icons", cron: "40 4 * * *", missed: "once", run: () => refreshSourceIcons(), when: collectionEnabled },
 ];
 
+const newContentSchedules = new Set(["sources.schedule", "content.sweep", "ops.recover", "reports.compose"]);
+
 export async function registerSchedules(boss: PgBoss, opts?: { autoTick?: boolean }): Promise<SchedulerHandle> {
-  const schedules = [...ENGINE_SCHEDULES, ...serverModules().flatMap((m) => m.schedules ?? [])].filter((s) => s.when?.() ?? true);
+  const configured = newContentSince ? ENGINE_SCHEDULES.filter(s => newContentSchedules.has(s.name))
+    : [...ENGINE_SCHEDULES, ...serverModules().flatMap((m) => m.schedules ?? [])];
+  const schedules = configured.filter((s) => s.when?.() ?? true);
   return startScheduler(boss, schedules, { autoTick: opts?.autoTick });
 }

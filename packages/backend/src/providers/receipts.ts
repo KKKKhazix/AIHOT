@@ -7,6 +7,7 @@
 //    caller. ops.recover releases it once after 30 minutes (operations/recover.ts), so a lost answer
 //    costs at most one repeat; after that it waits for the admin. A primary handed to a backup stays
 //    unknown for billing and is not automatically released or sent again.
+import { newContentSince } from "../operations/new-content.ts";
 import { once } from "node:events";
 import { setTimeout as sleep } from "node:timers/promises";
 import { inBatches, sql, type Db } from "../db.ts";
@@ -378,6 +379,14 @@ async function paidAttempt(
   }
 
   const claimed = await sql.begin(async (tx) => {
+    if (newContentSince && req.subject) {
+      await tx`SELECT pg_advisory_xact_lock(hashtext(${`recovery:${req.purpose}:${req.subject}`}))`;
+      const [possibleDuplicate] = await tx<ReceiptRow[]>`
+        SELECT id, status FROM receipts WHERE subject = ${req.subject} AND purpose = ${req.purpose}
+          AND logical_key <> ${logicalKey} AND status IN ('pending', 'unknown') ORDER BY id LIMIT 1`;
+      if (possibleDuplicate?.status === "unknown") return { kind: "unknown" as const, row: possibleDuplicate };
+      if (possibleDuplicate) return { kind: "busy" as const, row: possibleDuplicate };
+    }
     // Serialise budget checks per service so concurrent workers cannot overshoot.
     await tx`SELECT pg_advisory_xact_lock(hashtext(${"budget:" + req.service}))`;
     const [existing] = await tx<ReceiptRow[]>`
@@ -392,10 +401,15 @@ async function paidAttempt(
     if (existing) {
       if (existing.status === "pending") {
         if (Date.now() - existing.updated_at.getTime() < PENDING_STALE_MS) return { kind: "busy" as const, row: existing };
-        await markUnknown(tx, existing.id, "placeholder went stale without a recorded result");
+        if (!newContentSince || existing.created_at >= newContentSince) {
+          await markUnknown(tx, existing.id, "placeholder went stale without a recorded result");
+        }
         return { kind: "unknown" as const, row: existing };
       }
       if (existing.status === "unknown") return { kind: "unknown" as const, row: existing };
+      if (newContentSince) {
+        throw new ModelUnavailableError(`Repeat paid attempts for receipt ${existing.id} are paused during new-content recovery`);
+      }
       // failed: the provider did not take the request, or its answer was unusable; a new attempt is allowed.
       const hasStopRow = await checkBudget(tx, req.service, req.model);
       await beforeRequest?.(tx);
@@ -424,7 +438,7 @@ async function paidAttempt(
   if (claimed.kind === "reuse") return { receiptId: claimed.row.id, response: claimed.row.response, reused: true };
   if (claimed.kind === "busy") throw new ReceiptBusyError(`Receipt ${claimed.row.id} is in flight`);
   if (claimed.kind === "unknown") {
-    throw new ReceiptUnknownError(claimed.row.id, `Receipt ${claimed.row.id} has an unknown outcome; it is released once automatically, then from the admin`);
+    throw new ReceiptUnknownError(claimed.row.id, `Receipt ${claimed.row.id} has an unknown outcome${newContentSince ? "; automatic release is disabled" : "; it is released once automatically, then from the admin"}`);
   }
 
   const { id: receiptId, attemptId, hasStopRow } = claimed;
@@ -445,9 +459,10 @@ async function paidAttempt(
   } catch (error) {
     // The same classification the alert layer uses, narrowed to what no later request can avoid: an
     // account/spending refusal (not a throttle or a private resource) also stops new calls to the service.
-    const delay = error instanceof DashScopeAccessDenied ? ACCESS_RETRY_MS[retry] : undefined;
+    const delay = !newContentSince && error instanceof DashScopeAccessDenied ? ACCESS_RETRY_MS[retry] : undefined;
     const spendingRefused = error instanceof ProviderRejectedError && providerSpendingRefused(req.service, error.message);
-    const status = error instanceof ProviderRejectedError ? "failed" : "unknown";
+    const rejected = error instanceof ProviderRejectedError && !(newContentSince && (error.status ?? 0) >= 500);
+    const status = rejected ? "failed" : "unknown";
     // "unknown": the request may have reached the provider (timeout, reset): do not re-send automatically.
     const message = (error instanceof ProviderRejectedError ? error.message : String(error)).slice(0, 2000);
     const attemptError = error instanceof DashScopeAccessDenied
@@ -521,7 +536,8 @@ export async function markStalePendingReceipts(): Promise<number> {
     // Recheck status and age when the row lock is acquired: a response may commit while we wait.
     const stale = await tx<{ id: number }[]>`
       UPDATE receipts SET status = 'unknown', error = ${reason}, updated_at = now()
-      WHERE status = 'pending' AND updated_at < ${new Date(Date.now() - PENDING_STALE_MS)} RETURNING id`;
+      WHERE status = 'pending' AND updated_at < ${new Date(Date.now() - PENDING_STALE_MS)}
+        AND (${newContentSince}::timestamptz IS NULL OR created_at >= ${newContentSince}) RETURNING id`;
     if (stale.length) {
       await tx`UPDATE receipt_attempts SET status = 'unknown', error = ${reason}, finished_at = now()
                WHERE receipt_id IN ${tx(stale.map((r) => r.id))} AND status = 'pending'`;
@@ -583,17 +599,19 @@ function slimmableChatWhere(db: Db) {
 export async function completeReceipt(db: Db, receiptId: number, storedElsewhere?: string): Promise<void> {
   if (storedElsewhere) {
     await db`UPDATE receipts SET status = 'completed', completed_at = coalesce(completed_at, now()), updated_at = now(),
-      response = response - ${storedElsewhere}::text WHERE id = ${receiptId}`;
+      response = response - ${storedElsewhere}::text WHERE id = ${receiptId}
+        AND (${newContentSince}::timestamptz IS NULL OR created_at >= ${newContentSince})`;
     return;
   }
   await db`UPDATE receipts SET status = 'completed', completed_at = coalesce(completed_at, now()), updated_at = now(),
     response = CASE WHEN ${slimmableChatWhere(db)} THEN ${slimChatResponseSql(db)} ELSE response END
-    WHERE id = ${receiptId}`;
+    WHERE id = ${receiptId} AND (${newContentSince}::timestamptz IS NULL OR created_at >= ${newContentSince})`;
 }
 
 /** Marks a received response that could not be used (e.g. unparsable) so a fresh attempt can be made. */
 export async function rejectReceivedResponse(receiptId: number, reason: string): Promise<void> {
-  await sql`UPDATE receipts SET status = 'failed', error = ${reason.slice(0, 2000)}, updated_at = now() WHERE id = ${receiptId}`;
+  await sql`UPDATE receipts SET status = 'failed', error = ${reason.slice(0, 2000)}, updated_at = now()
+    WHERE id = ${receiptId} AND (${newContentSince}::timestamptz IS NULL OR created_at >= ${newContentSince})`;
 }
 
 /**

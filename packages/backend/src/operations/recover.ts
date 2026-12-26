@@ -5,6 +5,7 @@
 // receipt lets its request call again, and an article that stopped on it goes back to processing.
 // A primary already handed to a backup is retained for billing; only the backup may need recovery.
 import { audit, Conflict } from "../audit.ts";
+import { newContentSince } from "./new-content.ts";
 import { sql } from "../db.ts";
 import { invalidateEnglishIdleMark } from "../editorial/english.ts";
 import { resumeAfterRelease } from "../jobs/content.ts";
@@ -46,6 +47,7 @@ export async function releaseReceipt(id: number, input: { billed: boolean | null
  * Primaries continued by a backup are not awaiting release: that would revive their old request.
  */
 export async function autoReleaseUnknownReceipts(now = Date.now()) {
+  if (newContentSince) return { released: 0, requeued: 0 };
   const rows = await sql<{ id: number }[]>`
     SELECT r.id FROM receipts r
     WHERE ${awaitingRelease(sql`r`)} AND r.updated_at < ${new Date(now - AUTO_RELEASE_AFTER_MS)}
@@ -63,5 +65,6 @@ export async function autoReleaseUnknownReceipts(now = Date.now()) {
 
 /** ops.recover, every 10 minutes. */
 export async function recoverStaleWork() {
+  if (newContentSince) return { receipts: await markStalePendingReceipts() };
   return { runs: await closeInterruptedRuns(), receipts: await markStalePendingReceipts(), released: await autoReleaseUnknownReceipts(), jobs: await retryReleasedReceiptJobs(), grouping: await sweepUngrouped(), deliveries: await markStaleDeliveries() };
 }

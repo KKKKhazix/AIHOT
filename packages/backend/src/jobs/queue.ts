@@ -3,6 +3,7 @@
 // and both sides are checked against JobData, so a payload cannot drift between producer and consumer.
 // A module declares its own queues (modules.ts ModuleQueue), typed by the queue in the same way.
 import type { RematchTask } from "../events/signals.ts";
+import { newContentSince } from "../operations/new-content.ts";
 import { PgBoss, type SendOptions, type WorkOptions } from "pg-boss";
 import { config } from "../config.ts";
 import { sql, type Db } from "../db.ts";
@@ -74,6 +75,10 @@ export const RECEIPT_RECOVERY_QUEUES: readonly QueueName[] = [
 
 /** Minimum retention across all queues so the admin "failed in last 24h" panel stays complete. */
 export const MIN_QUEUE_DELETE_AFTER_SECONDS = 86_400;
+
+// Recovery jobs have their own priority band. Keep older rows in the original queue and out of fetches.
+const NEW_CONTENT_PRIORITY = 1_000_000;
+const newContentQueues = new Set<QueueName>([QUEUES.fetchSource, QUEUES.extractBody, QUEUES.analyze]);
 
 /**
  * Queue definitions in one place; created on first use by any process and reconciled on worker startup.
@@ -207,8 +212,13 @@ function queueDb(tx: Db) {
 
 /** Enqueues a job. With `tx`, the job commits atomically with the caller's business write. */
 export async function enqueue<Q extends QueueName>(name: Q, data: JobData[Q], options: SendOptions = {}, tx?: Db): Promise<string | null> {
+  if (newContentSince && !newContentQueues.has(name)) return null;
   await ensureQueue(name);
   const b = await getBoss();
+  if (newContentSince) options = {
+    ...options, priority: NEW_CONTENT_PRIORITY + 100 + (options.priority ?? 0),
+    ...(options.singletonKey ? { singletonKey: `${newContentSince.toISOString()}:${options.singletonKey}` } : {}),
+  };
   // A source edit commits its rules with this job, even if there are no articles to republish.
   if (name === QUEUES.republishSource && tx) await notifyPublicCache("all", tx);
   return b.send(name, data, tx ? { ...options, db: queueDb(tx) } : options);
@@ -227,6 +237,7 @@ export async function enqueueOn<T extends object>(queue: ModuleQueue<T>, data: T
  * Reading the durable audit also recovers a crash between the release and this sweep.
  */
 export async function retryReleasedReceiptJobs(): Promise<number> {
+  if (newContentSince) return 0;
   const [release] = await sql`SELECT 1 FROM audit_log WHERE action = 'receipt.release'
     AND created_at > now() - interval '8 days' LIMIT 1`;
   if (!release) return 0;
@@ -245,8 +256,11 @@ export async function retryReleasedReceiptJobs(): Promise<number> {
 
 /** The worker's handler for one queue (jobs/*.ts), called with each job's data. */
 export async function work<Q extends QueueName>(boss: PgBoss, name: Q, options: WorkOptions, handler: (data: JobData[Q]) => Promise<unknown>): Promise<void> {
+  if (newContentSince && !newContentQueues.has(name)) return;
   await ensureQueue(name);
-  await boss.work<JobData[Q]>(name, { notifyPollingIntervalSeconds: 60, ...options }, async ([job]) => {
+  await boss.work<JobData[Q]>(name, { notifyPollingIntervalSeconds: 60, ...options,
+    ...(newContentSince ? { minPriority: NEW_CONTENT_PRIORITY } : {}),
+  }, async ([job]) => {
     if (!job) return undefined;
     const started = performance.now();
     try {

@@ -20,6 +20,7 @@ import { registerSchedules } from "./schedules.ts";
 import { ensureContentTargets } from "@aihot/backend/notify/deliver";
 import { startHeartbeat } from "@aihot/backend/operations/heartbeat";
 import { closeInterruptedRuns } from "@aihot/backend/jobs/runs";
+import { newContentSince } from "@aihot/backend/operations/new-content";
 
 setDbSessionTimeouts({ statementTimeoutMs: 120_000, idleInTransactionTimeoutMs: 60_000 });
 setHotImageCacheLimit(0);
@@ -27,25 +28,29 @@ setOriginConcurrencyLimit(4);
 installModules(SERVER_MODULES);
 assertProductionSecrets([["auth", "IMG_PROXY_SIGN_SECRET"]]);
 
-await ensureContentTargets();
-await closeInterruptedRuns();
-const boss = await getBoss({ supervise: true });
+if (!newContentSince) {
+  await ensureContentTargets();
+  await closeInterruptedRuns();
+}
+const boss = await getBoss({ supervise: !newContentSince });
 const clearLocalCaches = () => dispatchLocalCacheInvalidation("all");
 const stopCacheListener = await listenPublicCache(dispatchLocalCacheInvalidation, { onConnect: clearLocalCaches, onDisconnect: clearLocalCaches });
 await registerContentJobs(boss);
 if (collectionEnabled()) await registerSourceJobs(boss);
-await registerEventJobs(boss);
-await registerNotifyJobs(boss);
-await registerPublicationJobs(boss);
-await workModuleQueues(boss);
+if (!newContentSince) {
+  await registerEventJobs(boss);
+  await registerNotifyJobs(boss);
+  await registerPublicationJobs(boss);
+  await workModuleQueues(boss);
+}
 await registerSchedules(boss);
 const stopHeartbeat = startHeartbeat("worker");
-await startModules();
+if (!newContentSince) await startModules();
 const release = process.env.AIHOT_RELEASE ?? "dev";
 const stopSearchIndex = startSearchIndexMaintainer((err) => {
   console.error(JSON.stringify({ level: "error", svc: "worker", release, msg: "search index refresh failed", err: logError(err) }));
 });
-console.log(JSON.stringify({ level: "info", svc: "worker", release, msg: "worker started", pid: process.pid }));
+console.log(JSON.stringify({ level: "info", svc: "worker", release, msg: "worker started", pid: process.pid, newContentSince }));
 
 let stopping = false;
 const shutdown = async () => {
@@ -57,7 +62,7 @@ const shutdown = async () => {
   await Promise.all([stopScheduler(), stopBoss()]);
   await stopCacheListener();
   await searchIndexStopped;
-  await stopModules();
+  if (!newContentSince) await stopModules();
   await stopHeartbeat();
   const closing = performance.now();
   await closeDb();

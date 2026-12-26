@@ -14,7 +14,7 @@ function movedAsset(url: string): string | undefined {
   if (medium) return "https://miro.medium.com/v2/" + medium[1];
   const research = /^https:\/\/research\.beingbeyond\.com(\/[\w-]+\/images\/[\w.-]+\.(?:png|jpe?g|webp|gif))$/.exec(url);
   if (research) return "https://beingbeyond.com/media/research" + research[1];
-  const blog = /^https:\/\/openrouter\.ai\/blog\/images\/blog\/([\w-]+\.(?:png|jpe?g|webp)|battle-royale\/dots\/[A-Z]\.svg)$/.exec(url);
+  const blog = /^https:\/\/openrouter\.ai\/blog\/images\/blog\/((?:battle-royale\/)?[\w.-]+\.(?:png|jpe?g|webp)|battle-royale\/dots\/[A-Z]\.svg)$/.exec(url);
   if (blog) return "https://openrouter.ai/blog/images/" + blog[1];
 }
 
@@ -27,9 +27,9 @@ async function displayingPages(url: string): Promise<string[]> {
 
 const POST = /^https:\/\/(?:lilianweng\.github\.io\/posts|rdi\.berkeley\.edu\/blog)\//;
 function buildAsset(url: string) {
-  const mistral = /^https:\/\/mistral\.ai\/_astro\/((?:[\w.()-]|%20)+)_[a-zA-Z0-9]+\.webp(?:\?dpl=[\w-]+)?$/.exec(url);
+  const mistral = /^https:\/\/mistral\.ai\/_astro\/((?:[\w.@()-]|%20|%E2%80%94)+)_[a-zA-Z0-9]+\.webp(?:\?dpl=[\w-]+)?$/.exec(url);
   if (mistral) return { name: mistral[1], page: "https://mistral.ai/news/" };
-  const goodfire = /^https:\/\/www\.goodfire\.com\/_astro\/([\w-]+)\.[\w-]{8}\.(png|webp)$/.exec(url);
+  const goodfire = /^https:\/\/www\.goodfire\.com\/_astro\/([\w-]+)\.[\w-]{8}(?:_[a-zA-Z0-9]+)?\.(png|webp)$/.exec(url);
   if (goodfire) return { name: goodfire[1] + "." + goodfire[2], page: "https://www.goodfire.com/research/" };
 }
 
@@ -51,7 +51,7 @@ export async function relocatedImage(
   if (prefix) {
     const relative = url.slice(prefix.length);
     if (!page.startsWith(prefix) || !/^[\w-]+\/?$/.test(page.slice(prefix.length))) return;
-    if (!/^(?:(?:images|figures)\/)?[\w.-]+\.(?:png|jpe?g|webp|gif)$/i.test(relative)) return;
+    if (!/^(?:(?:images|figures)\/)?[\w.-]+\.(?:png|jpe?g|webp|gif|svg)$/i.test(relative)) return;
     return page.replace(/\/$/, "") + "/" + relative;
   }
   // Astro changes the build suffix. Only use a unique matching file in this same article.
@@ -60,8 +60,8 @@ export async function relocatedImage(
   if (!html) return;
   const $ = cheerio.load(html);
   const matches = new Set<string>();
-  for (const el of $("img[src]")) {
-    const src = URL.parse($(el).attr("src")!, page)?.href;
+  for (const el of $("img[src], video[poster]")) {
+    const src = URL.parse($(el).attr(el.name === "video" ? "poster" : "src")!, page)?.href;
     if (!src) continue;
     const asset = buildAsset(src);
     if (asset && asset.page === astro.page && asset.name === astro.name) matches.add(src);

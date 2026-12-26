@@ -362,7 +362,7 @@ async function fetchOriginal(url: string, maxBytes: number, preferGif = false): 
     const allowed = upstreamAllowed();
     if (!allowed.ok) throw new ImageBudgetExceeded(allowed.reason);
     const response = await guardedFetch(target, {
-      timeoutMs: Math.max(1, deadline - Date.now()), maxBytes: page ? 2 * 1024 * 1024 : maxBytes,
+      timeoutMs: Math.max(1, deadline - Date.now()), maxBytes: page ? 4 * 1024 * 1024 : maxBytes,
       headers: { accept: page ? "text/html" : accept },
       ...(video || target !== url ? { redirectPolicy: "same-origin" as const } : {}),
     });

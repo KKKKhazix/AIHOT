@@ -4,7 +4,7 @@
 // candidates. Preserves historical/composite anti-duplication and independent-source echo retirement
 // from the retired cards.ts WITHOUT ever performing cross-story mergeFactInto mutations.
 import type { Int8Vector } from "@aihot/contracts/grouping";
-import { sql, type Tx } from "../db.ts";
+import { sql, type Db, type Tx } from "../db.ts";
 import { modelRoute } from "../editorial/models.ts";
 import { chatJson } from "../providers/llm.ts";
 import { republishTx } from "../publication/publish.ts";
@@ -15,6 +15,8 @@ import {
   isIndependentSelectedSource,
 } from "../publication/rules.ts";
 import { foldableSelectionCondition, seatedCondition } from "../publication/scope.ts";
+import { recoveryCandidates, verifyRecoveryBeforeModel, type RecoveryGraph, type RecoveryRead } from "./recovery.ts";
+import type { ActiveEditorialIndex } from "./index.ts";
 import { THRESHOLDS } from "./graph.ts";
 import { factCards, recallCards, recallSelectedBackground, type CardRow } from "./recall.ts";
 import {
@@ -53,8 +55,8 @@ export interface Reader {
  * A report as it would reach readers, or null when it will not: only a scoring-nominated editorial
  * report that no editor took out can open a selected card; all other editorial articles skip Plane 4.
  */
-export async function readerOf(articleId: string): Promise<Reader | null> {
-  const [row] = await sql<{
+export async function readerOf(articleId: string, db: Db = sql): Promise<Reader | null> {
+  const [row] = await db<{
     source_id: string;
     source: string;
     first_party: boolean;
@@ -98,24 +100,26 @@ export async function readerOf(articleId: string): Promise<Reader | null> {
 export const alreadyOnCard = (title: string) => `读者已在精选看过同一条新闻：${title}`;
 
 /** Whether a fact already has an ordinary selected card (other than `excludeArticleId`) that sibling reports fold under. */
-export async function factHasCard(factId: number, excludeArticleId?: string): Promise<boolean> {
-  const [row] = await sql`
+export async function factHasCard(factId: number, excludeArticleId?: string, recovery?: RecoveryRead): Promise<boolean> {
+  const db = recovery?.db ?? sql;
+  const [row] = await db`
     SELECT 1 FROM publications p
     WHERE p.fact_id = ${factId}
       AND (${excludeArticleId ?? null}::text IS NULL OR p.article_id <> ${excludeArticleId ?? null})
       AND ${seatedCondition(new Date())} AND ${foldableSelectionCondition()}
+      ${recoveryCandidates(recovery, sql`p.article_id`, sql`p.fact_id`)}
     LIMIT 1`;
   return !!row;
 }
 
 /** A card gives way to the independent article telling its news: it stays readable in 全部动态. */
-export async function retireCardTx(tx: Tx, articleId: string, title: string): Promise<void> {
+export async function retireCardTx(tx: Tx, articleId: string, title: string, recovery?: RecoveryGraph): Promise<void> {
   await tx`UPDATE articles SET selection_adds_value = false, selection_value_reason = ${alreadyOnCard(title)} WHERE id = ${articleId}`;
-  await republishTx(tx, articleId);
+  await republishTx(tx, articleId, { recovery });
 }
 
 /** Single-model (with modelRoute fallback) pair comparison for independent-source / author-echo deduplication. */
-async function sameEchoNews(reader: Reader, card: CardRow): Promise<{ same: boolean; receiptId: number }> {
+async function sameEchoNews(reader: Reader, card: CardRow, recovery?: RecoveryRead): Promise<{ same: boolean; receiptId: number }> {
   const shown: ReportView = {
     title: card.title,
     source: card.source,
@@ -124,11 +128,13 @@ async function sameEchoNews(reader: Reader, card: CardRow): Promise<{ same: bool
     publicationTime: card.publicationTime,
     summary: card.summary,
   };
+  await verifyRecoveryBeforeModel(recovery);
   const res = await chatJson({
     ...(await modelRoute("group")),
     purpose: "independent_echo",
     subject: `article:${reader.articleId}:echo:${card.article_id}`,
     attemptTag: reader.articleId,
+    recovery: recovery?.job,
     promptVersion: RELATE_PROMPT_VERSION,
     system: PAIR_SYSTEM,
     user: pairUser(shown, reader.view),
@@ -161,13 +167,14 @@ export async function checkIndependentEcho(
   reader: Reader,
   ownFactId: number | null,
   queryVec?: Int8Vector | null,
+  recovery?: RecoveryRead,
 ): Promise<IndependentEchoResult> {
   const receipts: number[] = [];
 
   if (isIndependentSelectedSource(reader.sourceId)) {
     const only = echoesOfIndependent(reader.sourceId);
     if (!only.length) return { receipts };
-    const echoes = ownFactId === null ? [] : await factCards(reader.articleId, ownFactId, only);
+    const echoes = ownFactId === null ? [] : await factCards(reader.articleId, ownFactId, only, recovery);
     const candidates = await recallCards(
       reader.articleId,
       reader.text,
@@ -177,10 +184,11 @@ export async function checkIndependentEcho(
       THRESHOLDS.independentEchoCos,
       5,
       queryVec,
+      recovery,
     );
     for (const card of candidates) {
       if (echoes.some((e) => e.article_id === card.article_id)) continue;
-      const judged = await sameEchoNews(reader, card);
+      const judged = await sameEchoNews(reader, card, recovery);
       receipts.push(judged.receiptId);
       if (judged.same) echoes.push(card);
     }
@@ -193,7 +201,7 @@ export async function checkIndependentEcho(
   const independentSource = independentOfEcho(reader.sourceId);
   if (!independentSource) return { receipts };
 
-  const [sameFactArticle] = ownFactId === null ? [] : await factCards(reader.articleId, ownFactId, [independentSource]);
+  const [sameFactArticle] = ownFactId === null ? [] : await factCards(reader.articleId, ownFactId, [independentSource], recovery);
   if (sameFactArticle) {
     return { suppressedBy: { articleId: sameFactArticle.article_id, title: sameFactArticle.title }, receipts };
   }
@@ -206,9 +214,10 @@ export async function checkIndependentEcho(
     THRESHOLDS.independentEchoCos,
     5,
     queryVec,
+    recovery,
   );
   for (const card of candidates) {
-    const judged = await sameEchoNews(reader, card);
+    const judged = await sameEchoNews(reader, card, recovery);
     receipts.push(judged.receiptId);
     if (judged.same) {
       return { suppressedBy: { articleId: card.article_id, title: card.title }, receipts };
@@ -236,12 +245,12 @@ export async function evaluateSelectionValue(
   queryView: ReportView,
   queryVec: Int8Vector | null,
   bodyText: string | null,
-  opts: { historical?: boolean; excludeFacts?: number[] } = {},
+  opts: { historical?: boolean; excludeFacts?: number[]; recovery?: RecoveryRead & { index: ActiveEditorialIndex } } = {},
 ): Promise<SelectionValueResult> {
   const independent = isIndependentSelectedSource(reader.sourceId);
 
   // Ordinary reports joining a fact already shown in 精选 (by another report) stay eligible to replace its representative.
-  if (!independent && ownFactId !== null && (await factHasCard(ownFactId, reader.articleId))) {
+  if (!independent && ownFactId !== null && (await factHasCard(ownFactId, reader.articleId, opts.recovery))) {
     return {
       selection: { addsValue: true, reason: "同一新闻的代表报道候选" },
       receiptId: null,
@@ -262,10 +271,12 @@ export async function evaluateSelectionValue(
     3,
     queryVec,
     skipSources,
+    undefined,
+    opts.recovery,
   );
 
   // Historical items older than READING_DAYS still check selected cards around their own timeline date.
-  if (refs.length === 0 && opts.historical) {
+  if (refs.length === 0 && opts.historical && !opts.recovery) {
     const around = await recallCards(
       reader.articleId,
       reader.text,
@@ -320,11 +331,13 @@ export async function evaluateSelectionValue(
     sourceText,
   }));
 
+  await verifyRecoveryBeforeModel(opts.recovery);
   const res = await chatJson({
     ...(await modelRoute("group")),
     purpose: "selection_value",
     subject: `article:${reader.articleId}`,
     attemptTag: reader.articleId,
+    recovery: opts.recovery?.job,
     promptVersion: SELECTION_VALUE_PROMPT_VERSION,
     system: SELECTION_VALUE_SYSTEM,
     user: selectionValueUser(

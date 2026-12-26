@@ -8,6 +8,7 @@
 //    costs at most one repeat; after that it waits for the admin. A primary handed to a backup stays
 //    unknown for billing and is not automatically released or sent again.
 import { newContentSince } from "../operations/new-content.ts";
+import { parseRecoveryJob, recoveryGroup, RecoveryGroupRejected, type RecoveryGroupJob } from "../operations/recovery-group.ts";
 import { once } from "node:events";
 import { setTimeout as sleep } from "node:timers/promises";
 import { inBatches, sql, type Db } from "../db.ts";
@@ -207,6 +208,7 @@ export interface CallOutcome {
 }
 
 export interface ReceiptRequest {
+  recovery?: RecoveryGroupJob;
   service: string;
   model?: string | null;
   purpose: string;
@@ -260,6 +262,48 @@ interface ReceiptRow {
   response: unknown;
   created_at: Date;
   updated_at: Date;
+}
+
+const GROUPING_PURPOSES = ["group_gray", "selection_value", "independent_echo"];
+
+/** Check all grouping purposes for this input, including older logical keys and subjects with suffixes. */
+export async function checkRecoveryReceipts(db: Db, job: RecoveryGroupJob) {
+  const subject = `article:${job.articleId}`;
+  const [conflict] = await db`
+    SELECT FROM receipts WHERE purpose = ANY(${GROUPING_PURPOSES}::text[])
+      AND (receipts.subject = ${subject} OR starts_with(receipts.subject, ${subject + ":"}))
+      AND (created_at >= ${recoveryGroup!.startedAt}::timestamptz
+        AND request->'recovery' = ${db.json(job)} AND status IN ('received', 'completed')) IS NOT TRUE
+    LIMIT 1`;
+  if (conflict) throw new RecoveryGroupRejected("prior or unsettled grouping receipt");
+}
+
+async function admitRecoveryRequest(tx: Db, req: ReceiptRequest, key: string) {
+  const job = parseRecoveryJob(req.recovery);
+  const batch = recoveryGroup!;
+  const subject = `article:${job.articleId}`;
+  if (!GROUPING_PURPOSES.includes(req.purpose) || req.fallbackFor
+    || !(req.subject === subject || req.subject?.startsWith(subject + ":"))) {
+    throw new RecoveryGroupRejected("unexpected grouping request");
+  }
+  await tx`SELECT pg_advisory_xact_lock(hashtext(${batch.key}))`;
+  await checkRecoveryReceipts(tx, job);
+  const [conflict] = await tx`
+    SELECT FROM receipts WHERE
+      (logical_key = ${key} AND (request->'recovery' = ${tx.json(job)}
+        AND created_at >= ${batch.startedAt}::timestamptz AND subject = ${req.subject}) IS NOT TRUE)
+      OR (subject = ${req.subject} AND purpose = ${req.purpose} AND logical_key <> ${key})
+    LIMIT 1`;
+  if (conflict) throw new RecoveryGroupRejected("grouping request key conflict");
+}
+
+async function recoveryRequestBudget(tx: Db, service: string) {
+  const batch = recoveryGroup!;
+  const [allowed] = await tx`
+    SELECT FROM budgets WHERE service = ${service}
+      AND (SELECT count(*) FROM receipt_attempts a JOIN receipts r ON r.id = a.receipt_id
+        WHERE r.request->'recovery'->>'batch' = ${batch.batch}) < ${batch.maxModelCalls}`;
+  if (!allowed) throw new RecoveryGroupRejected("grouping call budget unavailable");
 }
 
 /** How long a provider's access/billing refusal stops new calls to it. */
@@ -365,7 +409,7 @@ async function paidAttempt(
 ): Promise<ReceiptResult> {
   const logicalKey = logicalKeyFor(req);
 
-  const [saved] = await sql<Pick<ReceiptRow, "id" | "response">[]>`SELECT id, response FROM receipts
+  const [saved] = req.recovery ? [] : await sql<Pick<ReceiptRow, "id" | "response">[]>`SELECT id, response FROM receipts
     WHERE logical_key = ${logicalKey} AND status IN ('received', 'completed')`;
   if (saved) {
     const payload = saved.response;
@@ -379,6 +423,7 @@ async function paidAttempt(
   }
 
   const claimed = await sql.begin(async (tx) => {
+    if (req.recovery) await admitRecoveryRequest(tx, req, logicalKey);
     if (newContentSince && req.subject) {
       await tx`SELECT pg_advisory_xact_lock(hashtext(${`recovery:${req.purpose}:${req.subject}`}))`;
       const [possibleDuplicate] = await tx<ReceiptRow[]>`
@@ -419,12 +464,13 @@ async function paidAttempt(
       req.deadline?.throwIfAborted(); // rolls back the reservation if admission outlasted the wait
       return { kind: "call" as const, id: existing.id, attemptId, hasStopRow };
     }
+    if (req.recovery) await recoveryRequestBudget(tx, req.service);
     const hasStopRow = await checkBudget(tx, req.service, req.model);
     await beforeRequest?.(tx);
     const [row] = await tx<{ id: number }[]>`
       INSERT INTO receipts (logical_key, service, model, purpose, subject, status, request, attempts)
       VALUES (${logicalKey}, ${req.service}, ${req.model ?? null}, ${req.purpose}, ${req.subject ?? null}, 'pending',
-              ${tx.json((req.requestSummary ?? {}) as never)}, 1)
+              ${tx.json({ ...req.requestSummary, ...(req.recovery ? { recovery: req.recovery } : {}) } as never)}, 1)
       RETURNING id`;
     if (req.fallbackFor) {
       await tx`UPDATE receipts SET request = request || ${tx.json({ fallbackReceiptId: row!.id })}

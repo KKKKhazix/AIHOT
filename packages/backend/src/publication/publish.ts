@@ -13,7 +13,7 @@ import { pickRepresentative, REPRESENTATIVE_COLUMNS, type RepresentativeIdentity
 import { enqueue, QUEUES } from "../jobs/queue.ts";
 import { shutdownSignal } from "../lib/shutdown.ts";
 import { emit } from "../modules.ts";
-import { type ArticleMediaFields, extractArticleRawMediaUrls, mediaShownBy, recordShownMedia, stopShowingMedia } from "../media/revocations.ts";
+import { type ArticleMediaFields, extractArticleRawMediaUrls, mediaShownBy, recordShownMedia, recoveryMediaUnchanged, stopShowingMedia } from "../media/revocations.ts";
 import { isStrippedImage, normalizeStrippedImages } from "../media/imgproxy.ts";
 import { hasPicture } from "../content/cover.ts";
 import {
@@ -21,6 +21,8 @@ import {
 } from "./rules.ts";
 import { showsPost } from "./items.ts";
 import { foldableSelectionCondition, latestCompositeCondition, ownFactEvidenceCondition } from "./scope.ts";
+import { cleanRecoveryProjection, lockRecoveryGraph, type RecoveryGraph } from "../events/recovery.ts";
+import { recoveryGroup, RecoveryGroupRejected } from "../operations/recovery-group.ts";
 import { matchTopicSlugs } from "./topics.ts";
 
 interface ArticleRow {
@@ -102,6 +104,7 @@ interface PublicationRow {
 
 export interface PublishOptions {
   now?: Date;
+  recovery?: RecoveryGraph;
   /** Historical import: the item was already public, so it is released at its discovery time. */
   releasedAt?: Date | null;
 }
@@ -164,7 +167,12 @@ export async function refreshShownMedia(db: Db, articleId: string): Promise<void
     SELECT s.participation_mode, p.visibility, p.suppress_original, p.body_mode, p.channel, p.stripped_images
     FROM publications p JOIN sources s ON s.id = p.source_id WHERE p.article_id = ${articleId} FOR UPDATE OF p`;
   if (!state) return;
-  await recordShownMedia(db, articleId, showsMedia(state) ? shownMediaUrls(state, await articleMedia(db, articleId)) : []);
+  const shown = showsMedia(state) ? shownMediaUrls(state, await articleMedia(db, articleId)) : [];
+  if (recoveryGroup) {
+    if (!(await recoveryMediaUnchanged(db, articleId, shown, false))) throw new RecoveryGroupRejected("media display or revocation conflict");
+    return;
+  }
+  await recordShownMedia(db, articleId, shown);
 }
 
 async function articleMedia(tx: Db, articleId: string): Promise<ArticleMediaFields & { translations: Array<string | null> }> {
@@ -199,7 +207,7 @@ async function appendLedger(tx: Tx, articleId: string, op: "upsert" | "remove", 
  * its own seat, as does each selected article from an independent source. Returns the ledger change
  * of `self` when this settling made one. Fact membership is unaffected.
  */
-async function settleSeats(tx: Tx, factId: number | null, self: string | null, now: Date): Promise<"upsert" | "remove" | null> {
+async function settleSeats(tx: Tx, factId: number | null, self: string | null, now: Date, recovery?: RecoveryGraph): Promise<"upsert" | "remove" | null> {
   if (factId === null) {
     if (self) await tx`UPDATE publications SET seat = true, updated_at = now() WHERE article_id = ${self} AND NOT seat`;
     return null;
@@ -208,6 +216,9 @@ async function settleSeats(tx: Tx, factId: number | null, self: string | null, n
     SELECT p.article_id, p.source_id, p.body_mode, p.score, p.timeline_at, p.seat, ${REPRESENTATIVE_COLUMNS},
       (p.selected AND p.visibility = 'public' AND ${ownFactEvidenceCondition()}) AS holds
     FROM publications p JOIN sources s ON s.id = p.source_id JOIN facts f ON f.id = p.fact_id WHERE p.fact_id = ${factId}`;
+  if (recovery && members.some((member) => !recovery.articleIds.includes(member.article_id))) {
+    throw new RecoveryGroupRejected("unowned seat");
+  }
   const candidates = members.filter((m) => m.holds && !isIndependentSelectedSource(m.source_id)).map((m) => ({ ...m, score: m.score === null ? null : Number(m.score) }));
   const rep = candidates.length ? pickRepresentative(candidates) : null;
   let own: "upsert" | "remove" | null = null;
@@ -215,14 +226,14 @@ async function settleSeats(tx: Tx, factId: number | null, self: string | null, n
     const seat = !m.holds || isIndependentSelectedSource(m.source_id) || m.article_id === rep?.article_id;
     if (seat === m.seat) continue;
     await tx`UPDATE publications SET seat = ${seat}, updated_at = now() WHERE article_id = ${m.article_id}`;
-    const change = await syncLedger(tx, m.article_id, now);
+    const change = await syncLedger(tx, m.article_id, now, recovery);
     if (m.article_id === self) own = change;
   }
   return own;
 }
 
 /** Brings one article's place in the selected sync ledger in line with its publication. */
-async function syncLedger(tx: Tx, articleId: string, now: Date): Promise<"upsert" | "remove" | null> {
+async function syncLedger(tx: Tx, articleId: string, now: Date, recovery?: RecoveryGraph): Promise<"upsert" | "remove" | null> {
   const [p] = await tx<(ApiItemRow & { visibility: string; suppress_original: boolean })[]>`
     SELECT ${API_ITEM_COLUMNS}, p.visibility, p.suppress_original ${API_ITEM_FROM} WHERE p.article_id = ${articleId}`;
   if (!p) return null;
@@ -232,7 +243,7 @@ async function syncLedger(tx: Tx, articleId: string, now: Date): Promise<"upsert
     const payloadHash = sha256(stableJson(payload));
     if (state?.in_set && state.payload_hash === payloadHash) return null;
     const seq = await appendLedger(tx, articleId, "upsert", payload, now);
-    if (p.suppress_original) {
+    if (p.suppress_original && !recovery) {
       await tx`UPDATE selected_ledger SET payload = ${tx.json(payload as never)} WHERE article_id = ${articleId} AND op = 'upsert' AND seq < ${seq}`;
     }
     await tx`INSERT INTO selected_state (article_id, in_set, payload_hash, last_seq) VALUES (${articleId}, true, ${payloadHash}, ${seq})
@@ -263,7 +274,8 @@ export async function republishTx(tx: Tx, articleId: string, options: PublishOpt
       || result.ledger !== null
       || previousEligible
       || previousVisibility !== result.visibility;
-    if (affectsPublic) {
+    if (affectsPublic && recoveryGroup) await notifyPublicCache(`content-wide:${articleId}`, tx);
+    if (affectsPublic && !recoveryGroup) {
       await emit("articleChanged", {
         id: articleId, reason: "republication", kind: result.changeKind, reduced: result.reduced,
         previousStoryIds: previousStoryId === null ? [] : [previousStoryId],
@@ -290,6 +302,16 @@ async function writePublication(tx: Tx, articleId: string, options: PublishOptio
   previousEligible: boolean;
   previousVisibility: string | null;
 } | null> {
+  const scope = options.recovery;
+  if (recoveryGroup) {
+    if (options.releasedAt || options.now) throw new RecoveryGroupRejected("publication timestamp override");
+    if (!scope) {
+      await lockRecoveryGraph(tx);
+      if (!(await cleanRecoveryProjection(tx, articleId))) throw new RecoveryGroupRejected("unowned initial projection");
+    } else if (!scope.articleIds.includes(articleId)) {
+      throw new RecoveryGroupRejected("unowned publication");
+    }
+  }
   const [article] = await tx<ArticleRow[]>`
     SELECT id, revision, source_id, url, title, language, published_at, discovered_at, timeline_at, backfill, body_status,
            body_text, x_post, x_article, grouped_at, grouping_status, selection_adds_value
@@ -317,6 +339,12 @@ async function writePublication(tx: Tx, articleId: string, options: PublishOptio
     LEFT JOIN stories s ON s.id = f.story_id
     WHERE fa.article_id = ${articleId} AND NOT ${latestCompositeCondition(sql`${articleId}`)} AND fa.role IN ('primary', 'report') AND (s.id IS NULL OR s.merged_into IS NULL)
     ORDER BY (fa.role = 'primary') DESC, fa.created_at LIMIT 1`;
+  if (scope && (!previous || !membership || !scope.factIds.includes(membership.fact_id)
+    || membership.story_id === null || !scope.storyIds.includes(membership.story_id)
+    || (previous.fact_id !== null && previous.fact_id !== membership.fact_id)
+    || (previous.story_id !== null && previous.story_id !== membership.story_id))) {
+    throw new RecoveryGroupRejected("unowned publication membership");
+  }
   // The seats of this article's facts (before and after) are settled in this transaction: take the
   // facts' locks first, in a fixed order, so two reports of one fact never settle it at once.
   const seatFacts = [...new Set([previous?.fact_id, membership?.fact_id].filter((x): x is number => typeof x === "number"))].sort((a, b) => a - b);
@@ -517,21 +545,25 @@ async function writePublication(tx: Tx, articleId: string, options: PublishOptio
 
   // Content-group push: once, for an item that arrives live and becomes selected (never for imports,
   // backfill or stale-on-discovery material).
-  if (selected && !previous?.selected && !options.releasedAt && !article.backfill && visibility === "public") {
+  if (!recoveryGroup && selected && !previous?.selected && !options.releasedAt && !article.backfill && visibility === "public") {
     await enqueue(QUEUES.notifySelected, { articleId }, { singletonKey: `selected:${articleId}`, startAfter: new Date(now.getTime() + 5_000) }, tx);
     // Prepare its images alongside the newly confirmed selection.
     if (!suppressOriginal) await enqueue(QUEUES.prepareMedia, { articleId }, { singletonKey: `media:${articleId}` }, tx);
   }
 
   // Seats of the fact this article reports (and of the one it left), then its place in the sync ledger.
-  let ledger = await settleSeats(tx, membership?.fact_id ?? null, articleId, now);
+  let ledger = await settleSeats(tx, membership?.fact_id ?? null, articleId, now, scope);
   if (previous?.fact_id && previous.fact_id !== membership?.fact_id) await settleSeats(tx, previous.fact_id, null, now);
-  ledger = (await syncLedger(tx, articleId, now)) ?? ledger;
+  ledger = (await syncLedger(tx, articleId, now, scope)) ?? ledger;
 
   // Origin-side media revocation follows what public pages show: a 30-day signed /api/img-proxy URL stops
   // answering at origin once no public article shows its image, and answers again when one does.
   const shownState = { participation_mode: source.participation_mode, visibility, suppress_original: suppressOriginal, body_mode: bodyMode, channel, stripped_images: strippedImages };
-  await recordShownMedia(tx, articleId, showsMedia(shownState) ? shownMediaUrls(shownState, await articleMedia(tx, articleId)) : [], now.getTime());
+  const shown = showsMedia(shownState) ? shownMediaUrls(shownState, await articleMedia(tx, articleId)) : [];
+  if (recoveryGroup && !(await recoveryMediaUnchanged(tx, articleId, shown, !previous))) {
+    throw new RecoveryGroupRejected("media display or revocation conflict");
+  }
+  if (!scope) await recordShownMedia(tx, articleId, shown, now.getTime());
 
   // Selective stripping (an unverified image) purges this article's pages and feeds at once.
   const prevStrippedSet = new Set(previous?.stripped_images ?? []);

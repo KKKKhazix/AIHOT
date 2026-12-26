@@ -12,6 +12,8 @@ import { editorialPolicy, emit } from "../modules.ts";
 import { presentationAddsMaterial, rebaseTranslation } from "./presentation.ts";
 import { xArticleBody } from "./posts.ts";
 import { newContentSince, withinNewContentWindow, OutsideNewContentWindow } from "../operations/new-content.ts";
+import { recoveryGroup, RecoveryGroupRejected } from "../operations/recovery-group.ts";
+import { cleanRecoveryProjection } from "../events/recovery.ts";
 
 export interface MediaItem {
   kind: "image" | "video";
@@ -453,6 +455,7 @@ export async function updatePresentation(
     && stableJson(xPost) === stableJson(a.x_post)
   ) return false;
 
+  if (recoveryGroup && !(await cleanRecoveryProjection(db, articleId))) throw new RecoveryGroupRejected("material presentation is outside the batch write boundary");
   if (
     editorialPolicy().reviewAnalysis
     && a.participation_mode === "editorial"
@@ -512,6 +515,7 @@ export async function updatePresentation(
  * grouping, the "adds value" check). The caller holds the row lock and has found the content changed.
  */
 export async function reviseMaterial(db: Db, articleId: string, revision: { set: ReturnType<typeof sql>; hash: string; title: string; bodyText: string | null }): Promise<void> {
+  if (recoveryGroup && !(await cleanRecoveryProjection(db, articleId))) throw new RecoveryGroupRejected("material revision is outside the batch write boundary");
   const [pub] = await db<{ participation_mode: string; visibility: string; eligible: boolean }[]>`
     SELECT s.participation_mode, p.visibility, p.eligible
     FROM publications p JOIN sources s ON s.id = p.source_id

@@ -5,6 +5,7 @@ import {
   averageInt8Vectors, decodeInt8Vector, dotInt8, encodeInt8Vector, type Int8Vector,
 } from "@aihot/contracts/grouping";
 import { sql } from "../db.ts";
+import type { RecoveryRead } from "./recovery.ts";
 import { quotedTweetId } from "../content/posts.ts";
 import { sha256 } from "../lib/ids.ts";
 import { EMBEDDING_DIMS, EMBEDDING_MODEL, embeddingsAvailable, ensureInt8Embeddings } from "../providers/embeddings.ts";
@@ -137,6 +138,30 @@ interface IndexDbRow {
 }
 
 export class ActiveEditorialIndex {
+  /** One read-only batch snapshot. Its caller never starts the live index's hydration or delta sync. */
+  static async forRecovery({ db, graph }: RecoveryRead): Promise<ActiveEditorialIndex> {
+    const index = new ActiveEditorialIndex();
+    if (!graph.articleIds.length) return index;
+    const cutoff = new Date(Date.now() - INDEX_WINDOW_DAYS * 86_400_000);
+    const rows = await db<(IndexDbRow & SelectedDbRow)[]>`
+      SELECT a.id AS article_id, p.fact_id, p.story_id, f.title AS fact_title, a.title AS orig_title,
+        a.title, p.title AS title_zh, p.summary AS summary_zh, a.url, a.source_id, (s.tier = 'T1') AS first_party,
+        a.published_at, a.discovered_at, a.publication_time, a.x_post,
+        an.output->>'scope' AS scope, an.subjects, an.output->'fact' AS fact_frame,
+        p.selected, p.visible_after, p.updated_at,
+        NULL AS text_hash, NULL AS vec_i8, NULL AS legacy_vec
+      FROM articles a JOIN publications p ON p.article_id = a.id JOIN sources s ON s.id = a.source_id
+      JOIN analyses an ON an.id = p.analysis_id JOIN facts f ON f.id = p.fact_id
+      WHERE a.id = ANY(${graph.articleIds}::text[]) AND f.id = ANY(${graph.factIds}::bigint[])
+        AND GREATEST(a.discovered_at, a.created_at) > ${cutoff}
+      ORDER BY p.fact_id, a.id`;
+    for (const row of rows) {
+      index.ingestDbRow(row, false);
+      if (row.selected) index.ingestSelectedRow({ ...row, title: row.title_zh ?? row.title, summary: row.summary_zh }, +cutoff, false);
+    }
+    return index;
+  }
+
   private readonly facts = new Map<number, IndexedFact>();
   private readonly factSources = new Map<number, Set<string>>();
   private readonly factMembers = new Map<number, Set<string>>();

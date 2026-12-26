@@ -101,6 +101,27 @@ try { console.log(await auditHistory("notify-target:feishu-reports")); } finally
 
 如果停机后需要先恢复新内容处理，可以按[新内容隔离恢复](2026-12-23-windows-reinstall-restore.md)配置 `AIHOT_NEW_CONTENT_SINCE`。它默认关闭，无需迁移数据库。正常启动前应核对待处理队列和未决付费回执，退出隔离模式后常规补跑会恢复。
 
+#### 按批次试验恢复站内精选
+
+基础隔离模式可继续只采集、分析和发布全部动态。另经批准时，给恢复 worker 设置 `AIHOT_RECOVERY_GROUP_ENABLED=true` 和 `AIHOT_RECOVERY_GROUP_MANIFEST`（只读挂载的 JSON 文件路径）。worker 仍须配置与清单一致的 `AIHOT_NEW_CONTENT_SINCE`。以下为虚构示例。
+
+```json
+{
+  "since": "2026-01-01T00:00:00.000Z",
+  "startedAt": "2026-01-02T00:00:00.000Z",
+  "batch": "editorial-sample",
+  "highWater": { "stories": 123, "facts": 456, "decisions": 789 },
+  "articles": [{ "articleId": "example-article", "revision": 1, "analysisId": 12 }],
+  "maxModelCalls": 0
+}
+```
+
+1. 停旧 worker 并排空在途请求，隔离其他图写入入口。用同一次只读数据库快照记录 `startedAt`（数据库时间）及三个旧 ID 上限（空表为 0），逐条核对新闻原发时间、发现时间、文章版本和最近一次通过的分析。每批至多 100 篇。重启沿用同一份清单。现有稿件若需要纳入试验，须单独批准并定向提交该精确版本的分析作业。
+2. 用不带服务端模块的单个恢复 worker。关掉飞书、钉钉、IndexNow 和百度推送。新队列为 `events.group.recovery.<batch>`，并发为 1，自动重试为 0。首次启动核对上限和队列名，既有共享队列发现早于批次或来源无法识别的恢复优先级任务时拒绝启动。先核对来源和状态再决定后续处理。
+3. 已获批的编辑稿仍先发全部动态，归组作业与发布同事务提交。归组只读本批已提交、整组通过验证的图，使用文本召回。模型调用受清单的次数上限与已有服务预算约束。实际费用与路由须另行批准，离线验证使用本地假服务。旧键、旧账单或不明结果会暂扣，需核对后处理。
+4. 日报只读取界点之后且通过边界验证的候选、参与证据和已验证的本批日报记忆，保留实际可见时间和 24 小时回看规则。已有刊期原样保留，缺刊由原调度窗口决定，已判断但没有条目可出空刊。批次期间暂停周报、月报与站外投递。
+5. 若发现旧数据变化、作业暂扣或资格漂移，停 worker 核对。短事务内的图完整性复查会在其他写入者占用相关表时失败并保留作业结果。回退时保留 `AIHOT_NEW_CONTENT_SINCE`，关掉接回开关并重启。已写入的批次归属、精选、刊期、付费回执和队列保留供核对。
+
 **2026 年 10 月 31 日的引擎同步**有三个数据库迁移（`0090`–`0092`），照下面的命令更新时 setup 会跑它们：信源多一列可选的类别 `selection_class`，反馈多了 `kind`（类型）和 `idea`（归入的建议）两列，都可以为空，旧数据不用改。没有必填的新环境变量。要注意的变化：
 
 - **`industry/selection.ts` 多了 `classes` 和 `browseFloor`**，见 [精选与校准](selection.md#门槛industryselectionts)；自己改过这个文件的，合并时补上这两项，不补通不过类型检查。

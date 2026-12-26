@@ -247,6 +247,17 @@ export async function recordShownMedia(db: Db, articleId: string, shown: string[
   }
 }
 
+/** Compare against the initial display without reinstating a hash revoked by another publication. */
+export async function recoveryMediaUnchanged(db: Db, articleId: string, shown: string[], initial: boolean): Promise<boolean> {
+  const hashes = revocable(shown).map(mediaUrlHash);
+  const [row] = await db<{ safe: boolean }[]>`
+    SELECT NOT EXISTS (SELECT FROM media_revocations WHERE url_hash = ANY(${hashes}::text[]))
+      AND NOT EXISTS (SELECT FROM media_displays WHERE article_id = ${articleId} AND NOT (url_hash = ANY(${hashes}::text[])))
+      AND (${initial} OR (SELECT count(*) FROM media_displays WHERE article_id = ${articleId}) = ${hashes.length})
+    AS safe`;
+  return row?.safe === true;
+}
+
 /** Removes expired revocation markers once their signed proxy URLs can no longer verify. */
 export async function pruneExpiredMediaRevocations(now: Date): Promise<number> {
   const res = await sql`DELETE FROM media_revocations WHERE expires_at < ${now}`;

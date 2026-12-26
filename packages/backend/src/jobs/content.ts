@@ -6,6 +6,7 @@
 // nothing to judge on end in "failed", which the admin re-queues in bulk.
 import type { PgBoss } from "pg-boss";
 import { newContentSince, withinNewContentWindow } from "../operations/new-content.ts";
+import { approvedRecoveryJob, recoveryGroup, RecoveryGroupRejected, type RecoveryGroupJob } from "../operations/recovery-group.ts";
 import { ENGLISH } from "@aihot/contracts/english";
 import { sql, type Db } from "../db.ts";
 import { extractArticleBody, pageFetchable } from "../content/extract.ts";
@@ -13,7 +14,8 @@ import { analyzeArticle } from "../editorial/analyze.ts";
 import { translateEnglishDemand } from "../editorial/english.ts";
 import { ANALYSIS_PURPOSES } from "../editorial/models.ts";
 import { isHistorical, NOTHING_TO_JUDGE } from "../content/materials.ts";
-import { publishArticle } from "../publication/publish.ts";
+import { publishArticle, republishTx } from "../publication/publish.ts";
+import { recoveryInput } from "../events/recovery.ts";
 import { BudgetExceededError, failedReceiptId, failureKind } from "../providers/receipts.ts";
 import { editorialPolicy } from "../modules.ts";
 import { readsWholePost, sourceFetchesBody } from "../sources/uses.ts";
@@ -147,10 +149,37 @@ export async function processArticle(articleId: string, opts: { attemptTag?: str
   const row = await processingInput(articleId);
   if (!row) return { state: "missing" };
   if (!withinNewContentWindow(row.published_at, row.discovered_at) || (newContentSince && opts.attemptTag)) return { state: "outside-new-content-window" };
+  // A deliberate application of the approved version can use its existing analysis. The
+  // normal sweep still selects only unprocessed material; this path never scans a backlog.
+  const approved = approvedRecoveryJob(articleId);
+  if (approved && approved.revision === row.revision) {
+    const [settled] = await sql`
+      SELECT FROM articles a JOIN LATERAL (
+        SELECT id, input_revision, relevance FROM analyses x WHERE x.article_id = a.id
+        ORDER BY input_revision DESC, id DESC LIMIT 1
+      ) an ON true WHERE a.id = ${articleId} AND a.processing_state = 'analyzed'
+        AND a.revision = ${approved.revision} AND an.input_revision = a.revision AND an.id = ${approved.analysisId} AND an.relevance = 'pass'`;
+    if (settled) return publishForRecovery(articleId, approved);
+  }
   try {
     return await processRevision(articleId, row, opts);
   } catch (error) {
     return afterFailure(articleId, row.revision, error);
+  }
+}
+
+async function publishForRecovery(articleId: string, approved: RecoveryGroupJob | null): Promise<{ state: string }> {
+  try {
+    return await sql.begin(async (tx) => {
+      await republishTx(tx, articleId);
+      if (approved && await recoveryInput(tx, approved)) await enqueue(recoveryGroup!.queue, approved, {}, tx);
+      return { state: "pass" };
+    });
+  } catch (error) {
+    // Analysis is already settled. Surface the publication/enqueue failure without purchasing it again.
+    if (error instanceof RecoveryGroupRejected) return { state: "recovery-held" };
+    console.error(JSON.stringify({ level: "error", msg: "Recovery publication transaction failed" }));
+    return { state: "recovery-publication-failed" };
   }
 }
 
@@ -178,6 +207,10 @@ async function processRevision(articleId: string, row: NonNullable<Awaited<Retur
       const [existingPub] = await sql`SELECT 1 FROM publications WHERE article_id = ${articleId}`;
       if (existingPub || result.output.withdrawn) await publishArticle(articleId);
       await enqueue(QUEUES.group, { articleId }, { singletonKey: articleId, priority: articlePriority({ signal: false, historical: row.historical }) });
+    } else if (recoveryGroup && willGroup) {
+      const approved = approvedRecoveryJob(articleId);
+      const published = await publishForRecovery(articleId, approved?.analysisId === result.analysisId ? approved : null);
+      if (published.state !== "pass") return published;
     } else {
       await publishArticle(articleId);
     }
@@ -186,6 +219,7 @@ async function processRevision(articleId: string, row: NonNullable<Awaited<Retur
     return { state: result.output.relevance };
   } catch (error) {
     if (shutdownSignal.signal.aborted) throw error;
+    if (error instanceof RecoveryGroupRejected) return { state: "recovery-held" };
     if (failureKind(error) === "unknown") {
       // The provider may have billed this request: stop; ops.recover releases it once and requeues the article.
       await sql`UPDATE articles SET processing_state = 'failed', processing_error = ${`receipt ${failedReceiptId(error)} outcome unknown`}

@@ -115,9 +115,10 @@ export async function recordDecision(
   candidates: DecisionCandidate[],
   receiptId: number | null,
 ) {
-  await db`
+  const [row] = await db<{ id: number }[]>`
     INSERT INTO grouping_decisions (article_id, fact_id, story_id, verdict, candidates, receipt_id)
-    VALUES (${articleId}, ${factId}, ${storyId}, ${verdict}, ${db.json(candidates as never)}, ${receiptId})`;
+    VALUES (${articleId}, ${factId}, ${storyId}, ${verdict}, ${db.json(candidates as never)}, ${receiptId}) RETURNING id`;
+  return row!.id;
 }
 
 /** A manual membership, or "keep standalone": either wins over any model decision. */

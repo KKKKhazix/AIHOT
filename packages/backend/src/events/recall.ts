@@ -4,12 +4,13 @@
 import { dotInt8, type Int8Vector } from "@aihot/contracts/grouping";
 import { beijingDate } from "@aihot/contracts/time";
 import { quotedTweetId } from "../content/posts.ts";
-import { sql } from "../db.ts";
+import { sql, type Db } from "../db.ts";
 import { embeddingsAvailable, ensureInt8Embeddings } from "../providers/embeddings.ts";
 import { pickRepresentative, REPRESENTATIVE_COLUMNS, type RepresentativeIdentity, type RepresentativeRow } from "../publication/representative.ts";
 import { groupingEvidenceCondition, latestCompositeCondition, ownFactEvidenceCondition, seatedCondition, selectedCondition } from "../publication/scope.ts";
 import { GROUP_BODY_CHARS, lexicalSimilarity, reportText, type CandidateView, type ReadingContext, type ReportView } from "./relate.ts";
-import { activeEditorialIndex, type SelectedBackgroundEntry } from "./index.ts";
+import { activeEditorialIndex, type ActiveEditorialIndex, type SelectedBackgroundEntry } from "./index.ts";
+import { recoveryCandidates, type RecoveryRead } from "./recovery.ts";
 import { isRollingUrl } from "./signature.ts";
 
 /** Active editorial recall window (extended from 14d to 60d to eliminate the 14d cliff). */
@@ -35,20 +36,20 @@ export interface Recalled {
 }
 
 /** Legacy SQL helper kept for candidateViews and backward compatibility. */
-export const rootFactOf = (story: ReturnType<typeof sql> | number) => sql`(
+export const rootFactOf = (story: ReturnType<typeof sql> | number, recovery?: RecoveryRead) => sql`(
   SELECT y.id FROM facts y
   JOIN fact_articles z ON z.fact_id = y.id AND z.role IN ('primary', 'report') AND ${groupingEvidenceCondition(sql`z.article_id`)}
   JOIN publications q ON q.article_id = z.article_id
-  WHERE y.story_id = ${story}
+  WHERE y.story_id = ${story} ${recoveryCandidates(recovery, sql`z.article_id`, sql`y.id`)}
   ORDER BY coalesce(q.published_at, q.discovered_at), y.id
   LIMIT 1)`;
 
 /** Legacy SQL helper kept for candidateViews and backward compatibility. */
-export const mainFactOf = (story: ReturnType<typeof sql> | number) => sql`(
+export const mainFactOf = (story: ReturnType<typeof sql> | number, recovery?: RecoveryRead) => sql`(
   SELECT y.id FROM facts y
   JOIN fact_articles z ON z.fact_id = y.id AND z.role IN ('primary', 'report') AND ${groupingEvidenceCondition(sql`z.article_id`)}
   JOIN publications q ON q.article_id = z.article_id
-  WHERE y.story_id = ${story}
+  WHERE y.story_id = ${story} ${recoveryCandidates(recovery, sql`z.article_id`, sql`y.id`)}
   GROUP BY y.id
   ORDER BY count(DISTINCT q.source_id) DESC, min(coalesce(q.published_at, q.discovered_at)), y.id
   LIMIT 1)`;
@@ -67,9 +68,9 @@ export function cosine32(a: Float32Array, b: Float32Array): number {
 
 const LEXICAL_MIN = 0.25;
 
-async function reportTexts(ids: string[]): Promise<Map<string, string>> {
+async function reportTexts(ids: string[], db: Db = sql): Promise<Map<string, string>> {
   if (ids.length === 0) return new Map();
-  const rows = await sql<{ id: string; orig_title: string; title: string; summary: string | null }[]>`
+  const rows = await db<{ id: string; orig_title: string; title: string; summary: string | null }[]>`
     SELECT a.id, a.title AS orig_title, coalesce(p.title, an.title_zh, a.title) AS title, coalesce(p.summary, an.summary_zh, '') AS summary
     FROM articles a
     LEFT JOIN publications p ON p.article_id = a.id
@@ -84,12 +85,13 @@ async function similarReports(
   pool: Array<{ article_id: string }>,
   minScore: number,
   queryVec?: Int8Vector | null,
+  recovery?: RecoveryRead,
 ): Promise<Map<string, number>> {
   const scores = new Map<string, number>();
   if (pool.length === 0) return scores;
   const ids = [...new Set(pool.map((r) => r.article_id))];
-  const texts = await reportTexts(ids);
-  if (!embeddingsAvailable()) {
+  const texts = await reportTexts(ids, recovery?.db);
+  if (recovery || !embeddingsAvailable()) {
     for (const [id, text] of texts) {
       const s = lexicalSimilarity(queryText, text);
       if (s >= LEXICAL_MIN) scores.set(id, s);
@@ -161,16 +163,20 @@ export async function recallSelectedBackground(
   queryVec?: Int8Vector | null,
   skipSources: string[] = [],
   now: Date = new Date(),
+  recovery?: RecoveryRead & { index: ActiveEditorialIndex },
 ): Promise<Array<ReadingContext & { score: number; factId: number | null }>> {
   const nowMs = now.getTime();
   const cutoffMs = nowMs - READING_DAYS * 86_400_000;
-  await activeEditorialIndex.ensureLoaded(now);
-  await activeEditorialIndex.syncSelectedDelta(now);
+  const index = recovery?.index ?? activeEditorialIndex;
+  if (!recovery) {
+    await index.ensureLoaded(now);
+    await index.syncSelectedDelta(now);
+  }
 
   const excludeSet = excludeFacts.length ? new Set(excludeFacts) : null;
   const skipSet = skipSources.length ? new Set(skipSources) : null;
   const candidates: SelectedBackgroundEntry[] = [];
-  for (const entry of activeEditorialIndex.getSelectedEntries()) {
+  for (const entry of index.getSelectedEntries()) {
     if (entry.articleId === queryId) continue;
     if (entry.discoveredAtMs <= cutoffMs) continue;
     if (entry.visibleAfterMs > nowMs) continue;
@@ -182,7 +188,7 @@ export async function recallSelectedBackground(
   if (candidates.length === 0) return [];
 
   const scores = new Map<string, number>();
-  if (!embeddingsAvailable()) {
+  if (recovery || !embeddingsAvailable()) {
     for (const c of candidates) {
       const s = lexicalSimilarity(queryText, c.text);
       if (s >= LEXICAL_MIN) scores.set(c.articleId, s);
@@ -226,7 +232,8 @@ export async function recallSelectedBackground(
     rankedIds.push(id);
   }
 
-  const hydrated = await sql<Array<ReadingHydratedRow & { is_released: boolean; visibility: string; selected: boolean; visible_after: Date | null; discovered_at: Date }>>`
+  const db = recovery?.db ?? sql;
+  const hydrated = await db<Array<ReadingHydratedRow & { is_released: boolean; visibility: string; selected: boolean; visible_after: Date | null; discovered_at: Date }>>`
     SELECT p.article_id, p.fact_id, (${selectedCondition(now)}) AS is_released,
       p.visibility, p.selected, p.visible_after, p.discovered_at,
       p.title, p.summary, s.name AS source, (s.tier = 'T1') AS "firstParty",
@@ -237,20 +244,20 @@ export async function recallSelectedBackground(
     JOIN sources s ON s.id = p.source_id
     LEFT JOIN analyses an ON an.id = p.analysis_id
     LEFT JOIN facts f ON f.id = p.fact_id
-    WHERE p.article_id = ANY(${rankedIds}::text[])`;
+    WHERE p.article_id = ANY(${rankedIds}::text[]) ${recoveryCandidates(recovery, sql`p.article_id`, sql`p.fact_id`)}`;
   const byId = new Map(hydrated.map((r) => [r.article_id, r]));
   const picked: Array<ReadingContext & { score: number; factId: number | null }> = [];
   const seenFacts = new Set<number>();
   for (const id of rankedIds) {
     const row = byId.get(id);
     if (!row || row.visibility !== "public" || !row.selected || row.discovered_at.getTime() <= cutoffMs) {
-      activeEditorialIndex.removeSelectedEntry(id, false);
+      index.removeSelectedEntry(id, false);
       continue;
     }
     if (!row.is_released) {
       // Unreleased or future-scheduled card: refresh its release timestamp in memory without evicting it,
       // so it becomes eligible automatically once `visible_after` arrives even if `updated_at` stays fixed.
-      const cached = activeEditorialIndex.getSelectedEntry(id);
+      const cached = index.getSelectedEntry(id);
       if (cached) cached.visibleAfterMs = row.visible_after ? row.visible_after.getTime() : Number.POSITIVE_INFINITY;
       continue;
     }
@@ -271,33 +278,36 @@ export async function recallSelectedBackground(
 }
 
 /** Hydrates candidate facts for gray-zone LLM judging or tests. */
-export async function candidateViews(recalled: Recalled[]): Promise<CandidateView[]> {
+export async function candidateViews(recalled: Recalled[], recovery?: RecoveryRead): Promise<CandidateView[]> {
   if (recalled.length === 0) return [];
+  const db = recovery?.db ?? sql;
   const ids = recalled.map((r) => r.factId);
   type SelectedRow = RepresentativeRow & RepresentativeIdentity & {
     fact_id: number; title: string; summary: string | null; source: string; first_party: boolean; at: Date | null; publicationTime: string | null;
   };
-  const [rows, selectedRows] = await Promise.all([sql<{
+  const [rows, selectedRows] = await Promise.all([db<{
     fact_id: number; story_id: number; fact_title: string; subject: string | null; action: string | null; object: string | null; occurred_at: Date | null; conditions: string | null;
     title: string; summary: string | null; source: string; first_party: boolean; at: Date | null; publicationTime: string | null; members: number; root_fact_id: number; main_fact_id: number;
   }[]>`
     SELECT DISTINCT ON (fa.fact_id) fa.fact_id, f.story_id, f.title AS fact_title, f.subject, f.action, f.object, f.occurred_at, f.conditions,
            p.title, p.summary, s.name AS source, (s.tier = 'T1') AS first_party, p.published_at AS at, a.publication_time AS "publicationTime",
-           (SELECT count(*) FROM fact_articles x WHERE x.fact_id = fa.fact_id AND x.role IN ('primary', 'report') AND ${groupingEvidenceCondition(sql`x.article_id`)}) AS members,
-           ${rootFactOf(sql`f.story_id`)} AS root_fact_id, ${mainFactOf(sql`f.story_id`)} AS main_fact_id
+           (SELECT count(*) FROM fact_articles x WHERE x.fact_id = fa.fact_id AND x.role IN ('primary', 'report') AND ${groupingEvidenceCondition(sql`x.article_id`)} ${recoveryCandidates(recovery, sql`x.article_id`, sql`x.fact_id`)}) AS members,
+           ${rootFactOf(sql`f.story_id`, recovery)} AS root_fact_id, ${mainFactOf(sql`f.story_id`, recovery)} AS main_fact_id
     FROM fact_articles fa
     JOIN facts f ON f.id = fa.fact_id
     JOIN publications p ON p.article_id = fa.article_id
     JOIN articles a ON a.id = p.article_id
     JOIN sources s ON s.id = p.source_id
     WHERE fa.fact_id = ANY(${ids}) AND fa.role IN ('primary', 'report') AND ${groupingEvidenceCondition(sql`fa.article_id`)}
+      ${recoveryCandidates(recovery, sql`fa.article_id`, sql`fa.fact_id`)}
     ORDER BY fa.fact_id, (fa.role = 'primary') DESC, p.timeline_at ASC`,
-    sql<SelectedRow[]>`
+    db<SelectedRow[]>`
       SELECT p.fact_id, p.article_id, p.title, p.summary, p.body_mode, p.score, p.timeline_at,
         s.name AS source, (s.tier = 'T1') AS first_party, p.published_at AS at, a.publication_time AS "publicationTime",
         ${REPRESENTATIVE_COLUMNS}
       FROM publications p JOIN articles a ON a.id = p.article_id JOIN sources s ON s.id = p.source_id JOIN facts f ON f.id = p.fact_id
-      WHERE p.fact_id = ANY(${ids}) AND ${selectedCondition(new Date())} AND ${ownFactEvidenceCondition()}`,
+      WHERE p.fact_id = ANY(${ids}) AND ${selectedCondition(new Date())} AND ${ownFactEvidenceCondition()}
+        ${recoveryCandidates(recovery, sql`p.article_id`, sql`p.fact_id`)}`,
   ]);
   const byFact = new Map(rows.map((r) => [Number(r.fact_id), r]));
   return recalled.flatMap((r) => {
@@ -334,9 +344,11 @@ const cardOf = (c: Omit<CardRow, "score">, score: number): CardRow =>
   ({ ...c, fact_id: c.fact_id === null ? null : Number(c.fact_id), story_id: c.story_id === null ? null : Number(c.story_id), score });
 
 /** Cards of the given sources inside one fact (used by independent_echo in selection-value.ts). */
-export async function factCards(queryId: string, factId: number, only: string[]): Promise<CardRow[]> {
-  const rows = await sql<Omit<CardRow, "score">[]>`
-    SELECT ${CARD_COLUMNS} WHERE ${seatedCondition(new Date())} AND p.article_id <> ${queryId} AND p.fact_id = ${factId} AND p.source_id = ANY(${only})`;
+export async function factCards(queryId: string, factId: number, only: string[], recovery?: RecoveryRead): Promise<CardRow[]> {
+  const db = recovery?.db ?? sql;
+  const rows = await db<Omit<CardRow, "score">[]>`
+    SELECT ${CARD_COLUMNS} WHERE ${seatedCondition(new Date())} AND p.article_id <> ${queryId} AND p.fact_id = ${factId} AND p.source_id = ANY(${only})
+      ${recoveryCandidates(recovery, sql`p.article_id`, sql`p.fact_id`)}`;
   return rows.map((c) => cardOf(c, 1));
 }
 
@@ -349,15 +361,18 @@ export async function recallCards(
   minScore: number,
   top: number,
   queryVec?: Int8Vector | null,
+  recovery?: RecoveryRead,
 ): Promise<CardRow[]> {
-  const pool = await sql<Omit<CardRow, "score">[]>`
+  const db = recovery?.db ?? sql;
+  const pool = await db<Omit<CardRow, "score">[]>`
     SELECT ${CARD_COLUMNS}
     WHERE ${seatedCondition(new Date())} AND p.article_id <> ${queryId}
       AND p.timeline_at BETWEEN ${new Date(at.getTime() - CARD_DAYS * 86_400_000)} AND ${new Date(at.getTime() + CARD_DAYS * 86_400_000)}
       AND (${ownFact}::bigint IS NULL OR p.fact_id IS DISTINCT FROM ${ownFact}::bigint)
+      ${recoveryCandidates(recovery, sql`p.article_id`, sql`p.fact_id`)}
       ${sources.skip?.length ? sql`AND NOT p.source_id = ANY(${sources.skip})` : sql``}
       ${sources.only ? sql`AND p.source_id = ANY(${sources.only})` : sql``}`;
-  const scores = await similarReports(queryId, queryText, pool, minScore, queryVec);
+  const scores = await similarReports(queryId, queryText, pool, minScore, queryVec, recovery);
   return pool.filter((c) => scores.has(c.article_id)).map((c) => cardOf(c, scores.get(c.article_id)!))
     .sort((x, y) => y.score - x.score).slice(0, top);
 }
@@ -366,22 +381,24 @@ export async function recallCards(
  * The live fact another report of the same non-rolling URL, or the X post this one replies to or
  * quotes, belongs to. Rolling changelog URLs (e.g. docs.deepseek.com/updates) are excluded from sameUrl.
  */
-export async function relatedPosts(a: { id: string; url: string; x_post: { replyTo?: string | null; quoted?: { tweetId?: string | null; url?: string } | null } | null }): Promise<{ sameUrl: PoolRow | null; referenced: PoolRow[] }> {
+export async function relatedPosts(a: { id: string; url: string; x_post: { replyTo?: string | null; quoted?: { tweetId?: string | null; url?: string } | null } | null }, recovery?: RecoveryRead): Promise<{ sameUrl: PoolRow | null; referenced: PoolRow[] }> {
+  const db = recovery?.db ?? sql;
+  const scope = recoveryCandidates(recovery, sql`fa.article_id`, sql`fa.fact_id`);
   const sameUrl = isRollingUrl(a.url)
     ? null
-    : (await sql<PoolRow[]>`
+    : (await db<PoolRow[]>`
         SELECT fa.article_id, fa.fact_id, f.story_id, f.title AS fact_title
         FROM articles b JOIN fact_articles fa ON fa.article_id = b.id AND fa.role IN ('primary', 'report')
         JOIN facts f ON f.id = fa.fact_id JOIN stories st ON st.id = f.story_id AND st.merged_into IS NULL
-        WHERE b.url = ${a.url} AND b.id <> ${a.id} AND ${groupingEvidenceCondition(sql`fa.article_id`)} ORDER BY fa.created_at LIMIT 1`)[0] ?? null;
+        WHERE b.url = ${a.url} AND b.id <> ${a.id} AND ${groupingEvidenceCondition(sql`fa.article_id`)} ${scope} ORDER BY fa.created_at LIMIT 1`)[0] ?? null;
   const quotedId = quotedTweetId(a.x_post);
   const ids = [a.x_post?.replyTo ?? null, quotedId].filter((x): x is string => !!x);
   const referenced = ids.length
-    ? await sql<PoolRow[]>`
+    ? await db<PoolRow[]>`
         SELECT fa.article_id, fa.fact_id, f.story_id, f.title AS fact_title
         FROM articles b JOIN fact_articles fa ON fa.article_id = b.id AND fa.role IN ('primary', 'report')
         JOIN facts f ON f.id = fa.fact_id JOIN stories st ON st.id = f.story_id AND st.merged_into IS NULL
-        WHERE b.identity_key = ANY(${ids.map((id) => `x:${id}`)}) AND b.id <> ${a.id} AND ${groupingEvidenceCondition(sql`fa.article_id`)}`
+        WHERE b.identity_key = ANY(${ids.map((id) => `x:${id}`)}) AND b.id <> ${a.id} AND ${groupingEvidenceCondition(sql`fa.article_id`)} ${scope}`
     : [];
   return { sameUrl, referenced };
 }

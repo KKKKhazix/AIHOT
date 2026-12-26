@@ -4,6 +4,7 @@
 // A module declares its own queues (modules.ts ModuleQueue), typed by the queue in the same way.
 import type { RematchTask } from "../events/signals.ts";
 import { newContentSince } from "../operations/new-content.ts";
+import { parseRecoveryJob, recoveryGroup, type RecoveryGroupJob, type RecoveryGroupQueue } from "../operations/recovery-group.ts";
 import { PgBoss, type SendOptions, type WorkOptions } from "pg-boss";
 import { config } from "../config.ts";
 import { sql, type Db } from "../db.ts";
@@ -19,6 +20,7 @@ let starting: Promise<PgBoss> | null = null;
 let supervising = false;
 
 export interface JobData {
+  [name: RecoveryGroupQueue]: RecoveryGroupJob;
   "content.analyze": { articleId: string; attemptTag?: string };
   "content.extract-body": { articleId: string };
   "content.english-demand": { kind: "item"; id: string } | { kind: "story"; storyId: number };
@@ -32,7 +34,7 @@ export interface JobData {
   "publication.republish-source": { sourceId: string };
   "media.prepare": { articleId: string } | { url: string; mode: string; format?: "avif" | "mp4" };
 }
-export type QueueName = keyof JobData;
+export type QueueName = Exclude<keyof JobData, RecoveryGroupQueue>;
 
 export const QUEUES = {
   analyze: "content.analyze",
@@ -79,6 +81,45 @@ export const MIN_QUEUE_DELETE_AFTER_SECONDS = 86_400;
 // Recovery jobs have their own priority band. Keep older rows in the original queue and out of fetches.
 const NEW_CONTENT_PRIORITY = 1_000_000;
 const newContentQueues = new Set<QueueName>([QUEUES.fetchSource, QUEUES.extractBody, QUEUES.analyze]);
+const recoveryQueueOptions: QueueOptions = { policy: "short", retryLimit: 0, expireInSeconds: 600 };
+
+function allowedQueue(name: string): boolean {
+  if (name.startsWith("events.group.recovery.")) return name === recoveryGroup?.queue;
+  return !newContentSince || newContentQueues.has(name as QueueName);
+}
+
+/** Bind the physical queue name and the persisted ownership records to one immutable manifest. */
+export async function registerRecoveryBatch(boss: PgBoss) {
+  if (!recoveryGroup) return;
+  const batch = recoveryGroup;
+  const existingQueue = await boss.getQueue(batch.queue);
+  await sql.begin(async (tx) => {
+    const [boundary] = await tx<{ valid: boolean }[]>`
+      SELECT ${batch.startedAt}::timestamptz <= now() AS valid`;
+    if (!boundary?.valid) throw new Error("Recovery batch start is in the future");
+    const [previous] = await tx<{ same: boolean }[]>`
+      SELECT value = ${tx.json(batch)} AS same FROM settings WHERE key = ${batch.key} FOR UPDATE`;
+    if (previous ? !previous.same : !!existingQueue) throw new Error("Recovery queue or batch manifest is already in use");
+    if (existingQueue && (existingQueue.retryLimit !== 0 || existingQueue.policy !== "short" || existingQueue.deadLetter)) {
+      throw new Error("Invalid recovery queue policy");
+    }
+    const [collision] = await tx`
+      SELECT FROM pgboss.job WHERE name = ANY(${[...newContentQueues]}::text[]) AND priority >= ${NEW_CONTENT_PRIORITY}
+        AND (created_on < ${batch.startedAt}::timestamptz
+          OR NOT coalesce(starts_with(singleton_key, ${batch.since + ":"}), false))
+      LIMIT 1`;
+    if (collision) throw new Error("Recovery priority band contains a pre-existing or unrecognized shared job");
+    if (!previous) {
+      const [water] = await tx<{ valid: boolean }[]>`
+        SELECT coalesce((SELECT max(id) FROM stories), 0) = ${batch.highWater.stories}
+           AND coalesce((SELECT max(id) FROM facts), 0) = ${batch.highWater.facts}
+           AND coalesce((SELECT max(id) FROM grouping_decisions), 0) = ${batch.highWater.decisions} AS valid`;
+      if (!water?.valid) throw new Error("Recovery graph has changed since the approved boundary");
+      await tx`INSERT INTO settings (key, value, updated_by) VALUES (${batch.key}, ${tx.json(batch)}, 'recovery-group')`;
+    }
+  });
+  await ensureQueue(batch.queue);
+}
 
 /**
  * Queue definitions in one place; created on first use by any process and reconciled on worker startup.
@@ -190,7 +231,9 @@ function queueOptionsChanged(existing: Awaited<ReturnType<PgBoss["getQueue"]>>, 
   return false;
 }
 
-export async function ensureQueue(name: string, options: QueueOptions = QUEUE_OPTIONS[name as QueueName] ?? {}): Promise<void> {
+export async function ensureQueue(name: string, options: QueueOptions = name === recoveryGroup?.queue
+  ? recoveryQueueOptions : QUEUE_OPTIONS[name as keyof typeof QUEUE_OPTIONS] ?? {}): Promise<void> {
+  if (name.startsWith("events.group.recovery.") && !allowedQueue(name)) throw new Error("Unapproved recovery queue");
   if (name.startsWith("cron.")) {
     throw new Error(`Refusing to create pg-boss cron queue "${name}": register scheduled tasks in packages/backend/src/jobs/scheduler.ts instead`);
   }
@@ -211,8 +254,13 @@ function queueDb(tx: Db) {
 }
 
 /** Enqueues a job. With `tx`, the job commits atomically with the caller's business write. */
-export async function enqueue<Q extends QueueName>(name: Q, data: JobData[Q], options: SendOptions = {}, tx?: Db): Promise<string | null> {
-  if (newContentSince && !newContentQueues.has(name)) return null;
+export async function enqueue<Q extends keyof JobData>(name: Q, data: JobData[Q], options: SendOptions = {}, tx?: Db): Promise<string | null> {
+  if (!allowedQueue(name)) return null;
+  if (name === recoveryGroup?.queue) {
+    const job = parseRecoveryJob(data);
+    if (!tx) throw new Error("Recovery grouping enqueue must be transactional");
+    options = { singletonKey: `${job.batch}:${job.articleId}:${job.revision}:${job.analysisId}`, retryLimit: 0 };
+  }
   await ensureQueue(name);
   const b = await getBoss();
   if (newContentSince) options = {
@@ -226,6 +274,7 @@ export async function enqueue<Q extends QueueName>(name: Q, data: JobData[Q], op
 
 /** Enqueues a job on a module's queue. With `tx`, the job commits atomically with the caller's business write. */
 export async function enqueueOn<T extends object>(queue: ModuleQueue<T>, data: T, options: SendOptions = {}, tx?: Db): Promise<string | null> {
+  if (recoveryGroup || queue.name.startsWith("events.group.recovery.")) return null;
   await ensureQueue(queue.name, { notify: true, ...queue.options });
   const b = await getBoss();
   return b.send(queue.name, data, tx ? { ...options, db: queueDb(tx) } : options);
@@ -255,8 +304,9 @@ export async function retryReleasedReceiptJobs(): Promise<number> {
 }
 
 /** The worker's handler for one queue (jobs/*.ts), called with each job's data. */
-export async function work<Q extends QueueName>(boss: PgBoss, name: Q, options: WorkOptions, handler: (data: JobData[Q]) => Promise<unknown>): Promise<void> {
-  if (newContentSince && !newContentQueues.has(name)) return;
+export async function work<Q extends keyof JobData>(boss: PgBoss, name: Q, options: WorkOptions, handler: (data: JobData[Q]) => Promise<unknown>): Promise<void> {
+  if (!allowedQueue(name)) return;
+  if (name === recoveryGroup?.queue) options = { ...options, localConcurrency: 1 };
   await ensureQueue(name);
   await boss.work<JobData[Q]>(name, { notifyPollingIntervalSeconds: 60, ...options,
     ...(newContentSince ? { minPriority: NEW_CONTENT_PRIORITY } : {}),
@@ -279,6 +329,7 @@ export async function work<Q extends QueueName>(boss: PgBoss, name: Q, options: 
 
 /** The worker's handlers for the site's modules' queues. */
 export async function workModuleQueues(boss: PgBoss): Promise<void> {
+  if (recoveryGroup) return;
   for (const queue of serverModules().flatMap((m) => m.queues ?? [])) {
     await ensureQueue(queue.name, { notify: true, ...queue.options });
     await boss.work(queue.name, { notifyPollingIntervalSeconds: 60, ...queue.worker, perJobResults: true }, async (jobs) => {

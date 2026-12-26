@@ -50,6 +50,7 @@ export const MODELS: Record<string, ModelSpec> = {
 export type ContentPart = { type: "text"; text: string } | { type: "image_url"; image_url: { url: string } };
 
 export interface ChatJsonOptions<S extends z.ZodType> {
+  recovery?: ReceiptRequest["recovery"];
   model: string;
   /** One independently operated, evaluated backup. Only availability failures switch providers. */
   fallbackModel?: string;
@@ -149,6 +150,7 @@ function requestFor<S extends z.ZodType>(opts: ChatJsonOptions<S>, spec: ModelSp
     identity: { model: spec.model, promptVersion: opts.promptVersion, system: systemHash, user: userHash, temperature, maxTokens, extra: spec.extra ?? null },
     requestSummary: { promptVersion: opts.promptVersion, systemHash, userHash, userChars, temperature, maxTokens },
     attemptTag: opts.attemptTag,
+    recovery: opts.recovery,
   };
   return { spec, request, temperature, maxTokens, prompt };
 }

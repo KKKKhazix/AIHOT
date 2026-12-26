@@ -27,6 +27,7 @@ import { collapseWhitespace } from "../lib/text.ts";
 import { modelFor, modelRoute, modelSupportsVision } from "./models.ts";
 import { buildMaterial, firstImageEntry, loadAnalyzeInput, loadArticleImageParts, type AnalyzeInputArticle } from "./input.ts";
 import { pageFetchable } from "../content/extract.ts";
+import { recoveryGroup } from "../operations/recovery-group.ts";
 import { syncArticleEventCopyTx } from "../events/copy.ts";
 import { shutdownSignal } from "../lib/shutdown.ts";
 import {
@@ -864,7 +865,7 @@ export async function analyzeArticle(articleId: string, opts: StepOpts = {}): Pr
     for (const id of receiptIds) await completeReceipt(tx, id);
     if (!stale) {
       await tx`UPDATE articles SET processing_state = ${out.relevance === "block" ? "blocked" : "analyzed"}, processing_error = NULL WHERE id = ${articleId}`;
-      await syncArticleEventCopyTx(tx, articleId);
+      if (!recoveryGroup) await syncArticleEventCopyTx(tx, articleId);
     }
     return { analysisId: row!.id, stale };
   });

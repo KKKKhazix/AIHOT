@@ -6,6 +6,8 @@ import { sql, type Db } from "../db.ts";
 import { publishArticleTx } from "../publication/publish.ts";
 import { emit } from "../modules.ts";
 import { hasItemPage } from "../publication/rules.ts";
+import { recoveryGroup } from "../operations/recovery-group.ts";
+import { cleanRecoveryProjection } from "../events/recovery.ts";
 
 /**
  * An UPDATE articles SET fragment: the article's grouping and its "adds value" check are decided again
@@ -91,6 +93,7 @@ export async function reconcileMaterialSource(db: Db, articleId: string, observe
     FROM articles a JOIN sources s ON s.id = a.source_id WHERE a.id = ${articleId}`;
   if (!article) return "unchanged";
   const [previous] = await db<{ visibility: string }[]>`SELECT visibility FROM publications WHERE article_id = ${articleId}`;
+  if (recoveryGroup && (previous || !(await cleanRecoveryProjection(db, articleId)))) return "unchanged";
   const wasReadable = !!previous && hasItemPage({ visibility: previous.visibility, sourceMode: article.participation_mode });
   // Aggregator submitters are not article authors. Keep a name only from the publisher discovery.
   const author = observed?.sourceId === publisher.id ? observed.author?.trim() || null : null;

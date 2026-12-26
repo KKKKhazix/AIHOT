@@ -4,6 +4,8 @@
 // dailies and a model only writes its overview and introductions, from the brief in the industry pack
 // (industry/prompts/report-period*.md).
 import { z } from "zod";
+import { recoveryGroup, RecoveryGroupRejected } from "../operations/recovery-group.ts";
+import { notifyPublicCache } from "../lib/cache-notify.ts";
 import { withinNewContentWindow, OutsideNewContentWindow } from "../operations/new-content.ts";
 import { EDITION_TIMES, REPORTS, SITE } from "@aihot/site";
 import { PLAIN_TERMS, RELEASE } from "@aihot/industry/taxonomy";
@@ -12,13 +14,13 @@ import { modelFor } from "../editorial/models.ts";
 import { ENTITIES, entityNames, isRelease } from "../editorial/vocabulary.ts";
 import type { ReportKind } from "@aihot/contracts/reports";
 import { addDays, beijingAt, beijingDate, beijingTime, isoWeekLabel, isoWeekRange, monthRange } from "@aihot/contracts/time";
-import { sql } from "../db.ts";
+import { sql, type Db, type Tx } from "../db.ts";
 import { logError } from "../lib/log-error.ts";
 import { chatJson } from "../providers/llm.ts";
 import { completeReceipt } from "../providers/receipts.ts";
 import { shutdownSignal } from "../lib/shutdown.ts";
 import { emit } from "../modules.ts";
-import { arrangeDaily, candidates, dailyEdition, dailyPicks, periodEntries, sectionKeyOf, SECTIONS, type Candidate, type EditionEntry } from "./edition.ts";
+import { arrangeDaily, candidates, dailyEdition, dailyPicks, periodEntries, withRecoveryEdition, type RecoveryEditionRead, sectionKeyOf, SECTIONS, type Candidate, type EditionEntry } from "./edition.ts";
 
 export const REPORT_VERSION = promptVersion("report-period", "report-period-sections", "report-period-no-sections");
 
@@ -38,8 +40,8 @@ export function dailyMetrics(main: EditionEntry[]) {
 }
 
 /** How many events an issue already published carries; nothing when it does not exist yet. */
-async function savedReport(kind: ReportKind, key: string) {
-  const [row] = await sql<{ entries: number }[]>`
+async function savedReport(kind: ReportKind, key: string, db: Db = sql) {
+  const [row] = await db<{ entries: number }[]>`
     SELECT coalesce(CASE WHEN kind = 'daily' THEN (content->'metrics'->>'totalEvents')::int ELSE jsonb_array_length(content->'storyOrder') END, 0) AS entries
     FROM reports WHERE kind = ${kind} AND key = ${key}`;
   return row;
@@ -50,8 +52,8 @@ async function savedReport(kind: ReportKind, key: string) {
  * it is. With a reason (an explicit regeneration) the issue is replaced and the edition it replaces is
  * kept as a revision. Says whether the issue was written.
  */
-async function saveReport(kind: ReportKind, key: string, start: Date, end: Date, content: Record<string, unknown>, reason: string | undefined, receiptIds: number[]): Promise<boolean> {
-  return sql.begin(async (tx) => {
+async function saveReport(kind: ReportKind, key: string, start: Date, end: Date, content: Record<string, unknown>, reason: string | undefined, receiptIds: number[], recoveryTx?: Tx): Promise<boolean> {
+  const write = async (tx: Tx) => {
     // Serialize issue_number allocation per report kind so concurrent compositions never collide.
     const insert = async () => {
       await tx`SELECT pg_advisory_xact_lock(hashtext(${`report_issue_number:${kind}`}))`;
@@ -74,10 +76,16 @@ async function saveReport(kind: ReportKind, key: string, start: Date, end: Date,
       } else written = await insert();
     }
     // A new issue changes the latest page, the archive, its neighbours' navigation and the report feeds.
-    if (written) await emit("reportsChanged", { reason: `${kind} ${key} published` }, tx);
+    if (written && recoveryGroup) {
+      await tx`INSERT INTO settings (key, value, updated_by)
+        SELECT ${recoveryGroup.key + ".edition." + key}, jsonb_build_array(id, revision), 'recovery-group'
+        FROM reports WHERE kind = ${kind} AND key = ${key}`;
+      await notifyPublicCache("reports", tx);
+    } else if (written) await emit("reportsChanged", { reason: `${kind} ${key} published` }, tx);
     for (const id of receiptIds) await completeReceipt(tx, id);
     return written;
-  });
+  };
+  return recoveryTx ? write(recoveryTx) : sql.begin(write);
 }
 
 /** "10 月 4 日 08:00": one end of a quiet issue's window, as its lead paragraph names it. */
@@ -98,17 +106,23 @@ const DAILY_HIGHLIGHTS = 3;
  */
 export async function composeDaily(date: string, reason?: string): Promise<{ key: string; entries: number }> {
   if (!withinNewContentWindow(editionWindowStart(date))) throw new OutsideNewContentWindow();
-  const previous = await savedReport("daily", date);
+  if (recoveryGroup && reason !== undefined) throw new RecoveryGroupRejected("daily regeneration is disabled");
+  if (recoveryGroup) return withRecoveryEdition((scope) => composeDailyIssue(date, undefined, scope));
+  return composeDailyIssue(date, reason);
+}
+
+async function composeDailyIssue(date: string, reason?: string, scope?: RecoveryEditionRead) {
+  const previous = await savedReport("daily", date, scope?.tx);
   if (previous && reason === undefined) return { key: date, entries: previous.entries };
   const end = beijingAt(date, EDITION_TIMES.daily);
   const start = editionWindowStart(date);
-  const edition = await dailyEdition(date, start, end);
+  const edition = await dailyEdition(date, start, end, scope);
   // Nothing judged in the window is a failure upstream, not a quiet day: the run fails and is caught up later.
   if (edition.entries.length === 0 && edition.stats.judgedReports === 0) throw new Error(`daily ${date}: nothing judged in its window`);
   const issue = arrangeDaily(edition.entries);
   const [lead, ...rest] = issue.main;
   const highlights = rest.slice(0, DAILY_HIGHLIGHTS).map((e) => e.entry.itemId);
-  const picks = lead ? await dailyPicks(date, start, end, [...issue.main, ...issue.flashes], DAILY_HIGHLIGHTS - highlights.length) : [];
+  const picks = lead ? await dailyPicks(date, start, end, [...issue.main, ...issue.flashes], DAILY_HIGHLIGHTS - highlights.length, scope) : [];
   const content = {
     date,
     lead: lead
@@ -126,7 +140,7 @@ export async function composeDaily(date: string, reason?: string): Promise<{ key
     windowEnd: end.toISOString(),
     generator: { version: REPORT_VERSION, ...edition.stats, ...issue.stats },
   };
-  await saveReport("daily", date, start, end, content, reason, []);
+  await saveReport("daily", date, start, end, content, reason, [], scope?.tx);
   return { key: date, entries: issue.main.length };
 }
 
@@ -271,12 +285,14 @@ async function composePeriod(kind: "weekly" | "monthly", key: string, startDate:
 }
 
 export async function composeWeekly(label: string, reason?: string) {
+  if (recoveryGroup) return null;
   const range = isoWeekRange(label);
   if (!range) throw new Error(`bad week label ${label}`);
   return composePeriod("weekly", label, range.start, range.end, reason);
 }
 
 export async function composeMonthly(label: string, reason?: string) {
+  if (recoveryGroup) return null;
   const range = monthRange(label);
   if (!range) throw new Error(`bad month label ${label}`);
   return composePeriod("monthly", label, range.start, range.end, reason);
@@ -331,6 +347,7 @@ export async function composeDueReports(now = new Date(), limit = 8): Promise<{ 
   // up and is not due (a site started mid-month would otherwise fail that month's issue on every run).
   const [{ first: firstDaily }] = await sql<{ first: string | null }[]>`SELECT min(key) AS first FROM reports WHERE kind = 'daily'`;
   kinds: for (const k of kinds) {
+    if (recoveryGroup && k.kind !== "daily") continue;
     const have = new Set((await sql<{ key: string }[]>`SELECT key FROM reports WHERE kind = ${k.kind}`).map((r) => r.key));
     const first = [...have].sort()[0] ?? k.due;
     for (let key = first; key <= k.due; key = k.next(key)) {

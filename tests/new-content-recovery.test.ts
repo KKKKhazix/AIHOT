@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { promisify } from "node:util";
 import http from "node:http";
 import { createInterface } from "node:readline";
 import { after, test } from "node:test";
@@ -8,7 +12,7 @@ import { addDays, beijingDate, beijingAt } from "@aihot/contracts/time";
 import { identityKeyForUrl } from "@aihot/backend/lib/url";
 import { EDITION_TIMES } from "@aihot/site";
 import { pollFor } from "./poll.ts";
-import { stub } from "./setup.ts";
+import { embeddingsStub, stub } from "./setup.ts";
 
 process.env.AIHOT_NEW_CONTENT_SINCE = new Date(Math.floor(Date.now() / 1000) * 1000 - 2 * 3600_000).toISOString();
 process.env.ALLOW_PRIVATE_NETWORK_FETCH = "true";
@@ -23,13 +27,14 @@ const { autoReleaseUnknownReceipts } = await import("@aihot/backend/operations/r
 const { paidRequest, ProviderRejectedError, ReceiptUnknownError, logicalKeyFor, completeReceipt, rejectReceivedResponse } = await import("@aihot/backend/providers/receipts");
 const { processArticle, queueProcessing } = await import("@aihot/backend/jobs/content");
 const { publishArticle } = await import("@aihot/backend/publication/publish");
+const { mediaUrlHash } = await import("@aihot/backend/media/revocations");
 const { upsertMaterial } = await import("@aihot/backend/content/materials");
 const cutoff = newContentSince!;
 const prior = new Date(cutoff.getTime() - 1000);
 after(async () => { await stopBoss(); await closeDb(); });
 
-async function startWorker() {
-  const worker = spawn(process.execPath, ["apps/worker/src/main.ts"], { env: { ...process.env, NODE_ENV: "test" }, stdio: ["ignore", "pipe", "pipe"] });
+async function startWorker(overrides: NodeJS.ProcessEnv = {}) {
+  const worker = spawn(process.execPath, ["apps/worker/src/main.ts"], { env: { ...process.env, NODE_ENV: "test", ...overrides }, stdio: ["ignore", "pipe", "pipe"] });
   const exited = once(worker, "exit");
   const logs: string[] = [];
   createInterface({ input: worker.stdout }).on("line", line => logs.push(line));
@@ -189,4 +194,227 @@ test("reusing a pre-boundary paid answer never modifies its historical receipt",
   assert.equal(after?.status, "received");
   assert.deepEqual(after?.response, { cached: true });
   assert.equal(after?.updated_at.toISOString(), prior.toISOString());
+});
+
+test("approved editorial grouping uses its own queue, graph, ledger and daily candidates", async () => {
+  const model = await stub(() => ({ choices: [{ message: { content: '{"addsValue":true}' } }] }));
+  const embeddings = await embeddingsStub();
+  const dir = await mkdtemp(join(tmpdir(), "recovery-group-test-"));
+  const manifestPath = join(dir, "manifest.json");
+  const since = cutoff;
+  const reference = new Date(+since + 2 * 3600_000);
+  const before = new Date(+since - 1);
+  const after = new Date(+since + 1);
+  const batch = "editorial-test";
+  const queue = `events.group.recovery.${batch}`;
+  const boss = await getBoss();
+  const frame = { title: "虚构光谱引擎发布", subject: "虚构实验室", action: "发布", object: "光谱引擎" };
+  const title = "虚构实验室发布光谱引擎";
+  const summary = "一个合成的测试发布包含可引用的事件事实";
+  const scope = { scope: "single", fact: frame };
+  const run = promisify(execFile);
+  const env = {
+    ...process.env, AIHOT_NEW_CONTENT_SINCE: since.toISOString(), AIHOT_RECOVERY_GROUP_ENABLED: "true",
+    AIHOT_RECOVERY_GROUP_MANIFEST: manifestPath, COLLECT_ENABLED: "false", GROUP_MODEL: "default",
+    LLM_BASE_URL: `${model.url}/v1`, LLM_API_KEY: "stub-key", TZ: "America/Los_Angeles",
+  };
+  let stop: (() => Promise<void>) | null = null;
+
+  async function article(id: string, at: Date | null, discovered: Date, opts: {
+    url?: string; source?: string; backfill?: boolean; dateOnly?: boolean; selected?: boolean; cover?: string;
+  } = {}) {
+    const url = opts.url ?? `https://example.test/${id}`;
+    const source = opts.source ?? "batch-source";
+    const timeline = at ?? discovered;
+    await sql`INSERT INTO articles (id, source_id, identity_key, url, title, revision, body_text, body_status, cover, processing_state,
+        published_at, publication_time, discovered_at, created_at, timeline_at, backfill)
+      VALUES (${id}, ${source}, ${`fixture:${id}`}, ${url}, ${title}, 1, ${summary}, 'ok', ${opts.cover ? sql.json({ url: opts.cover }) : null}, 'analyzed',
+        ${at}, ${opts.dateOnly && at ? at.toISOString().slice(0, 10) : at?.toISOString() ?? null}, ${discovered}, ${discovered}, ${timeline}, ${opts.backfill ?? false})`;
+    const [analysis] = await sql<{ id: number }[]>`
+      INSERT INTO analyses (article_id,input_revision,origin,relevance,category,title_zh,summary_zh,reason_zh,score,selected,output)
+      VALUES (${id},1,'rule','pass','industry',${title},${summary},'测试',95,${opts.selected ?? true},${sql.json(scope)}) RETURNING id`;
+    await publishArticle(id, id === "batch-old" ? { releasedAt: reference } : {});
+    return { articleId: id, revision: 1, analysisId: analysis!.id };
+  }
+
+  async function child<T>(expression: string, changes: NodeJS.ProcessEnv = {}): Promise<T> {
+    const { stdout } = await run(process.execPath, ["--input-type=module", "-e", `
+      import { closeDb } from "@aihot/backend/db";
+      try { console.log(JSON.stringify(await (${expression}))); } finally { await closeDb(); }`],
+      { env: { ...env, ...changes } });
+    return JSON.parse(stdout);
+  }
+
+  try {
+    await sql`INSERT INTO sources(id,name,kind,tier,participation_mode,next_fetch_at,site_fulltext)
+      VALUES ('batch-source','Editorial fixture','rss','T1','editorial','2100-01-01',true),
+        ('batch-sibling','Other editorial fixture','rss','T2','editorial','2100-01-01',false)`;
+    const old = await article("batch-old", before, before);
+    const [story] = await sql`INSERT INTO stories(public_id,title,first_report_at,latest_at,created_at)
+      VALUES (gen_random_uuid(),${title},${before},${before},${before}) RETURNING id`;
+    const [fact] = await sql`INSERT INTO facts(public_id,story_id,title,subject,action,object,created_at)
+      VALUES ('batch-old-fact', ${story!.id}, ${title}, ${frame.subject}, ${frame.action}, ${frame.object}, ${before}) RETURNING id`;
+    await sql`INSERT INTO fact_articles(fact_id,article_id,role) VALUES (${fact!.id}, ${old.articleId}, 'primary')`;
+    await sql`INSERT INTO grouping_decisions(article_id,fact_id,story_id,verdict,created_at)
+      VALUES (${old.articleId},${fact!.id},${story!.id},'new-story',${before})`;
+    await publishArticle(old.articleId, { releasedAt: reference });
+    const beforeGraph = await sql`SELECT (SELECT to_jsonb(s) FROM stories s WHERE s.id = ${story!.id}) AS story,
+      (SELECT to_jsonb(f) FROM facts f WHERE f.id = ${fact!.id}) AS fact,
+      (SELECT to_jsonb(p) FROM publications p WHERE p.article_id = ${old.articleId}) AS publication,
+      (SELECT jsonb_agg(to_jsonb(l) ORDER BY seq) FROM selected_ledger l WHERE l.article_id = ${old.articleId}) AS ledger`;
+
+    const at = await article("batch-at", since, since);
+    const plus = await article("batch-plus", after, after, { url: "https://example.test/batch-at", source: "batch-sibling" });
+    const oldReceipt = await article("batch-receipt", after, after);
+    const minuteAgo = new Date(+reference - 60_000);
+    const unapproved = await article("batch-unapproved", minuteAgo, minuteAgo, { selected: false });
+    const mediaUrl = "https://example.test/revoked.png";
+    const mediaConflict = await article("batch-media", after, after, { cover: mediaUrl });
+    const denied = await Promise.all([
+      article("batch-minus", before, after), article("batch-missing", null, after),
+      article("batch-one-clock", after, before), article("batch-date-only", after, after, { dateOnly: true }),
+      article("batch-backfill", after, after, { backfill: true }),
+      article("batch-old-url", after, after, { url: "https://example.test/batch-old", source: "batch-sibling" }),
+    ]);
+    await sql`INSERT INTO media_revocations(url_hash,expires_at)
+      VALUES (${mediaUrlHash(mediaUrl)}, now() + interval '1 day')`;
+    await sql`INSERT INTO receipts(logical_key,service,purpose,subject,status,response,created_at,updated_at)
+      VALUES ('legacy-grouping-fixture','llm','group_gray',${`article:${oldReceipt.articleId}:fact`},'received','{}',${before},${before})`;
+
+    const [water] = await sql`SELECT (SELECT max(id) FROM stories) AS stories,
+      (SELECT max(id) FROM facts) AS facts, (SELECT max(id) FROM grouping_decisions) AS decisions`;
+    const manifest = { since: env.AIHOT_NEW_CONTENT_SINCE, startedAt: since.toISOString(), batch, highWater: water,
+      articles: [at, plus, oldReceipt, mediaConflict, ...denied], maxModelCalls: 1 };
+    await writeFile(manifestPath, JSON.stringify(manifest));
+    await assert.rejects(child('import("@aihot/backend/operations/recovery-group")', { AIHOT_NEW_CONTENT_SINCE: "" }), /requires AIHOT_NEW_CONTENT_SINCE/);
+    await assert.rejects(child('import("@aihot/backend/operations/recovery-group")', { INDEXNOW_SUBMIT_ENABLED: "true" }), /delivery switches off/);
+    await boss.createQueue(QUEUES.group);
+    for (const [retryLimit, fail] of [[0, true], [1, true], [0, false]] as const) {
+      const seeded = await boss.send(QUEUES.group, { articleId: at.articleId }, { retryLimit, retryDelay: 120 });
+      assert(seeded);
+      const [claimed] = await boss.fetch(QUEUES.group);
+      assert.equal(claimed?.id, seeded);
+      if (fail) await boss.fail(QUEUES.group, seeded);
+    }
+    for (const priority of [0, 2_000_000]) await boss.send(QUEUES.group, { articleId: at.articleId }, { priority, startAfter: 1 });
+    const oldJobs = await sql`SELECT * FROM pgboss.job WHERE name = ${QUEUES.group} ORDER BY id`;
+    assert.deepEqual([...new Set(oldJobs.map((job) => job.state))].sort(), ["active", "created", "failed", "retry"]);
+    const collided = await boss.send(QUEUES.fetchSource, { sourceId: "batch-source" }, { priority: 2_000_000 });
+    await assert.rejects(child(`import("@aihot/backend/jobs/queue").then(async q => {
+      try { await q.registerRecoveryBatch(await q.getBoss()); } finally { await q.stopBoss(); }
+    })`), /shared job/);
+    assert.ok(!(await boss.getQueue(queue)));
+    await boss.deleteJob(QUEUES.fetchSource, collided!);
+
+    stop = await startWorker(env);
+    const observe = async (name: string, articleId: string) => {
+      const [job] = await sql`SELECT state, output FROM pgboss.job WHERE name = ${name}
+        AND data->>'articleId' = ${articleId} ORDER BY created_on DESC LIMIT 1`;
+      return job?.state === "completed" || job?.state === "failed" ? job : null;
+    };
+    const submit = (id: string) => enqueue(QUEUES.analyze, { articleId: id }, { singletonKey: id });
+    const outcome = (id: string) => pollFor(() => observe(queue, id), `grouping ${id}`, 25_000);
+    const projection = async (id: string) => (await sql`SELECT visibility, eligible, selected, seat, fact_id, visible_after FROM publications WHERE article_id = ${id}`)[0]!;
+    assert.deepEqual({ ...await projection(at.articleId) }, { visibility: "public", eligible: true, selected: false, seat: true, fact_id: null, visible_after: null });
+    await submit(at.articleId);
+    assert.equal((await outcome(at.articleId)).state, "completed");
+    const chosen = await projection(at.articleId);
+    assert.equal(chosen.selected, true);
+    assert.equal(chosen.seat, true);
+    assert(chosen.visible_after <= new Date());
+    assert.notEqual(chosen.fact_id, fact!.id);
+    assert.equal((await sql`SELECT op FROM selected_ledger WHERE article_id = ${at.articleId}`)[0]?.op, "upsert");
+    const { buildApp } = await import("../apps/api/src/app.ts");
+    const publicApi = await buildApp();
+    try {
+      const result = await publicApi.inject("/api/v1/items?mode=selected&window=7d");
+      assert.equal(result.statusCode, 200);
+      assert(result.body.includes(at.articleId));
+      assert(result.body.includes(old.articleId));
+    } finally {
+      await publicApi.close();
+    }
+
+    const currentStop = stop;
+    stop = null;
+    await currentStop();
+    stop = await startWorker(env);
+    await submit(plus.articleId);
+    assert.equal((await outcome(plus.articleId)).state, "completed");
+    assert.equal((await projection(plus.articleId)).fact_id, chosen.fact_id);
+    const payload = { ...at, since: manifest.since, batch };
+    const duplicate = await boss.send(queue, payload, { priority: 1_000_500, singletonKey: "duplicate-fixture" });
+    const malformed = await boss.send(queue, { ...payload, signalOnly: true }, { priority: 1_000_500, singletonKey: "invalid-fixture" });
+    assert(duplicate && malformed);
+    await pollFor(async () => (await boss.getJobById(queue, malformed!))?.state === "failed", "invalid payload to fail");
+    await pollFor(async () => (await boss.getJobById(queue, duplicate!))?.state === "completed", "duplicate to settle without work");
+    assert.equal((await sql`SELECT count(*)::int AS n FROM grouping_decisions WHERE article_id = ${at.articleId}`)[0]?.n, 1);
+    for (const item of [oldReceipt, mediaConflict, ...denied]) await submit(item.articleId);
+    const analyzed = await pollFor(() => observe(QUEUES.analyze, oldReceipt.articleId), "receipt-fixture analysis job");
+    assert.equal(analyzed.output?.state, "pass", JSON.stringify(analyzed));
+    const held = await outcome(oldReceipt.articleId);
+    assert.equal(held.state, "failed");
+    assert.match(JSON.stringify(held.output), /unsettled grouping receipt/);
+    await pollFor(() => observe(QUEUES.analyze, mediaConflict.articleId), "media-conflicted analysis job");
+    for (const item of denied) await pollFor(() => observe(QUEUES.analyze, item.articleId), `screening ${item.articleId}`);
+    for (const item of [mediaConflict, unapproved, ...denied]) assert.equal(await observe(queue, item.articleId), null);
+
+    assert.equal(model.hits(), 0);
+    assert.equal(embeddings.hits(), 0);
+    assert.deepEqual(await sql`SELECT * FROM pgboss.job WHERE name = ${QUEUES.group} ORDER BY id`, oldJobs);
+    assert.equal((await sql`SELECT count(*)::int AS n FROM pgboss.job
+      WHERE name IN ('notify.selected','media.prepare','events.group-signal','events.rematch','events.digest')`)[0]?.n, 0);
+    assert.equal((await sql`SELECT count(*)::int AS n FROM receipt_attempts a JOIN receipts r ON r.id = a.receipt_id
+      WHERE r.logical_key = 'legacy-grouping-fixture'`)[0]?.n, 0);
+    assert.equal((await sql`SELECT status FROM receipts WHERE logical_key = 'legacy-grouping-fixture'`)[0]?.status, "received");
+    assert.equal((await sql`SELECT count(*)::int AS n FROM media_revocations`)[0]?.n, 1);
+    assert.deepEqual(await sql`SELECT (SELECT to_jsonb(s) FROM stories s WHERE s.id = ${story!.id}) AS story,
+      (SELECT to_jsonb(f) FROM facts f WHERE f.id = ${fact!.id}) AS fact,
+      (SELECT to_jsonb(p) FROM publications p WHERE p.article_id = ${old.articleId}) AS publication,
+      (SELECT jsonb_agg(to_jsonb(l) ORDER BY seq) FROM selected_ledger l WHERE l.article_id = ${old.articleId}) AS ledger`, beforeGraph);
+
+    const stopForReport = stop;
+    stop = null;
+    await stopForReport();
+    const bounds = [new Date(+reference - 3600_000).toISOString(), new Date(+reference + 3600_000).toISOString()];
+    const selected = await child<{ id: string }[]>(`import("@aihot/backend/reports/edition")
+      .then(r => r.periodReports(new Date(${JSON.stringify(bounds[0])}), new Date(${JSON.stringify(bounds[1])})))`);
+    assert(selected.some(({ id }) => id === at.articleId));
+    assert(!selected.some(({ id }) => id === old.articleId));
+    const day = beijingDate(since);
+    const first = beijingAt(day, EDITION_TIMES.daily) >= since ? addDays(day, 1) : addDays(day, 2);
+    const empty = addDays(first, 1);
+    const compose = (key: string) => child<{ key: string; entries: number }>(`import("@aihot/backend/reports/compose")
+      .then(r => r.composeDaily(${JSON.stringify(key)}))`);
+    await assert.rejects(compose(addDays(first, -1)), /outside the new-content/i);
+    await assert.rejects(compose(empty), /nothing judged/);
+    const issueTime = new Date(+beijingAt(first, EDITION_TIMES.daily) + 60_000);
+    await article("batch-empty-edition", issueTime, issueTime, { selected: false });
+    assert.deepEqual(await compose(empty), { key: empty, entries: 0 });
+    assert.deepEqual(await compose(empty), { key: empty, entries: 0 });
+    assert.equal((await sql`SELECT revision FROM reports WHERE kind = 'daily' AND key = ${empty}`)[0]?.revision, 1);
+
+    const pay = (item: typeof at, suffix: string, user = "Synthetic test prompt") => child<{ data: { addsValue: boolean }; reused: boolean }>(`
+      Promise.all([import("@aihot/backend/providers/llm"), import("zod")]).then(([{ chatJson }, { z }]) => chatJson({
+        model: "default", purpose: "group_gray", subject: ${JSON.stringify(`article:${item.articleId}:${suffix}`)},
+        recovery: ${JSON.stringify({ ...item, since: manifest.since, batch })},
+        attemptTag: ${JSON.stringify(item.articleId)}, promptVersion: "fixture", system: "Fixture", user: ${JSON.stringify(user)},
+        schema: z.object({ addsValue: z.boolean() })
+      }))`);
+    await assert.rejects(pay(oldReceipt, "fact"), /prior or unsettled grouping receipt/);
+    assert.equal((await pay(at, "fact")).data.addsValue, true);
+    assert.equal((await pay(at, "fact")).reused, true);
+    await assert.rejects(pay(at, "story"), /grouping request key conflict/);
+    await assert.rejects(pay(at, "story", "Another synthetic prompt"), /grouping call budget unavailable/);
+    assert.equal(model.hits(), 1);
+
+    // An alias into the batch makes the entire story invalid, even though its known members still match.
+    const [newFact] = await sql`SELECT story_id FROM facts WHERE id = ${chosen.fact_id}`;
+    await sql`INSERT INTO story_aliases(public_id,story_id) VALUES (gen_random_uuid(), ${newFact!.story_id})`;
+    await assert.rejects(child(`import("@aihot/backend/reports/edition")
+      .then(r => r.periodReports(new Date(${JSON.stringify(bounds[0])}), new Date(${JSON.stringify(bounds[1])})))`), /unowned association/);
+  } finally {
+    if (stop) await stop();
+    await Promise.all([model.close(), embeddings.close(), rm(dir, { recursive: true, force: true })]);
+  }
 });

@@ -1,6 +1,8 @@
 // Event jobs: concurrent I/O editorial grouping (short commit critical section), micro-batched signal grouping, gated debounced digests.
 import type { PgBoss } from "pg-boss";
-import { groupArticle } from "../events/group.ts";
+import { groupArticle, groupRecoveryArticle } from "../events/group.ts";
+import { recoveryGroup, RecoveryGroupRejected } from "../operations/recovery-group.ts";
+import { failureKind } from "../providers/receipts.ts";
 import { finishRematch, groupSignal } from "../events/signals.ts";
 import { composeStoryDigest, DIGEST_DEBOUNCE_SECONDS, shouldEnqueueDigest } from "../events/digest.ts";
 import { publishArticle } from "../publication/publish.ts";
@@ -8,6 +10,19 @@ import { settleNonEditorial } from "./content.ts";
 import { articlePriority, enqueue, ensureQueue, QUEUES, work } from "./queue.ts";
 import { sql } from "../db.ts";
 import { isHistorical, newsCondition } from "../content/materials.ts";
+
+export async function registerRecoveryGroupJob(boss: PgBoss) {
+  if (!recoveryGroup) return;
+  await work(boss, recoveryGroup.queue, { localConcurrency: 1, pollingIntervalSeconds: 1 }, async (data) => {
+    try {
+      return await groupRecoveryArticle(data);
+    } catch (error) {
+      // Provider failures can embed response text. Record a reason without the request or response.
+      if (error instanceof RecoveryGroupRejected) throw error;
+      throw new RecoveryGroupRejected(`evaluation or commit failed (${failureKind(error)})`);
+    }
+  });
+}
 
 export async function registerEventJobs(boss: PgBoss) {
   // Concurrent I/O (embeddings + gray/selection LLM) with a short global commit critical section in group.ts.

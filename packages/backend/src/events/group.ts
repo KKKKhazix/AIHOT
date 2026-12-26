@@ -23,10 +23,12 @@ import { collapseWhitespace } from "../lib/text.ts";
 import { editorialPolicy } from "../modules.ts";
 import { embeddingsAvailable, ensureInt8Embeddings } from "../providers/embeddings.ts";
 import { chatJson } from "../providers/llm.ts";
-import { completeReceipt, failedReceiptId, failureKind } from "../providers/receipts.ts";
+import { checkRecoveryReceipts, completeReceipt, failedReceiptId, failureKind } from "../providers/receipts.ts";
 import { publishArticle, publishArticleTx, republishTx, type PublishResult } from "../publication/publish.ts";
 import { echoesOfIndependent, independentOfEcho, isIndependentSelectedSource } from "../publication/rules.ts";
 import { latestCompositeCondition } from "../publication/scope.ts";
+import { parseRecoveryJob, recoveryGroup, RecoveryGroupRejected } from "../operations/recovery-group.ts";
+import { lockRecoveryGraph, recordRecoveryMember, recoveryGraph, recoveryInput, verifyRecoveryBeforeModel, verifyRecoverySnapshot, type RecoveryGraph, type RecoveryRead } from "./recovery.ts";
 import { syncArticleEventCopyTx } from "./copy.ts";
 import {
   completeLinkFactCompatible,
@@ -36,7 +38,7 @@ import {
   withinFactSpan,
   type IndexedFact,
 } from "./graph.ts";
-import { activeEditorialIndex, signalWaitingRing } from "./index.ts";
+import { ActiveEditorialIndex, activeEditorialIndex, signalWaitingRing } from "./index.ts";
 import { mergeStoryInto } from "./merge.ts";
 import { candidateViews, factCards, relatedPosts } from "./recall.ts";
 import {
@@ -131,10 +133,13 @@ async function judgeGray(
   query: ReportView,
   cands: CandidateView[],
   mode: "fact" | "story",
+  recovery?: RecoveryRead,
 ): Promise<{ verdicts: Map<number, Verdict>; receiptId: number }> {
+  await verifyRecoveryBeforeModel(recovery);
   const res = await chatJson({
     ...(await modelRoute("group")),
     purpose: "group_gray",
+    recovery: recovery?.job,
     subject: `article:${articleId}:${mode}`,
     attemptTag: articleId,
     promptVersion: GRAY_PROMPT_VERSION,
@@ -231,11 +236,12 @@ async function finalizePublicationTx(
   articleId: string,
   replaces?: { ids: string[]; title: string },
   rematch?: { defer: boolean; task: RematchTask },
+  recovery?: RecoveryGraph,
 ): Promise<{ retired?: string[]; shown: PublishResult | null }> {
-  const shown = await republishTx(tx, articleId);
+  const shown = await republishTx(tx, articleId, { recovery });
   if (rematch?.defer) await enqueue(QUEUES.rematch, rematch.task, {}, tx);
   if (!replaces || !shown?.selected || shown.visibility !== "public") return { shown };
-  for (const id of replaces.ids) await retireCardTx(tx, id, replaces.title);
+  for (const id of replaces.ids) await retireCardTx(tx, id, replaces.title, recovery);
   return { retired: replaces.ids, shown };
 }
 
@@ -320,12 +326,32 @@ function embedEditorialText(articleId: string, embedText: string): Promise<Int8V
 }
 
 export async function groupArticle(articleId: string, opts: GroupOptions = {}): Promise<GroupResult> {
+  if (recoveryGroup) throw new RecoveryGroupRejected("regular grouping entry point");
   if (opts.signalOnly) {
     return groupSignal(articleId, { regroup: opts.regroup, deferRematch: opts.deferRematch });
   }
   const { followUp, ...result } = await withArticleLock(articleId, () => runGroupArticle(articleId, opts));
   if (followUp && !opts.deferRematch) Object.assign(result, await finishRematch(followUp));
   return result;
+}
+
+type RecoveryRun = RecoveryRead & { index: ActiveEditorialIndex };
+
+export async function groupRecoveryArticle(data: unknown): Promise<GroupResult> {
+  const job = parseRecoveryJob(data);
+  return withArticleLock(job.articleId, async () => {
+    const read = await sql.begin("isolation level repeatable read read only", async (db) => {
+      const graph = await recoveryGraph(db);
+      if (graph.articleIds.includes(job.articleId)) return null;
+      const inputVersion = await recoveryInput(db, job);
+      if (!inputVersion) throw new RecoveryGroupRejected("article is no longer eligible");
+      await checkRecoveryReceipts(db, job);
+      const scope = { db, graph, job, inputVersion };
+      const index = await ActiveEditorialIndex.forRecovery(scope);
+      return { ...scope, db: sql, index };
+    });
+    return read ? decide(job.articleId, job.revision, true, null, false, read) : { verdict: "skipped" };
+  });
 }
 
 async function runGroupArticle(articleId: string, opts: GroupOptions): Promise<Decision> {
@@ -393,7 +419,7 @@ async function resolvePlane4(
   queryVec: Int8Vector | null,
   bodyText: string | null,
   receipts: number[],
-  opts: { historical?: boolean; excludeFacts?: number[] } = {},
+  opts: { historical?: boolean; excludeFacts?: number[]; recovery?: RecoveryRun } = {},
 ): Promise<{ selection: SelectionValue; replaces?: { ids: string[]; title: string } }> {
   if (!reader) {
     return { selection: opts.historical ? { addsValue: true, reason: HISTORICAL_ARCHIVE_REASON } : NO_SELECTED_COVERAGE };
@@ -401,7 +427,7 @@ async function resolvePlane4(
 
   // Author echo account (e.g. X post): check author's independent article first before paying for selection_value.
   if (independentOfEcho(reader.sourceId)) {
-    const echo = await checkIndependentEcho(reader, ownFactId, queryVec);
+    const echo = await checkIndependentEcho(reader, ownFactId, queryVec, opts.recovery);
     receipts.push(...echo.receipts);
     if (echo.suppressedBy) {
       return { selection: { addsValue: false, reason: alreadyOnCard(echo.suppressedBy.title) } };
@@ -416,7 +442,7 @@ async function resolvePlane4(
     const evaluated = await evaluateSelectionValue(reader, ownFactId, queryView, queryVec, bodyText, opts);
     if (evaluated.receiptId !== null) receipts.push(evaluated.receiptId);
     if (!evaluated.selection.addsValue) return { selection: evaluated.selection };
-    const echo = await checkIndependentEcho(reader, ownFactId, queryVec);
+    const echo = await checkIndependentEcho(reader, ownFactId, queryVec, opts.recovery);
     receipts.push(...echo.receipts);
     return { selection: evaluated.selection, replaces: echo.replaces };
   }
@@ -433,8 +459,11 @@ async function decide(
   recheckSelection: boolean,
   addedValue: boolean | null,
   deferRematch: boolean,
+  recovery?: RecoveryRun,
 ): Promise<Decision> {
-  const [a] = await sql<ArticleRow[]>`
+  const db = recovery?.db ?? sql;
+  const index = recovery?.index ?? activeEditorialIndex;
+  const [a] = await db<ArticleRow[]>`
     SELECT a.id, a.revision, a.title, a.url, a.published_at, a.publication_time, a.discovered_at, a.grouped_at, a.body_text, a.x_post, a.backfill, a.processing_state,
            s.id AS source_id, s.name AS source_name, s.signal_group_id, (s.tier = 'T1') AS first_party, s.participation_mode
     FROM articles a JOIN sources s ON s.id = a.source_id WHERE a.id = ${articleId}`;
@@ -445,7 +474,7 @@ async function decide(
   const source = { id: a.source_id, signal_group_id: a.signal_group_id };
 
   // Manual decisions always win over any model decision.
-  const manual = await manualDecision(sql, articleId);
+  const manual = !recovery && await manualDecision(sql, articleId);
   if (manual) {
     await sql.begin(async (tx) => {
       await lockCurrentRevision(tx, articleId, a.revision);
@@ -456,7 +485,7 @@ async function decide(
     return { verdict: "manual", factId: manual.factId };
   }
 
-  const [an] = await sql<{
+  const [an] = await db<{
     input_revision: number;
     relevance: string | null;
     title_zh: string | null;
@@ -474,6 +503,9 @@ async function decide(
   const composite = an?.composite === true;
   const unsupported = unsupportedMaterial(an?.output);
   const historical = isHistorical(a);
+  if (recovery && (composite || unsupported || historical || an?.relevance !== "pass")) {
+    throw new RecoveryGroupRejected("non-single or unsupported grouping input");
+  }
   const left = composite || unsupported || historical
     ? await sql.begin(async (tx) => {
         await lockCurrentRevision(tx, articleId, a.revision);
@@ -482,7 +514,7 @@ async function decide(
     : [];
   for (const sid of left) activeEditorialIndex.invalidateStory(sid);
 
-  const reader = a.participation_mode === "editorial" ? await readerOf(articleId) : null;
+  const reader = a.participation_mode === "editorial" ? await readerOf(articleId, db) : null;
   const frame = (an?.output?.fact ?? null) as Record<string, any> | null;
   const title = an?.title_zh || a.title;
   const rawConditions = Array.isArray(frame?.conditions)
@@ -549,7 +581,7 @@ async function decide(
   }
 
   // Established membership: revisions keep their fact and only recheck Plane 4 when materially changed.
-  const kept = !composite ? await currentMembership(articleId) : null;
+  const kept = !recovery && !composite ? await currentMembership(articleId) : null;
   if (kept) {
     if (!recheckSelection) {
       const runKept = async () => {
@@ -638,7 +670,7 @@ async function decide(
   });
 
   let queryVec: Int8Vector | null = null;
-  if (embeddingsAvailable()) {
+  if (!recovery && embeddingsAvailable()) {
     try {
       queryVec = await embedEditorialText(articleId, embedText);
     } catch (error) {
@@ -647,7 +679,7 @@ async function decide(
     }
   }
 
-  await activeEditorialIndex.ensureLoaded();
+  if (!recovery) await index.ensureLoaded();
 
   const receipts: number[] = [];
 
@@ -744,7 +776,7 @@ async function decide(
   const blockedFactIds = new Set<number>();
 
   const matchSingle = async (): Promise<SingleMatch> => {
-    const { sameUrl, referenced } = await relatedPosts(a);
+    const { sameUrl, referenced } = await relatedPosts(a, recovery);
     let verdict: GroupResult["verdict"] = "new-story";
     let factId: number | null = null;
     let storyId: number | null = null;
@@ -757,14 +789,14 @@ async function decide(
       storyId = Number(sameUrl.story_id);
       decisionCandidates.push({ id: factId, score: 1, relation: "SAME_OCCURRENCE", confidence: 1 });
     } else {
-      const recalledFacts = activeEditorialIndex
+      const recalledFacts = index
         .recallFactCandidates(sig, queryVec, 24)
         .filter((f) => !blockedFactIds.has(f.factId));
       const seenFactIds = new Set(recalledFacts.map((f) => f.factId));
       for (const ref of referenced) {
         const fid = Number(ref.fact_id);
         if (!seenFactIds.has(fid) && !blockedFactIds.has(fid)) {
-          const indexed = activeEditorialIndex.getFact(fid);
+          const indexed = index.getFact(fid);
           if (indexed) {
             recalledFacts.push(indexed);
             seenFactIds.add(fid);
@@ -800,15 +832,16 @@ async function decide(
           factPlan.grayCandidates.map((g) => ({
             factId: g.factId,
             storyId: g.storyId,
-            factTitle: activeEditorialIndex.getFact(g.factId)?.factTitle ?? "",
+            factTitle: index.getFact(g.factId)?.factTitle ?? "",
             score: g.cos || g.sim,
           })),
+          recovery,
         );
         if (cands.length > 0) {
           const uncached = cands.filter((c) => !cachedFactVerdicts.has(c.factId));
           if (uncached.length > 0) {
             try {
-              const judged = await judgeGray(articleId, queryView, uncached, "fact");
+              const judged = await judgeGray(articleId, queryView, uncached, "fact", recovery);
               receipts.push(judged.receiptId);
               for (const [fid, v] of judged.verdicts) cachedFactVerdicts.set(fid, v);
             } catch (error) {
@@ -833,7 +866,7 @@ async function decide(
                 relation: v.relation,
                 confidence: v.confidence,
               });
-              const core = activeEditorialIndex.getStoryCore(c.storyId);
+              const core = index.getStoryCore(c.storyId);
               if (!core || core.factId === c.factId) judgedStoryIds.add(c.storyId);
             }
 
@@ -841,7 +874,7 @@ async function decide(
               (c) => (verdicts.get(c.factId)?.confidence ?? 0) >= GRAY_SAME_OCC_MIN_CONF,
             );
             if (occ) {
-              const targetFact = activeEditorialIndex.getFact(occ.factId);
+              const targetFact = index.getFact(occ.factId);
               const compat = targetFact ? completeLinkFactCompatible(sig, targetFact) : null;
               // Guardrail #3b: GRAY_FACT explicitly allows LLM-confirmed DIFF_OCC recovery within fact span,
               // while still refusing HARD_D / HARD_M if concurrent evidence arrived during judgeGray.
@@ -867,7 +900,7 @@ async function decide(
 
       // Story Core Launch Anchor attachment (bounded star-graph, zero multi-hop chaining).
       if (factId === null && storyId === null) {
-        const storyCores = activeEditorialIndex
+        const storyCores = index
           .recallStoryCores(sig, queryVec, 16)
           .filter((core) => !judgedStoryIds.has(core.storyId) && !judgedFactIds.has(core.factId));
         // Include X reply/quote referenced story cores if not yet evaluated.
@@ -875,7 +908,7 @@ async function decide(
         for (const ref of referenced) {
           const sid = Number(ref.story_id);
           if (!seenStories.has(sid) && !judgedStoryIds.has(sid)) {
-            const core = activeEditorialIndex.getStoryCore(sid);
+            const core = index.getStoryCore(sid);
             if (core) {
               storyCores.push(core);
               seenStories.add(sid);
@@ -895,15 +928,16 @@ async function decide(
             storyPlan.grayCandidates.map((g) => ({
               factId: g.coreFactId,
               storyId: g.storyId,
-              factTitle: activeEditorialIndex.getFact(g.coreFactId)?.factTitle ?? "",
+              factTitle: index.getFact(g.coreFactId)?.factTitle ?? "",
               score: g.cos || g.sim,
             })),
+            recovery,
           );
           if (coreCands.length > 0) {
             const uncached = coreCands.filter((c) => !cachedStoryVerdicts.has(c.factId));
             if (uncached.length > 0) {
               try {
-                const judged = await judgeGray(articleId, queryView, uncached, "story");
+                const judged = await judgeGray(articleId, queryView, uncached, "story", recovery);
                 receipts.push(judged.receiptId);
                 for (const [fid, v] of judged.verdicts) cachedStoryVerdicts.set(fid, v);
               } catch (error) {
@@ -932,7 +966,7 @@ async function decide(
                 (c) => (verdicts.get(c.factId)?.confidence ?? 0) >= GRAY_SAME_STORY_MIN_CONF,
               );
               if (occ) {
-                const core = activeEditorialIndex.getFact(occ.factId);
+                const core = index.getFact(occ.factId);
                 const compatible = Boolean(core && !blockedFactIds.has(occ.factId) && completeLinkFactCompatible(sig, core).ok);
                 if (compatible) {
                   factId = occ.factId;
@@ -946,7 +980,7 @@ async function decide(
                 const dev = coreCands
                   .filter((c) => {
                     const v = verdicts.get(c.factId);
-                    return (developmentAnchor(c) || activeEditorialIndex.getStoryCore(c.storyId)?.factId === c.factId)
+                    return (developmentAnchor(c) || index.getStoryCore(c.storyId)?.factId === c.factId)
                       && v?.relation === "SAME_STORY"
                       && v.confidence >= GRAY_SAME_STORY_MIN_CONF;
                   })
@@ -971,7 +1005,7 @@ async function decide(
     const { decisionCandidates, selection, replaces } = ev;
 
     // Predict post-commit evidenceVersion so deferred rematch enqueues atomically inside the commit tx.
-    const existingTargetFact = factId !== null ? activeEditorialIndex.getFact(factId) : undefined;
+    const existingTargetFact = factId !== null ? index.getFact(factId) : undefined;
     const predictedEvidenceVersion = !existingTargetFact
       ? 1
       : existingTargetFact.evidenceVersion
@@ -983,8 +1017,20 @@ async function decide(
     // Atomic write under the article's row lock: membership, heat, decision, markGrouped, receipts,
     // public projection, echo retirement, and deferred rematch all commit or roll back together.
     const written = await sql.begin(async (tx) => {
+      if (recovery) {
+        await lockRecoveryGraph(tx);
+        await verifyRecoverySnapshot(tx, recovery);
+        const { graph } = recovery;
+        if ((storyId !== null && !graph.storyIds.includes(storyId))
+          || (factId !== null && !graph.factIds.includes(factId))
+          || decisionCandidates.some((candidate) => !graph.factIds.includes(candidate.id))
+          || replaces?.ids.some((id) => !graph.articleIds.includes(id))) {
+          throw new RecoveryGroupRejected("unowned grouping target");
+        }
+        await checkRecoveryReceipts(tx, recovery.job);
+      }
       await lockCurrentRevision(tx, articleId, a.revision);
-      const lateManual = await manualDecision(tx, articleId);
+      const lateManual = !recovery && await manualDecision(tx, articleId);
       if (lateManual) {
         await markGrouped(articleId, a.revision, { addsValue: true, reason: "人工确认的归属" }, tx);
         for (const id of receipts) await completeReceipt(tx, id);
@@ -1005,6 +1051,7 @@ async function decide(
             AND p.visibility IS DISTINCT FROM 'withdrawn'
           LIMIT 1`;
         if (!liveFact) {
+          if (recovery) throw new RecoveryGroupRejected("fact lost its editorial evidence");
           resolvedFactId = null;
           verdict = "new-fact-in-story";
         }
@@ -1025,10 +1072,10 @@ async function decide(
         VALUES (${fact}, ${articleId}, ${role}, ${evidence}, ${observedAt})
         ON CONFLICT (fact_id, article_id) DO NOTHING`;
       await recordSignal(tx, story, articleId, source, "editorial", observedAt);
-      await recordDecision(tx, articleId, fact, story, verdict, decisionCandidates, receipts[0] ?? null);
+      const decisionId = await recordDecision(tx, articleId, fact, story, verdict, decisionCandidates, receipts[0] ?? null);
       await markGrouped(articleId, a.revision, selection, tx);
       for (const id of receipts) await completeReceipt(tx, id);
-      const followUp: RematchTask = {
+      const followUp: RematchTask | undefined = recovery ? undefined : {
         articleId,
         factId: fact,
         storyId: story,
@@ -1037,7 +1084,15 @@ async function decide(
         minScore: THRESHOLDS.signalMinCos,
         tweetId: a.x_post?.tweetId ?? undefined,
       };
-      const pub = await finalizePublicationTx(tx, articleId, replaces, { defer: deferRematch, task: followUp });
+      if (recovery) await recordRecoveryMember(tx, recovery.job, { storyId: story, factId: fact, decisionId });
+      const scope = recovery && {
+        ...recovery.graph,
+        articleIds: [...recovery.graph.articleIds, articleId],
+        storyIds: [...recovery.graph.storyIds, story],
+        factIds: [...recovery.graph.factIds, fact],
+      };
+      const pub = await finalizePublicationTx(tx, articleId, replaces, followUp && { defer: deferRematch, task: followUp }, scope);
+      if (recovery) await recoveryGraph(tx);
       return { manual: null, factId: fact, storyId: story, pub, followUp };
     });
 
@@ -1046,14 +1101,16 @@ async function decide(
       return { verdict: "manual", factId: written.manual.factId };
     }
 
+    if (recovery) return { verdict, factId: written.factId!, storyId: written.storyId!, retired: written.pub.retired };
+
     // Update in-memory ActiveEditorialIndex + 60d selected pool atomically inside the commit lock
     // so the very next concurrent commit immediately observes this fact and card.
-    activeEditorialIndex.upsertMember(written.factId!, written.storyId!, sig, queryVec, {
+    index.upsertMember(written.factId!, written.storyId!, sig, queryVec, {
       factTitle: newTitle,
       selected: Boolean(written.pub.shown?.selected && written.pub.shown.visibility === "public"),
     });
     syncSelectedIndexAfterCommit(articleId, written.factId!, a.source_id, a.discovered_at, embedText, a.title, queryVec, written.pub);
-    const actualEvidenceVersion = activeEditorialIndex.getFact(written.factId!)?.evidenceVersion ?? predictedEvidenceVersion;
+    const actualEvidenceVersion = index.getFact(written.factId!)?.evidenceVersion ?? predictedEvidenceVersion;
     if (written.followUp) written.followUp.evidenceVersion = actualEvidenceVersion;
 
     return {
@@ -1080,7 +1137,7 @@ async function decide(
       if (!reader) return { selection: NO_SELECTED_COVERAGE };
       if (!plane4 || (plane4.usedFactCardBypass && factId !== plane4.factId)) {
         const before = receipts.length;
-        const resolved = await resolvePlane4(reader, factId, queryView, queryVec, a.body_text, receipts);
+        const resolved = await resolvePlane4(reader, factId, queryView, queryVec, a.body_text, receipts, { recovery });
         const usedFactCardBypass = receipts.length === before
           && factId !== null
           && ((!isIndependentSelectedSource(a.source_id) && resolved.selection.reason === "同一新闻的代表报道候选")
@@ -1092,13 +1149,19 @@ async function decide(
       // foldable ordinary selected card, honor the exact `factHasCard` contract at ¥0 without re-calling LLM.
       // Never apply to author echo accounts (`independentOfEcho`), whose independent-article suppression takes priority.
       if (factId !== null && factId !== plane4.factId && !isIndependentSelectedSource(a.source_id) && !independentOfEcho(a.source_id)) {
-        if (await factHasCard(factId, articleId)) {
+        if (await factHasCard(factId, articleId, recovery)) {
           plane4 = { selection: { addsValue: true, reason: "同一新闻的代表报道候选" }, usedFactCardBypass: true, factId };
           return { selection: plane4.selection };
         }
       }
       return { selection: plane4.selection, replaces: plane4.replaces };
     };
+
+    if (recovery) {
+      const match = await matchSingle();
+      const selection = await ensurePlane4(match.factId);
+      return withEditorialCommitLock(() => commitSingleLocked({ ...match, ...selection }));
+    }
 
     for (let attempt = 0; attempt <= MAX_CONFLICT_RETRIES; attempt++) {
       if (attempt === MAX_CONFLICT_RETRIES) {
@@ -1108,16 +1171,16 @@ async function decide(
           return commitSingleLocked({ ...match, selection, replaces });
         });
       }
-      const snapshotVersion = activeEditorialIndex.mutationVersion;
+      const snapshotVersion = index.mutationVersion;
       const match = await matchSingle();
       const { selection, replaces } = await ensurePlane4(match.factId);
       const ev: SingleEvaluation = { ...match, selection, replaces };
       const attemptRes = await withEditorialCommitLock(async () => {
-        const drift = activeEditorialIndex.mutationsSince(snapshotVersion);
+        const drift = index.mutationsSince(snapshotVersion);
         // If an editor merged/retired our chosen existing target story mid-flight, let commitSingleLocked's
         // DB row lock fail fast ("Grouping target changed; retry against the current story") rather than
         // burning a second LLM call inside the same job attempt.
-        if (ev.storyId !== null && !activeEditorialIndex.getStoryCore(ev.storyId)) {
+        if (ev.storyId !== null && !index.getStoryCore(ev.storyId)) {
           return { retry: false as const, decision: await commitSingleLocked(ev) };
         }
         if (drift.overflow || (drift.hadReset && ev.storyId === null)) return { retry: true as const };
@@ -1125,7 +1188,7 @@ async function decide(
         // Complete-link compatibility recheck whenever our chosen fact gained new evidence mid-flight
         // (either via in-process commit drift or via DB sync/reloadDirty reset).
         if (ev.factId !== null) {
-          const updatedFact = activeEditorialIndex.getFact(ev.factId);
+          const updatedFact = index.getFact(ev.factId);
           if (!updatedFact) return { retry: true as const };
           if (ev.verdict === "same-fact" && (drift.hadReset || drift.factIds.has(ev.factId))) {
             const compat = completeLinkFactCompatible(sig, updatedFact);
@@ -1145,7 +1208,7 @@ async function decide(
         if (ev.factId === null && drift.factIds.size > 0) {
           const newFacts = [...drift.factIds]
             .filter((id) => !blockedFactIds.has(id))
-            .map((id) => activeEditorialIndex.getFact(id))
+            .map((id) => index.getFact(id))
             .filter((f): f is IndexedFact => !!f);
           if (newFacts.length > 0) {
             const deltaFact = evaluateFactAttach(sig, queryVec, newFacts);
@@ -1182,7 +1245,7 @@ async function decide(
             } else if (deltaFact.kind === "GRAY_FACT") {
               return { retry: true as const };
             } else if (!isRollingUrl(a.url) || a.x_post?.replyTo || quotedTweetId(a.x_post)) {
-              const lateRelated = await relatedPosts(a);
+              const lateRelated = await relatedPosts(a, recovery);
               if (lateRelated.sameUrl || lateRelated.referenced.some((r) => drift.factIds.has(Number(r.fact_id)))) {
                 return { retry: true as const };
               }
@@ -1192,7 +1255,7 @@ async function decide(
 
         if (ev.factId === null && ev.storyId === null && drift.storyIds.size > 0) {
           const newCores = [...drift.storyIds]
-            .map((id) => activeEditorialIndex.getStoryCore(id))
+            .map((id) => index.getStoryCore(id))
             .filter((c): c is IndexedFact => !!c);
           if (newCores.length > 0) {
             const deltaStory = evaluateStoryAttach(sig, queryVec, newCores);
@@ -1217,7 +1280,7 @@ async function decide(
 
   const result = reader ? await withSelectionArbitrationLock(executeSingle) : await executeSingle();
 
-  if (result.storyId !== undefined) {
+  if (!recovery && result.storyId !== undefined) {
     const redirected = await redirectEmptiedStories(articleId, result.storyId);
     if (redirected.length) result.redirected = redirected;
   }

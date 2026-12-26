@@ -107,6 +107,8 @@ export interface GuardedFetchOptions {
   truncate?: boolean;
   /** Follow redirects manually so every hop passes the SSRF guard. */
   maxRedirects?: number;
+  /** If the first response redirects, follow only this status and exact destination. */
+  expectedRedirect?: { status: number; url: string };
   /** Keeps every hop on the original origin when the URL itself may carry credentials (never relaxes the automatic rule). */
   redirectPolicy?: "same-origin";
   /** "egress" by default; see EgressRoute. */
@@ -350,6 +352,11 @@ export async function guardedFetch(input: string, opts: GuardedFetchOptions = {}
         if (hop >= maxRedirects) throw new Error("Too many redirects");
         const next = new URL(res.headers.get("location")!, url);
         if (originBound && next.origin !== initialOrigin) throw new Error("Blocked cross-origin redirect for a protected request");
+        if (hop === 0 && opts.expectedRedirect) {
+          const expected = opts.expectedRedirect;
+          if (res.status !== expected.status) throw new HttpStatusError(res.status, `Expected HTTP ${expected.status} redirect, got HTTP ${res.status}`);
+          if (next.href !== expected.url) throw new HttpStatusError(res.status, "Unexpected redirect destination");
+        }
         url = next;
         if (((res.status === 301 || res.status === 302) && method === "POST") || (res.status === 303 && method !== "GET" && method !== "HEAD")) {
           method = "GET";

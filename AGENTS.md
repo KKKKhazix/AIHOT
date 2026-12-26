@@ -14,7 +14,8 @@
 
 - Node.js 24 直接运行 TypeScript，后端没有构建步骤。npm workspaces：`apps/*`、`packages/*`、`industry`、`site`、`modules/*`。
 - 本机运行和 Docker 见 `docs/deploy.md`。
-- 改完至少跑：
+- 按 [贡献说明](CONTRIBUTING.md) 核实改动。只改说明或静态模板，核对链接、语法、命令与实际展示。会改变运行行为的提示词、脚本和配置按代码验证。保留仓库 CI 和合并检查。
+- 代码改动在独立测试环境运行以下检查，关闭采集、模型调用和外部推送，不接生产库或真实付费服务。站点启动后再做最后一项冒烟检查。
   ```bash
   npm run typecheck
   DATABASE_URL=postgres://127.0.0.1:5432/<名字>_test npm test   # 名字必须以 _test 或 _ci 结尾；没有会自动建好并迁移，账号要能建库

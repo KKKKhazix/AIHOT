@@ -16,6 +16,7 @@ import { AVIF_MODE_SUFFIX } from "@aihot/contracts/site";
 import { IMAGE_WIDTHS, AVIF_MODES } from "./renditions.ts";
 import { GIF_VIDEO_MODE, isGifUrl, X_VIDEO_MODE } from "./imgproxy.ts";
 import { isXVideoUrl } from "../lib/video-url.ts";
+import { relocatedImage } from "./relocated.ts";
 import { recordUpstream, upstreamAllowed } from "./upstream.ts";
 
 // Bound libvips native thread pool and operation cache so media transcoding stays within predictable CPU and memory.
@@ -349,8 +350,6 @@ function original(url: string, maxBytes = PROXY_MAX_BYTES, preferGif = false): P
 }
 
 async function fetchOriginal(url: string, maxBytes: number, preferGif = false): Promise<GuardedResponse> {
-  const allowed = upstreamAllowed();
-  if (!allowed.ok) throw new ImageBudgetExceeded(allowed.reason);
   const video = isXVideoUrl(url);
   // Request image/gif ahead of WebP/AVIF for .gif URLs so auto-format CDNs do not convert GIFs to
   // WebP/AVIF before animation handling or FFmpeg MP4 transcoding runs.
@@ -358,12 +357,26 @@ async function fetchOriginal(url: string, maxBytes: number, preferGif = false): 
     : preferGif ? "image/gif,image/*;q=0.8"
     : "image/avif,image/webp,image/*,*/*;q=0.8";
   const source = originalImageSource(url);
-  const res = await guardedFetch(source, {
-    timeoutMs: 20_000, maxBytes,
-    headers: { accept },
-    ...(video || source !== url ? { redirectPolicy: "same-origin" as const } : {}),
-  });
-  recordUpstream(res.body.length);
+  const deadline = Date.now() + 20_000;
+  async function read(target: string, page = false) {
+    const allowed = upstreamAllowed();
+    if (!allowed.ok) throw new ImageBudgetExceeded(allowed.reason);
+    const response = await guardedFetch(target, {
+      timeoutMs: Math.max(1, deadline - Date.now()), maxBytes: page ? 2 * 1024 * 1024 : maxBytes,
+      headers: { accept: page ? "text/html" : accept },
+      ...(video || target !== url ? { redirectPolicy: "same-origin" as const } : {}),
+    });
+    recordUpstream(response.body.length);
+    return response;
+  }
+  let res = await read(source);
+  if (res.status === 404 && !video && source === url) {
+    const moved = await relocatedImage(url, async page => {
+      const article = await read(page, true);
+      if (article.status === 200 && /^text\/html\b/i.test(article.headers.get("content-type") ?? "")) return article.text();
+    });
+    if (moved) res = await read(moved);
+  }
   if (res.status !== 200) throw new HttpStatusError(res.status, `upstream ${res.status}`);
   if (res.body.length > PROXY_MAX_BYTES && res.body.toString("ascii", 0, 3) !== "GIF") throw new Error("large preview source is not GIF");
   return res;

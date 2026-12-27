@@ -24,8 +24,9 @@ import * as cheerio from "cheerio";
 import { reportDateLabel, type ReportCitation, type ReportDetail, type ReportKind } from "@aihot/contracts/reports";
 import type { FeedItemSummary, SiteItemDetail, StoryDetail, TopicPage } from "@aihot/contracts/site";
 import { ENGLISH } from "@aihot/contracts/english";
+import { englishPages, registeredPages } from "@aihot/contracts/reader-pages";
 import { parsePoolTab } from "@aihot/contracts/pool-filters";
-import { SEO_TITLES, SITE, withSubject } from "@aihot/site";
+import { ABOUT, SEO_TITLES, SITE, withSubject } from "@aihot/site";
 import { articleLd, readFilters, reportHubLd, reportLd, storyArticleLd } from "../apps/web/app/lib/seo.ts";
 import { dateLine } from "../apps/web/app/features/report/format.ts";
 import { startWebServer, type WebServer } from "../apps/web/tests/web-server.ts";
@@ -276,6 +277,37 @@ test("the homepage ties the founder to every public profile the site lists", asy
   if (!founder) return assert.equal("founder" in organization, false);
   assert.deepEqual((organization.founder as Record<string, unknown>).sameAs, founder.sameAs);
 });
+
+test("About links the same publisher and founder across languages and keeps coverage separate from identity", async () => {
+  const { references }: typeof ABOUT & { references?: { alsoFounded?: { url: string }; coverage: readonly { url: string }[]; data: readonly { path: string }[] } } = ABOUT;
+  for (const prefix of ENGLISH ? ["", "/en"] : [""]) {
+    const $ = await page(prefix + "/about");
+    const nodes = structured($);
+    const about = nodes.find(n => n["@type"] === "AboutPage")!;
+    const org = nodes.find(n => n["@type"] === "Organization")!;
+    assert.equal(about.url, web.origin + prefix + "/about");
+    assert.deepEqual(about.mainEntity, { "@id": org["@id"] });
+    const hrefs = $("#references a").toArray().map(a => $(a).attr("href")!);
+    const urls = references?.coverage.map(c => c.url) ?? [];
+    assert.deepEqual(about.citation ?? [], urls);
+    assert.deepEqual(hrefs.filter(h => h.startsWith("https:")), urls);
+    const local = hrefs.filter(h => h.startsWith("/"));
+    const registered = prefix ? englishPages() : registeredPages();
+    assert.deepEqual(local, references?.data.filter(d => registered.includes(d.path)).map(d => prefix + d.path) ?? []);
+    assert.deepEqual(about.relatedLink ?? [], local.map(h => web.origin + h));
+    const founder = org.founder as { sameAs?: string[]; affiliation?: { url: string; founder: unknown }; "@id"?: string } | undefined;
+    for (const url of urls) {
+      assert.ok(!(org.sameAs as string[] | undefined)?.includes(url));
+      assert.ok(!founder?.sameAs?.includes(url));
+    }
+    if (references?.alsoFounded && ABOUT.maker && SITE.organization.founder) {
+      assert.equal(founder?.["@id"], web.origin + "/about#maker");
+      assert.equal(founder?.affiliation?.url, references.alsoFounded.url);
+      assert.deepEqual(founder?.affiliation?.founder, { "@id": founder?.["@id"] });
+    }
+  }
+});
+
 test("article metadata names its publisher, has a representative image and a date, and does not invent an update timestamp", async () => {
   const $ = await page(`/items/${item.id}`);
   const article = structured($).find((entry) => entry["@type"] === "NewsArticle")!;

@@ -17,7 +17,7 @@ import { PhoneBar } from "../components/shell/PhoneBar";
 import type { Screen } from "../components/shell/screens";
 import { webModules } from "../site-modules";
 import { Link } from "../lib/link";
-import { apiIn, L, localeOf, translator, useLocale, useT, type Text, type Translate } from "../lib/i18n";
+import { apiIn, L, localeOf, translator, useLocale, useT, type Translate } from "../lib/i18n";
 
 export const handle: Screen = { tab: "me", name: L("收藏", "Saved") };
 
@@ -134,15 +134,6 @@ export default function StarredPage() {
     }
   };
 
-  // Imports from elsewhere that the site's modules offer.
-  const importFrom = (run: () => Promise<{ ok: boolean; text: Text }>) =>
-    run().then(
-      (r) => setNotice({ kind: r.ok ? "ok" : "error", text: t(r.text) }),
-      (err: Error) => setNotice({ kind: "error", text: err.message }),
-    );
-  // A module's import named in Chinese only (its site was Chinese only) stays off English pages.
-  const imports = webModules().flatMap((m) => m.starredImports ?? []).filter((i) => locale === "zh" || typeof i.label !== "string");
-
   const action = "inline-flex min-h-11 items-center text-ui-caption-lg text-ink-3 transition-colors hover:text-accent lg:min-h-0 touch:min-h-11";
   const Account = webModules().find((m) => m.account)?.account;
   const localNote = <p className="rounded-tile border border-line bg-surface px-4 py-2.5 text-ui-caption-lg text-ink-3">{t("不用登录，收藏直接存在这个浏览器里；清除浏览器数据或换设备都不会同步，换设备前可以先导出备份。", "No sign-in needed: saved items are kept in this browser. They don't carry over if you clear browser data or switch devices, so export a backup before you switch.")}</p>;
@@ -155,11 +146,6 @@ export default function StarredPage() {
           <p className="mt-1.5 text-ui-label text-ink-3">{t(`收藏的 ${SITE.name} 内容，适合稍后阅读和回看。`, `What you've saved on ${SITE.name}, to read later or come back to.`)}</p>
         </div>
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1 sm:pt-1.5">
-          {imports.map((i) => (
-            <button key={t(i.label)} type="button" onClick={() => importFrom(i.run)} className={action}>
-              {t(i.label)}
-            </button>
-          ))}
           <button type="button" onClick={() => fileRef.current?.click()} className={action}>
             {t("导入文件", "Import file")}
           </button>

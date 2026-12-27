@@ -72,8 +72,6 @@ export interface AgentPart {
   resources?: Array<[label: Text, href: string, note: Text]>;
   /** The MCP panel's tool table: its tools. */
   tools?: Array<{ name: string; does: Text; ask: Text }>;
-  /** The MCP panel's 连不上怎么办: entries after the engine's first. */
-  mcpTroubles?: Text[];
   /** What the RSS panel's opening sentence goes on to say, a clause each after "；". */
   rssLead?: Text[];
   /** The API panel's table: a group of its addresses. */
@@ -128,8 +126,6 @@ export interface WebModule {
   root?: {
     /** An inline script in <head>, after the theme's: it runs before the page paints. */
     bootScript?: string;
-    /** Above the page's content. */
-    Top?: ComponentType;
     /** After the page. */
     Bottom?: ComponentType;
     /** Headers for a counted page, sent to the API after its HTTP status is known. */
@@ -137,8 +133,6 @@ export interface WebModule {
   };
   /** Paths of the marks it serves that are drawn in white, for a dark tile (components/BrandMark.tsx). */
   darkMarks?: string[];
-  /** The starred page (routes/starred.tsx): buttons ahead of 导入文件 that bring stars in from elsewhere, each resolving to the line it reports. */
-  starredImports?: Array<{ label: Text; run: () => Promise<{ ok: boolean; text: Text }> }>;
   /**
    * The feedback page (routes/feedback.tsx): a draft kept elsewhere in this browser, read when the page
    * keeps none of its own ({ content, email, pageUrl }), and cleared once its own is saved or sent.

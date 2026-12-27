@@ -14,7 +14,9 @@ test("every configured company has a path from fact subject to its own page, ind
     const subject = ENTITIES[entityId]!.name;
     assert.equal(entityIdentity(subject), entityId);
     const tags = project({ owner: entityId, factSubject: subject });
-    assert.deepEqual(matchTopicSlugs({ title: "新进展", originalTitle: null, tags }), [slug]);
+    // The Alibaba entity covers more products than the reader's Qwen topic.
+    assert.deepEqual(matchTopicSlugs({ title: "新进展", originalTitle: null, tags }), slug === "qwen" ? [] : [slug]);
+    assert.ok(matchTopicSlugs({ title: subject + " 新进展", originalTitle: null, tags }).includes(slug));
     assert.strictEqual(project({ owner: entityId, factSubject: subject, tags }), tags);
   }
 });

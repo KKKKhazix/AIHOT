@@ -19,7 +19,7 @@ import { sha256 } from "../lib/ids.ts";
 import { cacheNotifyEpoch, isCacheNotifyConnected, matchesCacheScope, registerLocalCacheInvalidator } from "../lib/cache-notify.ts";
 import { indexTags } from "./topics.ts";
 
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 const DOC_ROWS2 = 1024, DOC_ROWS3 = 4096, DOC_TOTAL_ROWS = 256 + DOC_ROWS2 + DOC_ROWS3;
 const SAFETY_SYNC_MS = 60_000, MAX_DELTA_ROWS = 500;
 const WORKER_DEBOUNCE_MS = 60_000, WORKER_REFRESH_INTERVAL_MS = 15 * 60_000;

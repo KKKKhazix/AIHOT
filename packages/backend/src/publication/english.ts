@@ -222,6 +222,10 @@ export async function inEnglish<T>(value: T, overlay: Overlay<T>): Promise<T> {
 const source = <S extends SourceRef>(s: S, c: Copy): S => ({ ...s, name: c.one("name", s.name) });
 const participant = (p: HotParticipant, c: Copy): HotParticipant => ({ ...p, name: c.one("name", p.name) });
 const topicLink = <L extends TopicLink>(t: L): L => ({ ...t, name: topicName(t.slug, t.name, "en") });
+// A profile can have a shorter English name than its parent topic (OpenAI vs OpenAI / ChatGPT).
+// Resolve Chinese names from the glossary before gathering translations, even on a cold page.
+const historyName = (slug: string, name: string) => needsEnglish(name) ? topicName(slug, name, "en") : name;
+const historyLink = (t: TopicLink) => ({ ...t, name: historyName(t.slug, t.name) });
 const topicGroup = (g: TopicGroup): TopicGroup => ({ ...g, ...(TOPIC_GROUP_EN[g.key] ?? {}) });
 
 export function feedItem(it: FeedItemSummary, c: Copy): FeedItemSummary {
@@ -262,7 +266,7 @@ export const timeline: Overlay<TimelineResponse> = (r, c) => ({
   hot: r.hot && r.hot.map((h) => hotStrip(h, c)),
 });
 
-export const pool: Overlay<PoolResponse> = (r, c) => ({ ...r, ...(r.historyTopic ? { historyTopic: { ...r.historyTopic, name: c.one("name", r.historyTopic.name) } } : {}), items: r.items.map((it) => feedItem(it, c)) });
+export const pool: Overlay<PoolResponse> = (r, c) => ({ ...r, ...(r.historyTopic ? { historyTopic: historyLink(r.historyTopic) } : {}), items: r.items.map((it) => feedItem(it, c)) });
 
 /**
  * An article page in English. Its body is the original (the route asks for it); the Chinese translation is not
@@ -449,11 +453,12 @@ export const reportLatest: Overlay<ReportLatestPage> = async (r, c) => ({
 
 const historyCard = everyText<NonNullable<TopicSummary["history"]>>({ keep: ["aliases", "type"], names: ["name"] });
 const historyCopy = everyText<TopicHistory>({ keep: ["url", "slug", "id"], names: ["name", "source"] });
+export const topicHistory = (h: TopicHistory, c: Copy) => historyCopy({ ...h, related: h.related.map(historyLink) }, c);
 export const topicActivity = everyText<TopicActivity>({ keep: ["kind", "id"], names: ["source"] });
 
 const topicSummary = <S extends TopicSummary>(t: S, c: Copy): S => ({
   ...topicLink(t),
-  ...(t.history ? { history: historyCard(t.history, c) } : {}),
+  ...(t.history ? { history: historyCard({ ...t.history, name: historyName(t.slug, t.history.name) }, c) } : {}),
   definition: topicDefinition(t.slug, t.definition, "en"),
   brand: t.brand && !t.brand.src ? { ...t.brand, monogram: monogramOf(topicName(t.slug, t.name, "en")) } : t.brand,
   latest: t.latest && { ...t.latest, title: c.one("headline", t.latest.title, t.latest.id) },
@@ -463,7 +468,7 @@ export const topics: Overlay<TopicsResponse> = (r, c) => ({ groups: r.groups.map
 
 export const topicPage: Overlay<TopicPage> = (r, c) => ({
   ...r,
-  ...(r.history ? { history: historyCopy(r.history, c) } : {}),
+  ...(r.history ? { history: topicHistory(r.history, c) } : {}),
   topic: { ...topicSummary(r.topic, c), groupName: TOPIC_GROUP_EN[r.topic.group]?.name ?? r.topic.groupName },
   items: r.items.map((it) => feedItem(it, c)),
   ...(r.rows ? { rows: r.rows.map((row) => (row.developments ? { ...row, developments: row.developments.map((d) => groupReport(d, c)) } : row)) } : {}),

@@ -226,6 +226,8 @@ export function shouldEvictPath(pathname: string, scope: string): boolean {
 }
 
 const QUERYLESS_FILES = /^\/(?:robots\.txt|manifest\.webmanifest|openapi-v1\.json|openapi\.yaml|(?:en\/)?llms\.txt|sitemap\.xml|favicon\.ico|icon\.png|apple-icon\.png|aihot-logo\.svg|(?:en\/)?free-tokens\.md|\.well-known\/(?:security\.txt|ai-plugin\.json|skills\/index\.json)|(?:en\/)?feed\.xml|(?:en\/)?feed\/.*|(?:en\/)?leaderboard(?:\/.*)?\.md|(?:aihot-skill|sitemaps|contact)\/.*)$/;
+const RESEARCH_ROUTE = /^\/research(?:\/\d{4}-(?:0[1-9]|1[0-2]))?$/;
+const RESEARCH_EXPORT = /^\/(?:en\/)?research(?:\.md|\/\d{4}-(?:0[1-9]|1[0-2])\.(?:md|csv))$/;
 const SITE_QUERYLESS = /^\/(?:meta|contact|stats|changelog|topics|hot|free-tokens(?:\/ended)?|search\/suggestions|leaderboard(?:\/.+)?|items\/(?!availability$)[^/]+(?:\/original)?|stories\/[^/]+(?:\/followups)?|reports\/.+)$/;
 const HOME_PARAMS = new Set(["channel", "category", "tag", "q"]);
 const POOL_PARAMS = new Set([...HOME_PARAMS, "tab", "page"]);
@@ -244,7 +246,7 @@ function sortedKey(path: string, params: URLSearchParams, allow?: Set<string>, d
 
 /** Keep the wire path. Different spellings need not reach the same router endpoint. */
 export function originCacheKey(path: string, search: string): string | null {
-  if (!search || QUERYLESS_FILES.test(path)) return path;
+  if (!search || QUERYLESS_FILES.test(path) || RESEARCH_EXPORT.test(path)) return path;
   if (!path.startsWith("/api/v1/") && !path.startsWith("/api/site/")) return path + search;
   const params = new URLSearchParams(search);
   if (path === "/api/v1/selected/snapshot" && params.has("page")) return null;
@@ -252,7 +254,7 @@ export function originCacheKey(path: string, search: string): string | null {
     // Let the route handle NULs before dropping any parameters from the cache key.
     for (const [key, value] of params) if (key.includes("\0") || value.includes("\0")) return null;
     const route = path.replace(/^\/api\/site(?:\/en)?\//, "/");
-    if (SITE_QUERYLESS.test(route)) return path;
+    if (SITE_QUERYLESS.test(route) || RESEARCH_ROUTE.test(route)) return path;
     if (route === "/timeline") return sortedKey(path, params, TIMELINE_PARAMS);
     if (route === "/pool") return sortedKey(path, params, POOL_PARAMS);
     if (route === "/stories" || /^\/topics\/[^/]+$/.test(route)) return sortedKey(path, params, PAGE_PARAM);
@@ -264,6 +266,7 @@ export function originCacheKey(path: string, search: string): string | null {
 export function pageCacheKey(path: string, search: string): string {
   if (!search || QUERYLESS_FILES.test(path)) return path;
   const route = path.replace(/\.data$/, "").replace(/^\/en(?=\/|$)/, "") || "/";
+  if (RESEARCH_ROUTE.test(route)) return path;
   if (/^\/(?:hot|about|changelog|privacy|terms|more|starred|feedback|(?:items|story)\/.+|(?:daily|weekly|monthly|topics|stories|leaderboard|free-tokens|prompts)(?:\/.*)?)$/.test(route)) return path;
   const allow = route === "/" || route === "/_" ? HOME_PARAMS : route === "/all" ? POOL_PARAMS : undefined;
   return sortedKey(path, new URLSearchParams(search), allow, true);

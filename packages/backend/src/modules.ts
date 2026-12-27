@@ -5,6 +5,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { WorkOptions } from "pg-boss";
 import type { z } from "zod";
+import type { Text } from "@aihot/contracts/i18n";
 import type { MentionTarget } from "@aihot/contracts/mentions";
 import type { Brand } from "@aihot/contracts/site";
 import type { Db } from "./db.ts";
@@ -84,7 +85,7 @@ export interface LlmsLines {
   /** What the topics section's opening sentence goes on to say about the topic pages, a clause each after "；". */
   topics?: string[];
   /** Sentences after the access section's opening one. */
-  access?: string[];
+  access?: Text[];
   /** Its clients built on the Agent guide, by name: the guide's line says Agents without them read it, and that they read it too. */
   guideClients?: string[];
   /** Ways in of its own beside MCP, RSS and the API, a line each after the guide's. */
@@ -273,7 +274,7 @@ export interface ServerModule {
     /** Questions answered by a web page's Markdown representation, without an MCP tool. */
     pages?: Array<{ ask: string; where: string }>;
     /** The guide's "请求" list (how to ask), after the engine's first entry. */
-    requests?: string[];
+    requests?: Text[];
   };
   llms?: () => Promise<LlmsLines> | LlmsLines;
   sitemap?: {

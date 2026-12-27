@@ -2,7 +2,8 @@
 // with the feed filters they carry. The site's name and wording come from site/site.ts;
 //; its address from SITE_URL.
 import type { MetaDescriptor } from "react-router";
-import { STORY_INDEX_MIN_SOURCES, type StoryDetail, type TimelineFilters } from "@aihot/contracts/site";
+import { STORY_INDEX_MIN_SOURCES, type PoolFilters, type StoryDetail, type TimelineFilters } from "@aihot/contracts/site";
+import { parsePoolTab, poolTabValue } from "@aihot/contracts/pool-filters";
 import { REPORT_NAMES, REPORT_NAMES_EN, reportDateLabel, reportDateLabelEn, type ReportDetail } from "@aihot/contracts/reports";
 import { isCategoryKey, isChannelKey, sectionLabelIn, topicName } from "@aihot/contracts/taxonomy";
 import { SITE, subjectAfter, withSubject } from "@aihot/site";
@@ -87,18 +88,32 @@ export function filterKeep(f: Pick<TimelineFilters, "channel" | "category">): Re
   return { channel: f.channel === "all" ? null : f.channel, category: f.category };
 }
 
-/** Links in shared feed HTML carry only the destination's filters. Pagination starts over unless requested. */
-export function feedListPath(base: string, params: URLSearchParams, changes: Partial<Record<"q" | "tab" | "page" | "tag" | "category" | "channel", string | number | null>>) {
-  const q = base === "/all" ? params.get("q")?.trim().slice(0, 200) : null;
+type FeedChanges = Partial<Record<"q" | "tag" | "category" | "channel", string | null>> & {
+  page?: number | null;
+  tab?: "relevance" | "time" | null;
+  fields?: string[] | null;
+  minScore?: number | null;
+};
+
+/** Links carry only the destination's filters. Pagination starts over unless requested. */
+export function feedListPath(base: string, params: URLSearchParams, changes: FeedChanges) {
+  const { fields, minScore, tab, page, q = params.get("q")?.trim().slice(0, 200), ...quick } = changes;
+  const all = base === "/all";
+  const current = parsePoolTab(all ? params.get("tab") : null);
   return listPath(base, {
-    ...filterParams(readFilters(params)), q, tab: q && params.get("tab") === "relevance" ? "relevance" : null,
-    ...changes,
+    ...filterParams(readFilters(params)), ...quick, q: all ? q : null,
+    tab: all ? poolTabValue({
+      tab: q && (tab === undefined ? current.tab : tab) === "relevance" ? "relevance" : "time",
+      fields: fields === undefined ? current.fields : fields ?? undefined,
+      minScore: minScore === undefined ? current.minScore : minScore ?? undefined,
+    }) : null,
+    page,
   });
 }
 
 /** Filter combinations are browsing views; the unfiltered feed and its archive pages remain indexable. */
-export function hasFeedFilters(filters: TimelineFilters | undefined): boolean {
-  return !!filters && (filters.channel !== "all" || !!filters.category || !!filters.tag);
+export function hasFeedFilters(filters: PoolFilters | undefined): boolean {
+  return !!filters && (filters.channel !== "all" || !!filters.category || !!filters.tag || !!filters.fields?.length || filters.minScore !== undefined);
 }
 
 /** "Title · Site". */

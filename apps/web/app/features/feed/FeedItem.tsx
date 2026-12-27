@@ -33,11 +33,13 @@ export interface FeedItemProps {
   tagTopics?: Record<string, string>;
   /** Current topic page's slug, so cards there do not repeat a self-link tag. */
   currentTopicSlug?: string;
+  /** Show the fields that matched the reader's filters before other tags. */
+  fields?: string[];
   /** The time the item sits at in its list; phones show it in the source line (desktop: on the rail). */
   at?: string;
 }
 
-export const FeedItem = memo(function FeedItem({ item, group, developments, filters, read = false, onOpen, showTags = false, tagTopics, currentTopicSlug, at }: FeedItemProps) {
+export const FeedItem = memo(function FeedItem({ item, group, developments, filters, read = false, onOpen, showTags = false, tagTopics, currentTopicSlug, fields, at }: FeedItemProps) {
   const t = useT();
   const locale = useLocale();
   const isX = item.channel === "x" && !!item.x;
@@ -46,8 +48,9 @@ export const FeedItem = memo(function FeedItem({ item, group, developments, filt
     onOpen?.(item.id);
   };
   const folds = showsSources(group) || !!developments?.length;
+  const match = (tag: string) => Number(fields?.includes(tagTopics?.[tag] ?? ""));
   const tags = showTags
-    ? item.tags
+    ? (fields?.length ? [...item.tags].sort((a, b) => match(b) - match(a)) : item.tags)
         .flatMap((tag) => {
           if (currentTopicSlug && tagTopics?.[tag] === currentTopicSlug) return [];
           const label = displayTagIn(tag, locale);

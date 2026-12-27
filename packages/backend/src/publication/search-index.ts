@@ -10,8 +10,9 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { ENGLISH } from "@aihot/contracts/english";
+import { poolFieldTags } from "@aihot/contracts/pool-filters";
 import { CATEGORY_KEYS, toPublicApiCategory, type PublicApiCategoryKey } from "@aihot/contracts/taxonomy";
-import type { TimelineFilters } from "@aihot/contracts/site";
+import type { PoolFilters, TimelineFilters } from "@aihot/contracts/site";
 import { config } from "../config.ts";
 import { sql, type Db } from "../db.ts";
 import { sha256 } from "../lib/ids.ts";
@@ -1241,7 +1242,7 @@ export async function searchListedBySubstrings(
 
 export async function searchPoolIds(
   db: Db,
-  opts: { terms: readonly string[]; entityTag: string | null; tab: "time" | "relevance"; filters: TimelineFilters; now: Date; offset: number; limit: number; cap: number },
+  opts: { terms: readonly string[]; entityTag: string | null; tab: "time" | "relevance"; filters: PoolFilters; now: Date; offset: number; limit: number; cap: number },
 ): Promise<{ ids: string[]; total: number }> {
   const c = acquireHandle(await syncCorpus(db));
   try { return await searchPoolCorpus(c, opts); } finally { releaseHandle(c); }
@@ -1249,6 +1250,13 @@ export async function searchPoolIds(
 
 async function searchPoolCorpus(c: DiskCorpus, opts: Parameters<typeof searchPoolIds>[1]) {
   const compiled = compileTerms(opts.terms), nowMs = opts.now.getTime(), ov = snapshotOverlay(c), isTime = opts.tab === "time";
+  // Slots carry channel and category. Tags and the displayed score require the full row, before
+  // counting and pagination in either search order (both index rows and recent updates).
+  const { tag, fields, minScore } = opts.filters;
+  const fieldTags = poolFieldTags(fields);
+  const matchesRow = (pub: DocRow) => (minScore === undefined || (pub.score !== null && Math.round(pub.score) >= minScore))
+    && (!tag || hasTag(pub.tags, tag))
+    && (!fieldTags.length || fieldTags.some(t => hasTag(pub.tags, t)));
   const slotPred = makeSlotFilter(c, opts.filters, nowMs, !isTime && opts.entityTag === null);
   const { slots: baseSlots, anyBodyMask } = candidateBaseSlots(
     c, compiled, opts.entityTag, ov.enOverrides, ov.allowedOverride, ov.overriddenSlots, isTime, slotPred,
@@ -1267,7 +1275,7 @@ async function searchPoolCorpus(c: DiskCorpus, opts: Parameters<typeof searchPoo
       if (di >= deltas.length) { pub = curBase!; curBase = await nextBase(); }
       else if (curBase === null || compareTimeDesc(deltas[di]!, curBase) < 0) { pub = deltas[di++]!; }
       else { pub = curBase; curBase = await nextBase(); }
-      if (opts.filters.tag && !hasTag(pub.tags, opts.filters.tag)) continue;
+      if (!matchesRow(pub)) continue;
       const hasSubject = opts.entityTag !== null && hasTag(pub.tags, opts.entityTag);
       let pageHit = hasSubject, countHit = hasSubject;
       if (!hasSubject) {
@@ -1286,7 +1294,7 @@ async function searchPoolCorpus(c: DiskCorpus, opts: Parameters<typeof searchPoo
 
   const scored: Array<{ id: string; rel: number; tie: number; timelineAtMs: number }> = [];
   const evaluate = (pub: DocRow, bodyMatches?: readonly number[]) => {
-    if (opts.filters.tag && !hasTag(pub.tags, opts.filters.tag)) return;
+    if (!matchesRow(pub)) return;
     const hasSubject = opts.entityTag !== null && hasTag(pub.tags, opts.entityTag);
     if (pub.has_pool !== 1 && !hasSubject) return;
     const enTitle = resolveEn(c, ov.enOverrides, ov.allowedOverride, pub.title_zh_hash, pub.en_title, pub.en_title_orig, pub.en_title_allowed);

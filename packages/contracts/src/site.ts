@@ -144,6 +144,11 @@ export interface TimelineFilters {
   tag: string | null;
 }
 
+export interface PoolFilters extends TimelineFilters {
+  fields?: string[];
+  minScore?: number;
+}
+
 export interface TimelineResponse {
   filters: TimelineFilters;
   cards: TimelineCard[];
@@ -153,7 +158,7 @@ export interface TimelineResponse {
 }
 
 export interface PoolResponse {
-  filters: TimelineFilters & { q: string | null; tab: "time" | "relevance" };
+  filters: PoolFilters & { q: string | null; tab: "time" | "relevance" };
   items: FeedItemSummary[];
   /** Of the items' tags, each that is a topic's own, with that topic's slug. */
   tagTopics?: Record<string, string>;

@@ -1,5 +1,6 @@
 // Reader state kept in this browser. Existing readers' keys and saved formats must stay readable as-is.
 import type { StarredItem } from "@aihot/contracts/sync";
+import { parsePoolTab, poolTabValue, type PoolChoices } from "@aihot/contracts/pool-filters";
 import { ARTICLE_ID_PATTERN } from "@aihot/contracts/taxonomy";
 import { useEffect, useSyncExternalStore } from "react";
 import { beijingDate } from "@aihot/contracts/time";
@@ -16,6 +17,7 @@ export const KEYS = {
   changelogSeen: "aihot-changelog-seen-version",
   feedbackDraft: "aihot-feedback-draft-v1",
   recentSearches: "aihot-recent-searches",
+  poolFilters: "aihot-pool-filters",
   englishHint: "aihot-english-hint-dismissed",
 } as const;
 
@@ -109,6 +111,17 @@ export function createLocalStore<T>(key: string, parse: (raw: unknown) => T, non
       return saved;
     },
   };
+}
+
+/** Only an explicitly applied field/score choice, never the search or a visited URL. */
+export function saveLastPoolFilters({ fields, minScore }: PoolChoices) {
+  const value = poolTabValue({ fields, minScore });
+  if (value) writeRaw(KEYS.poolFilters, value);
+}
+
+export function readLastPoolFilters(): PoolChoices | null {
+  const { tab: _tab, ...choices } = parsePoolTab(readRaw(KEYS.poolFilters));
+  return choices.fields || choices.minScore !== undefined ? choices : null;
 }
 
 // starred

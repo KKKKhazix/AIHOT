@@ -2,6 +2,7 @@ import { useEffect } from "react";
 import { redirect, useLoaderData, useNavigation, useSearchParams } from "react-router";
 import type { Route } from "./+types/all";
 import type { PoolResponse } from "@aihot/contracts/site";
+import { parsePoolTab, poolTabValue } from "@aihot/contracts/pool-filters";
 import { displayTagIn } from "@aihot/contracts/taxonomy";
 import { SEO_TITLES, SITE, subjectAfter } from "@aihot/site";
 import { ENGLISH } from "@aihot/contracts/english";
@@ -9,7 +10,7 @@ import { beijingTime } from "@aihot/contracts/time";
 import { cachedPage, loadOr404, pagePathname } from "../lib/api.server";
 import { pageReuse } from "../lib/page-reuse";
 import { feedListPath, filterParams, hasFeedFilters, itemListLd, listPath, pageMeta, readFilters } from "../lib/seo";
-import { ActiveFilters, CategoryTabs, FeedBar, FilterButton, SearchField, TagClear } from "../features/feed/Filters";
+import { ActiveFilters, CategoryTabs, FeedBar, FilterButton, PoolFilterButton, PoolFilterSummary, SearchField, TagClear } from "../features/feed/Filters";
 import { PillTabs } from "../components/ui/Tabs";
 import { DayList, Pagination } from "../features/feed/DayList";
 import { EmptyState } from "../components/ui/Page";
@@ -33,7 +34,8 @@ export async function loader({ request }: Route.LoaderArgs) {
   const url = new URL(request.url);
   const locale = localeOf(pagePathname(request));
   const q = url.searchParams.get("q")?.trim().slice(0, 200) || null;
-  const tab = url.searchParams.get("tab") === "relevance" ? "relevance" : null;
+  const view = parsePoolTab(url.searchParams.get("tab"));
+  const tab = poolTabValue({ ...view, tab: q ? view.tab : "time" });
   // Older deep-paging parameters (deep, anchorAt) still open a normal page.
   const page = Math.min(Math.max(Number.parseInt(url.searchParams.get("page") ?? "1", 10) || 1, 1), 50);
   const data = await loadOr404<PoolResponse>(
@@ -55,7 +57,7 @@ export function meta({ loaderData, location }: Route.MetaArgs) {
   const f = loaderData?.data.filters;
   const q = f?.q;
   const page = loaderData?.data.page ?? 1;
-  const path = listPath("/all", { ...(f && filterParams(f)), q, tab: q && f?.tab === "relevance" ? "relevance" : null, page: page > 1 ? page : null });
+  const path = listPath("/all", { ...(f && filterParams(f)), q, tab: f && poolTabValue({ ...f, tab: q ? f.tab : "time" }), page: page > 1 ? page : null });
   const filtered = !!q || hasFeedFilters(f);
   const title = `${q ? t(`搜索：${q}`, `Search: ${q}`) : filtered ? t(ALL_TITLE) : t(SEO_TITLES.all, ENGLISH?.seoTitles.all ?? SEO_TITLES.all)}${page > 1 ? t(` · 第 ${page} 页`, ` · Page ${page}`) : ""}`;
   // The first page stands in search for the whole list; later pages only shift its reports along, and
@@ -90,11 +92,11 @@ export default function AllPage() {
   const busy = navigation.state === "loading" && !!navigation.location && pagePath(navigation.location.pathname) === "/all";
   const { channel, category } = filterParams(f);
   // A new search from here keeps the list's filter and, for a search, the chosen order (as the phone search does).
-  const keep = { channel, category, tab: f.q && params.get("tab") === "relevance" ? "relevance" : null };
+  const keep = { channel, category, tab: poolTabValue(f) };
   const searchTabHref = (tab: "time" | "relevance") => feedListPath("/all", params, { tab: tab === "relevance" ? tab : null });
   const shownTag = f.tag ? displayTagIn(f.tag, locale) : null;
-  const filtered = f.channel !== "all" || !!f.category || !!f.tag;
-  const clearFilters = feedListPath("/all", params, { category: null, channel: null, tag: null });
+  const filtered = hasFeedFilters(f);
+  const clearFilters = feedListPath("/all", params, { category: null, channel: null, tag: null, fields: null, minScore: null });
   const title = f.q ? t(`搜索“${f.q}”`, `Search: “${f.q}”`) : f.tag ? (shownTag ? `#${shownTag}` : t("标签筛选", "Tag filter")) : null;
   const updated = data.freshness && beijingTime(data.freshness);
   const found = data.total >= 2000 ? t("2000+", "2,000+") : formatCount(data.total, locale);
@@ -112,7 +114,7 @@ export default function AllPage() {
       {/* Phones: the feed bar, or for a search the query (tap to change it) and back to 全部. */}
       {f.q ? (
         <PhoneBar
-          back={{ to: "/all", label: ALL_BACK }}
+          back={{ to: feedListPath("/all", params, { q: null }), label: ALL_BACK }}
           center={
             <button type="button" onClick={(event) => openSearch(f.q ?? "", event.currentTarget)} className="flex h-11 min-w-0 max-w-full items-center gap-2 rounded-full bg-well px-3.5 text-ui-body text-ink ring-1 ring-inset ring-line-soft">
               <IconSearch size={16} className="shrink-0 text-ink-4" />
@@ -128,13 +130,15 @@ export default function AllPage() {
 
       {/* Desktop, as on 精选: the title, then one filter row with the search field aligned on the right. */}
       <div className="lg:flex lg:items-center lg:gap-1.5">
-        <h1 className="sr-only lg:not-sr-only lg:text-ui-heading-lg lg:font-semibold lg:leading-[1.3] lg:text-ink">{title ?? t(ALL_TITLE)}</h1>
+        <h1 className="sr-only lg:not-sr-only lg:min-w-0 lg:wrap-anywhere lg:text-ui-heading-lg lg:font-semibold lg:leading-[1.3] lg:text-ink">{title ?? t(ALL_TITLE)}</h1>
         {f.tag && !f.q && <TagClear base="/all" tag={f.tag} />}
+        <PoolFilterButton />
       </div>
       <div className="mb-5 mt-4 hidden items-center justify-between gap-4 lg:flex">
         <CategoryTabs base="/all" category={f.category} channel={f.channel} layoutId="all-cat-desk" className="min-w-0" />
         <SearchField defaultValue={f.q ?? ""} keep={keep} />
       </div>
+      <PoolFilterSummary />
 
       {f.q && (
         <div className="mb-3 mt-1 flex flex-wrap items-center justify-between gap-2 lg:mt-0">
@@ -185,7 +189,7 @@ export default function AllPage() {
             </EmptyState>
           </div>
         ) : (
-          <DayList items={data.items} todayCount={f.q ? null : data.todayCount} tagTopics={data.tagTopics} />
+          <DayList items={data.items} todayCount={f.q ? null : data.todayCount} tagTopics={data.tagTopics} fields={f.fields} />
         )}
       </div>
       <Pagination page={data.page} pageCount={data.pageCount} href={(p) => pageHref(params, p)} />

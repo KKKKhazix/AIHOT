@@ -482,7 +482,8 @@ export function loadTopicActivity(slug: string, now = new Date()) {
   if (topic) return historyFor(slug)?.activity(topic, now);
 }
 
-function summarize(t: Topic, index: TopicIndex, brands: Map<string, Brand>, live: Map<string, TopicMember>): TopicSummary {
+function summarize(t: Topic, index: TopicIndex, brands: Map<string, Brand>, live: Map<string, TopicMember>, last?: { date: string; title: string }): TopicSummary {
+  const card = historyFor(t.slug)?.cards.get(t.slug);
   const seats = index.bySlug.get(t.slug)!;
   const rows = index.rows.get(t.slug)!;
   const recent = recentCount(rows, index.at);
@@ -490,7 +491,7 @@ function summarize(t: Topic, index: TopicIndex, brands: Map<string, Brand>, live
   return {
     slug: t.slug,
     name: t.name,
-    history: historyFor(t.slug)?.cards.get(t.slug),
+    history: card && last ? { ...card, last: { date: last.date, title: last.title } } : card,
     group: t.group,
     definition: t.definition,
     brand: brands.get(t.slug) ?? null,
@@ -502,9 +503,13 @@ function summarize(t: Topic, index: TopicIndex, brands: Map<string, Brand>, live
 }
 
 export async function listTopicSummaries(): Promise<TopicsResponse> {
-  const [index, brands] = await Promise.all([topicIndex(), companyBrands()]);
+  const now = new Date();
+  const [index, brands, updates] = await Promise.all([
+    topicIndex(), companyBrands(), Promise.all(serverModules().map(m => m.topics?.history?.latest?.(now))),
+  ]);
+  const last = new Map(updates.flatMap(u => u ? [...u] : []));
   const live = await currentSeats(TOPICS.flatMap((t) => index.bySlug.get(t.slug)!.slice(0, LATEST_CANDIDATES).map((s) => s.id)), new Date(), TOPICS, index);
-  return { groups: TOPIC_GROUPS, topics: TOPICS.map((t) => summarize(t, index, brands, live)) };
+  return { groups: TOPIC_GROUPS, topics: TOPICS.map((t) => summarize(t, index, brands, live, last.get(t.slug))) };
 }
 
 export interface TopicCount {
@@ -595,15 +600,15 @@ export async function loadTopicPage(slug: string, page: number, now?: Date): Pro
     poolTotal(topic, now),
     companyBrands(),
     currentSeats(recheck, at, [topic], now ? undefined : index),
-    page === 1 ? historyFor(slug)?.read(topic, at) : undefined,
+    historyFor(slug)?.read(topic, at),
   ]);
   // The rows as home assembles its own, from the seats still the topic's: a withdrawn or corrected one leaves.
   const cards = await assembleKeptRows(keptRows(listed, (id) => !!live.get(id)?.topics.includes(slug)), at);
   const groupName = TOPIC_GROUPS.find((g) => g.key === topic.group)?.name ?? "";
   const items = cards.map((c) => c.item);
   return {
-    topic: { ...summarize(topic, index, brands, live), groupName, poolTotal: pool },
-    ...(history ? { history } : {}),
+    topic: { ...summarize(topic, index, brands, live, history?.events.at(-1)), groupName, poolTotal: pool },
+    ...(page === 1 && history ? { history } : {}),
     modules: Object.fromEntries(parts.map((part) => [part.name, part.part(live)])),
     items,
     rows: cards.map((c) => ({ anchorAt: c.anchorAt, group: c.group, ...(c.developments ? { developments: c.developments } : {}) })),

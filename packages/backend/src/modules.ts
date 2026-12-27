@@ -304,6 +304,8 @@ export interface ServerModule {
     /** Dated public histories are independent of selected report counts. */
     history?: {
       cards: ReadonlyMap<string, TopicHistoryCard>;
+      /** Current end of the timeline, in one read for the whole directory. */
+      latest?: (now: Date) => Promise<ReadonlyMap<string, TopicHistoryCard["last"]>>;
       /** Topic pages that explicitly cite an article even when it is outside their feed. */
       references: ReadonlyMap<string, string[]>;
       additional?: (row: { title: string; url: string; timeline_at: Date }) => string[];

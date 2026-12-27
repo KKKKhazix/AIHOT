@@ -1,10 +1,12 @@
 // Feed filters: the channel and category choice (a row of tabs on desktop, a sheet behind the bar's filter
 // button on phones), the phone bar of 精选 and 全部, and search.
-import { useEffect, useRef, useState } from "react";
-import { Form, useNavigation, useSearchParams } from "react-router";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Form, useLocation, useNavigation, useSearchParams } from "react-router";
 import { CATEGORY_KEYS, categoryLabel, channelLabel, displayTagIn, type CategoryKey, type ChannelKey } from "@aihot/contracts/taxonomy";
-import { SITE } from "@aihot/site";
-import { IconClose, IconFilter, IconSearch } from "../../components/icons";
+import { POOL_FIELDS } from "@aihot/contracts/pool-filters";
+import { ITEM_COPY, SITE } from "@aihot/site";
+import { IconChevronLeft, IconChevronRight, IconClose, IconFilter, IconSearch } from "../../components/icons";
+import { PoolFilterForm, PoolFilterSummary, appliedPoolFilters, choiceLabels } from "./PoolFilters";
 import { Presence } from "../../components/ui/Presence";
 import { PillTabs } from "../../components/ui/Tabs";
 import { ChoiceTick, Sheet, sheetChoice } from "../../components/ui/Sheet";
@@ -15,8 +17,10 @@ import { feedListPath } from "../../lib/seo";
 import { Link, useNavigate } from "../../lib/link";
 import { localizePath, pagePath, useLocale, useT, type Locale } from "../../lib/i18n";
 
+export { PoolFilterButton, PoolFilterSummary } from "./PoolFilters";
+
 /**
- * The feed's one filter (精选 and 全部动态 alike): none, 一手, or a category. One choice at a time: picking
+ * The feed's quick filter (精选 and 全部动态 alike): none, 一手, or a category. One choice at a time: picking
  * 一手 clears the category and picking a category clears 一手. Older 资讯 / X links still filter; the
  * choice then shows as none.
  */
@@ -53,7 +57,7 @@ export function FeedBar({ base, category, channel }: { base: "/" | "/all"; categ
   const [params] = useSearchParams();
   const t = useT();
   const scope = (to: string) => {
-    const href = feedListPath(to, params, { q: null, tab: null });
+    const href = feedListPath(to, params, { q: null, tab: null, ...(base === "/" ? { fields: null, minScore: null } : {}) });
     return { to: href, rel: href.includes("?") ? "nofollow" : undefined };
   };
   return (
@@ -90,11 +94,14 @@ export function FeedBar({ base, category, channel }: { base: "/" | "/all"; categ
 /** Phones: the bar's filter button and its sheet (the feed bars, and a search's results bar). */
 export function FilterButton({ base, category, channel }: { base: string; category: CategoryKey | null; channel: ChannelKey }) {
   const t = useT();
+  const { key } = useLocation();
+  const [params] = useSearchParams();
   const [sheet, setSheet] = useState(false);
-  const filtered = filterKey(category, channel) !== "all";
+  useEffect(() => setSheet(false), [key]);
+  const filtered = filterKey(category, channel) !== "all" || (base === "/all" && !!appliedPoolFilters(params));
   return (
     <>
-      <BarButton label={filtered ? t("筛选（已选）", "Filter (on)") : t("筛选", "Filter")} on={filtered} onClick={() => setSheet(true)}>
+      <BarButton label={filtered ? t("筛选（已选）", "Filter (on)") : t("筛选", "Filter")} on={filtered} aria-haspopup="dialog" aria-expanded={sheet} onClick={() => setSheet(true)}>
         <IconFilter size={21} />
         {filtered && <span aria-hidden="true" className="absolute right-[9px] top-[9px] size-[7px] rounded-full bg-accent ring-2 ring-bg" />}
       </BarButton>
@@ -108,31 +115,64 @@ function FilterSheet({ open, onClose, base, active }: { open: boolean; onClose: 
   const [params] = useSearchParams();
   const t = useT();
   const locale = useLocale();
+  const [screen, setScreen] = useState<"fields" | "quick" | null>(null);
+  const editing = screen === "fields";
+  const step = useRef<HTMLButtonElement>(null);
+  const advanced = base === "/all" && (POOL_FIELDS.length > 0 || ITEM_COPY.showScore);
+  const applied = advanced ? appliedPoolFilters(params) : null;
+  const label = !ITEM_COPY.showScore ? t("技术方向", "Tech fields") : POOL_FIELDS.length
+    ? t("技术方向与评分", "Tech fields and score") : t("最低 AI 评分", "Minimum AI score");
+  // The sheet keeps its focus trap and opener while changing screens. Focus the back button
+  // when entering, and the row that opened the editor when returning to quick filters.
+  useLayoutEffect(() => {
+    if (!open) setScreen(null);
+    else if (screen) step.current?.focus();
+  }, [screen, open]);
+
   return (
-    <Sheet open={open} onClose={onClose} title={t("筛选", "Filter")}>
-      <ul className="mx-4 divide-y divide-line-soft">
-        {filterOptions(base, params, t("不限", "Any"), locale).map((o) => {
-          const on = o.key === active;
-          return (
-            <li key={o.key}>
-              <Link
-                to={o.to}
-                rel={o.rel}
-                // The choice in use only closes the sheet: following it again would reload the list and lose the place.
-                onClick={(e) => {
-                  if (on) e.preventDefault();
-                  onClose();
-                }}
-                aria-current={on ? "true" : undefined}
-                className={`-mx-2 rounded-tile px-2 ${sheetChoice(on)}`}
-              >
-                {o.label}
-                {on && <ChoiceTick />}
-              </Link>
+    <Sheet open={open} onClose={onClose} title={editing ? (
+      <span className="flex items-center gap-1">
+        <button ref={step} type="button" aria-label={t("返回筛选", "Back to filters")} onClick={() => setScreen("quick")}
+          className="-ml-3 grid size-11 place-items-center rounded-full text-accent active:bg-bg-sunk">
+          <IconChevronLeft size={22} />
+        </button>
+        {label}
+      </span>
+    ) : t("筛选", "Filter")}>
+      {editing ? <PoolFilterForm onClose={onClose} /> : (
+        <ul className="mx-4 divide-y divide-line-soft">
+          {advanced && (
+            <li>
+              <button ref={step} type="button" onClick={() => setScreen("fields")} className={`-mx-2 flex min-h-12 w-[calc(100%+16px)] items-center gap-2 rounded-tile px-2 text-left text-ui-body-lg active:bg-bg-sunk ${applied ? "text-accent" : "text-ink"}`}>
+                <span className="shrink-0">{label}</span>
+                <span className="ml-auto truncate text-ui-caption-lg">{applied && choiceLabels(applied, locale).summary}</span>
+                <IconChevronRight className="shrink-0 text-ink-4" size={17} />
+              </button>
             </li>
-          );
-        })}
-      </ul>
+          )}
+          {filterOptions(base, params, t("不限", "Any"), locale).map((o) => {
+            const on = o.key === active;
+            return (
+              <li key={o.key}>
+                <Link
+                  to={o.to}
+                  rel={o.rel}
+                  // The choice in use only closes the sheet: following it again would reload the list and lose the place.
+                  onClick={(e) => {
+                    if (on) e.preventDefault();
+                    onClose();
+                  }}
+                  aria-current={on ? "true" : undefined}
+                  className={`-mx-2 rounded-tile px-2 ${sheetChoice(on)}`}
+                >
+                  {o.label}
+                  {on && <ChoiceTick />}
+                </Link>
+              </li>
+            );
+          })}
+        </ul>
+      )}
     </Sheet>
   );
 }
@@ -144,12 +184,14 @@ export function ActiveFilters({ base, category, channel, tag }: { base: string; 
   const locale = useLocale();
   const label = channel === "firstParty" ? channelLabel("firstParty", locale) : category ? categoryLabel(category, locale) : null;
   const shownTag = tag ? displayTagIn(tag, locale) : null;
-  if (!label && !tag) return null;
+  const extra = base === "/all" && appliedPoolFilters(params);
+  if (!label && !tag && !extra) return null;
   const chip = "inline-flex min-h-11 max-w-full items-center gap-1 rounded-full bg-accent-soft pl-3 pr-2 text-ui-label font-medium text-accent transition-opacity active:opacity-60";
   const clearFilter = feedListPath(base, params, { category: null, channel: null });
   const clearTag = feedListPath(base, params, { tag: null });
   return (
-    <div className="flex flex-wrap gap-2 pb-3 pt-1 lg:hidden">
+    <div className={`flex pb-3 pt-1 lg:hidden ${extra ? "scrollbar-none items-center gap-1.5 overflow-x-auto [&>a]:shrink-0" : "flex-wrap gap-2"}`}>
+      {extra && <PoolFilterSummary phone />}
       {label && (
         <Link to={clearFilter} rel={clearFilter.includes("?") ? "nofollow" : undefined} aria-label={t(`取消筛选：${label}`, `Clear filter: ${label}`)} className={chip}>
           {t(<>只看{label}</>, <>{label} only</>)}
@@ -192,6 +234,7 @@ function SearchButton() {
 function useSlashFocus(ref: React.RefObject<HTMLInputElement | null>) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.target instanceof Element && e.target.closest('[role="dialog"]')) return;
       if (e.key === "/" && !(e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement || (e.target as HTMLElement)?.isContentEditable)) {
         e.preventDefault();
         ref.current?.focus();

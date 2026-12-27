@@ -16,6 +16,8 @@ import assert from "node:assert/strict";
 import { before, after, test } from "node:test";
 import { chromium, webkit, expect, type Browser } from "@playwright/test";
 import { ENGLISH } from "@aihot/contracts/english";
+import { parsePoolTab, POOL_FIELDS } from "@aihot/contracts/pool-filters";
+import { ITEM_COPY } from "@aihot/site";
 import type { ReportDetail } from "@aihot/contracts/reports";
 import { FIXTURE_AT as at, fakeApi, feedItem, itemDetail, startWebServer, visit, type WebServer } from "./web-server.ts";
 
@@ -63,16 +65,16 @@ const api=fakeApi((url,res,req)=>{
     return {filters:{channel:'all',category,tag:null},cards:[{key:shown.id,anchorAt:at,item:shown,group:null}],nextCursor:null,hot:null,dayCounts:{'2026-10-04':1}};
   }
   if(p==='/api/site/pool'||p==='/api/site/en/pool'){
+    const filters = { channel: 'all', category: null, tag: null, q: url.searchParams.get('q'), ...parsePoolTab(url.searchParams.get('tab')) };
     if(url.searchParams.get('q')==='OpenAI'){
-      const tab=url.searchParams.get('tab')==='relevance'?'relevance':'time';
       const latest=feedItem({id:'latest',title:'Latest'});
       const first=feedItem({id:'first',title:'First',timelineAt:'2026-09-05T07:00:00Z'});
       const second=feedItem({id:'second',title:'Second',timelineAt:'2026-09-05T06:00:00Z'});
-      const items=tab==='relevance'?[first,latest,second]:[latest,first,second];
-      return {filters:{channel:'all',category:null,tag:null,q:'OpenAI',tab},items,page:1,pageCount:1,total:3,todayCount:0,freshness:at};
+      const items=filters.tab==='relevance'?[first,latest,second]:[latest,first,second];
+      return {filters,items,page:1,pageCount:1,total:3,todayCount:0,freshness:at};
     }
     const page=Number(url.searchParams.get('page')||1);
-    return {filters:{channel:'all',category:null,tag:null,q:null,tab:'time'},items:[{...item,title:'全部第 '+page+' 页'}],page,pageCount:3,total:3,todayCount:1,freshness:at};
+    return {filters,items:[{...item,title:'全部第 '+page+' 页'}],page,pageCount:3,total:3,todayCount:1,freshness:at};
   }
   if(p==='/api/site/items/navigation-fixture')return detail;
   if(p==='/api/site/items/navigation-fixture/original')return {...detail,body:{zh:null,original:'<p>Original fixture</p>',zhKind:null,complete:true},bodyLanguage:'original'};
@@ -351,6 +353,55 @@ test('phone suggestions load only on opening, use one small read, retry failures
     await expect(page.getByRole('link',{name:'1 建议版本 3',exact:true})).toBeVisible();
   }finally{failing='';await context.close();}
 });
+
+for (const phone of [false, true]) {
+  test(`All news on ${phone ? "phone" : "desktop"}: filter, page, search, clear and reuse a view`, {
+    skip: !ITEM_COPY.showScore || POOL_FIELDS.length < 2,
+  }, async () => {
+    const page = await (phone ? safari : chrome).newPage({ viewport: { width: phone ? 390 : 820, height: 844 } });
+    page.setDefaultTimeout(5_000);
+    const button = (name: string | RegExp) => page.getByRole("button", { name, exact: true });
+    const edit = async () => {
+      await button(/^筛选/).click();
+      if (phone) await button(/^技术方向与评分/).click();
+    };
+    const [a, b] = POOL_FIELDS;
+    const fields = a.slug + "." + b.slug;
+    const view = "time." + fields + ".55";
+    try {
+      await visit(page, origin + "/all?page=2");
+      await edit();
+      await button(b.name).click();
+      await button(a.name).click();
+      await button("55+").click();
+      await button("查看动态").click();
+      await expect(page).toHaveURL(origin + "/all?tab=" + view);
+      await page.getByRole("link", { name: "下一页" }).click();
+      await expect(page).toHaveURL(origin + "/all?tab=" + view + "&page=2");
+      await edit();
+      await button("重置").click();
+      await page.getByRole("dialog", { name: /筛选动态|技术方向与评分/ }).getByRole("button", { name: "取消" }).click();
+      await expect(page.getByRole("link", { name: /^取消最低评分/ })).toBeVisible();
+      await expect(page.getByText("全部第 2 页")).toBeVisible();
+      if (phone) await button("搜索").click();
+      const query = page.getByRole(phone ? "searchbox" : "textbox", { name: "搜索标题和摘要" });
+      await query.fill("OpenAI");
+      await query.press("Enter");
+      await page.getByRole("link", { name: /^按相关度/ }).click();
+      await expect(page).toHaveURL(origin + "/all?q=OpenAI&tab=relevance." + fields + ".55");
+      await page.getByRole("link", { name: "清空技术方向与评分" }).click();
+      await expect(page).toHaveURL(origin + "/all?q=OpenAI&tab=relevance");
+      await visit(page, origin + "/all");
+      await edit();
+      await button(/^沿用上次/).click();
+      await expect(page).toHaveURL(origin + "/all?tab=" + view);
+      await page.getByRole("link", { name: /^取消最低评分/ }).click();
+      await expect(page).toHaveURL(origin + "/all?tab=time." + fields);
+    } finally {
+      await page.close();
+    }
+  });
+}
 
 test("Safari 13 can follow system colours and open and close mobile search", { timeout: 30_000 }, async () => {
   const context = await safari.newContext({ viewport: { width: 390, height: 844 }, colorScheme: "light" });

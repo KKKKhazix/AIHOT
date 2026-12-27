@@ -5,6 +5,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { ENGLISH, needsEnglish, readingApi, READER_LANGUAGES, WAITING_ENGLISH_SECONDS } from "@aihot/contracts/english";
 import { isHistoricalDetail } from "@aihot/contracts/http-cache";
 import type { Locale } from "@aihot/contracts/i18n";
+import { parsePoolTab } from "@aihot/contracts/pool-filters";
 import { ARTICLE_ID_PATTERN, isCategoryKey, isChannelKey, type CategoryKey } from "@aihot/contracts/taxonomy";
 import { isReportKey, isReportKind, type ReportIndexResponse, type ReportLatestPage, type ReportNavigationResponse } from "@aihot/contracts/reports";
 import { STORY_INDEX_MIN_SOURCES, type SearchSuggestions, type SiteContact, type TimelineFilters } from "@aihot/contracts/site";
@@ -128,8 +129,8 @@ function registerReading(app: FastifyInstance, lang: Locale, base: string) {
     const filters = parseFilters(q);
     const page = clampedInt(q.page, 1, 50, 1);
     const search = q.q?.trim() ? q.q.trim().slice(0, 200) : null;
-    const tab = q.tab === "relevance" ? "relevance" : "time";
-    return send(req, reply, await loadPool({ ...filters, q: search, tab, page }), english.pool, { etagPrefix: "pool", cacheControl: "public, max-age=60, s-maxage=60" });
+    const { tab, fields, minScore } = parsePoolTab(q.tab);
+    return send(req, reply, await loadPool({ ...filters, q: search, tab, fields, minScore, page }), english.pool, { etagPrefix: "pool", cacheControl: "public, max-age=60, s-maxage=60" });
   }));
 
   // An English page reads an article's original: no body is translated into English.

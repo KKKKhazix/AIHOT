@@ -24,6 +24,7 @@ import * as cheerio from "cheerio";
 import { reportDateLabel, type ReportCitation, type ReportDetail, type ReportKind } from "@aihot/contracts/reports";
 import type { FeedItemSummary, SiteItemDetail, StoryDetail, TopicPage } from "@aihot/contracts/site";
 import { ENGLISH } from "@aihot/contracts/english";
+import { parsePoolTab } from "@aihot/contracts/pool-filters";
 import { SEO_TITLES, SITE, withSubject } from "@aihot/site";
 import { articleLd, readFilters, reportLd } from "../apps/web/app/lib/seo.ts";
 import { dateLine } from "../apps/web/app/features/report/format.ts";
@@ -76,7 +77,7 @@ const api = createServer((req, res) => {
   if (path === "/api/health") return send({ ok: true });
   if (path === "/api/site/hot") return send({ computedAt: at, windowHours: 48, entries: [] });
   if (path === "/api/site/timeline") return send({ filters: readFilters(url.searchParams), cards: [{ key: item.id, anchorAt: at, item, group: null }], nextCursor: null, hot: null, dayCounts: { "2026-10-04": 1 } });
-  if (path === "/api/site/pool") return send({ filters: { ...readFilters(url.searchParams), q: url.searchParams.get("q"), tab: url.searchParams.get("tab") ?? "time" }, items: [item], page: Number(url.searchParams.get("page") ?? 1), pageCount: 3, total: 100, todayCount: 1, freshness: at });
+  if (path === "/api/site/pool") return send({ filters: { ...readFilters(url.searchParams), q: url.searchParams.get("q"), ...parsePoolTab(url.searchParams.get("tab")) }, items: [item], page: Number(url.searchParams.get("page") ?? 1), pageCount: 3, total: 100, todayCount: 1, freshness: at });
   if (path === "/api/site/topics/openai") return send(topicPage(Number(url.searchParams.get("page") ?? 1)));
   const article = /^\/api\/site\/items\/([^/]+?)(?:\/original)?$/.exec(path)?.[1];
   if (article && details[article]) return send(details[article]);
@@ -135,6 +136,20 @@ test("filtered feeds keep their exact content address but leave indexing to the 
   const $ = await page("/all?q=Claude&tab=relevance&page=2&anchorAt=old");
   assert.equal($("meta[name=robots]").attr("content"), "noindex, follow");
   assert.equal($("link[rel=canonical]").attr("href"), `${web.origin}/all?q=Claude&tab=relevance&page=2`);
+});
+
+test("shared pool views keep their normalized filters in navigation without exposing duplicate indexes", async () => {
+  for (const prefix of ENGLISH ? ["", "/en"] : [""]) {
+    const $ = await page(`${prefix}/all?tab=time.video.coding.coding.55&utm_source=fixture`);
+    const view = "tab=time.coding.video.55";
+    assert.equal($("meta[name=robots]").attr("content"), "noindex, follow");
+    assert.equal($("link[rel=canonical]").attr("href"), `${web.origin}${prefix}/all?${view}`);
+    const hrefs = $("main a[href]").toArray().map(a => $(a).attr("href"));
+    assert(hrefs.includes(`${prefix}/all?${view}&page=2`));
+    assert(hrefs.includes(`${prefix}/all?tab=time.coding.video`));
+    assert(hrefs.includes(`${prefix}/all?tab=time.55`));
+    assert(hrefs.some(href => href?.includes("category=") && href.includes(view)));
+  }
 });
 
 test("ordinary feed pages remain indexable and normalize ignored parameters", async () => {

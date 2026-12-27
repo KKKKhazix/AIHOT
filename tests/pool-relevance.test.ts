@@ -5,8 +5,11 @@ import { tag } from "./setup.ts";
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { closeDb, sql } from "@aihot/backend/db";
-import { loadPool, searchTerms } from "@aihot/backend/publication/pool";
+import { loadPool, POOL_PAGE_SIZE, searchTerms } from "@aihot/backend/publication/pool";
 import { v1Items } from "@aihot/backend/publication/v1";
+import { readingApi, READER_LANGUAGES } from "@aihot/contracts/english";
+import type { PoolResponse } from "@aihot/contracts/site";
+import { buildApp } from "../apps/api/src/app.ts";
 
 const T = `relevance-${tag()}`;
 const now = new Date("2026-01-01T12:00:00Z");
@@ -19,16 +22,16 @@ before(async () => {
 
 async function add(suffix: string, direct: string, body: string, options: {
   title?: string; age?: number; channel?: "news" | "x"; category?: "ai-models" | "paper"; tags?: string[];
-  visibility?: string; eligible?: boolean; future?: boolean; noSearchRow?: boolean;
+  visibility?: string; eligible?: boolean; future?: boolean; noSearchRow?: boolean; score?: number;
 } = {}) {
   const at = new Date(+now - (options.age ?? 60) * 1000);
   await sql`INSERT INTO articles (id, source_id, identity_key, url, title, discovered_at, timeline_at)
     VALUES (${id(suffix)}, ${T}, ${id(suffix)}, ${`https://example.org/${id(suffix)}`}, ${options.title ?? "neutral"}, ${at}, ${at})`;
   await sql`INSERT INTO publications (article_id, title, source_id, channel, category, tags, url, discovered_at, timeline_at, sort_at,
-    selected, eligible, visibility, visible_after, search_text)
+    selected, eligible, visibility, visible_after, search_text, score)
     VALUES (${id(suffix)}, ${options.title ?? "neutral"}, ${T}, ${options.channel ?? "news"}, ${options.category ?? "ai-models"}, ${options.tags ?? []},
       ${`https://example.org/${id(suffix)}`}, ${at}, ${at}, ${at}, ${options.future ?? false}, ${options.eligible ?? true},
-      ${options.visibility ?? "public"}, ${options.future ? new Date(+now + 60_000) : at}, ${direct})`;
+      ${options.visibility ?? "public"}, ${options.future ? new Date(+now + 60_000) : at}, ${direct}, ${options.score ?? null})`;
   if (!options.noSearchRow) await sql`INSERT INTO pool_search (article_id, direct, body) VALUES (${id(suffix)}, ${direct}, ${body})`;
 }
 
@@ -73,6 +76,68 @@ test("relevance retains combined filters and literal LIKE characters", async () 
   await add("literal", "qx%_\\z", "");
   await add("wildcard-lookalike", "qx-anything-z", "");
   assert.deepEqual((await loadPool(query("qx%_\\z"))).items.map(item => item.id), [id("literal")]);
+});
+
+test("pool fields match any chosen direction, once per report, with the displayed score and existing filters", async (t) => {
+  const app = await buildApp();
+  t.after(() => app.close());
+  const marker = id("fields");
+  const addField = (suffix: string, tags: string[], score?: number, age = 60) =>
+    add(suffix, "fieldmatch", "", { tags: [marker, ...tags], score, age, category: "paper" });
+  await addField("coding", ["编码"], 54.5, 1);
+  await addField("video", ["视频"], 75, 2);
+  await addField("both", ["编码", "视频"], 65, 86400);
+  await addField("below", ["编码"], 54.4);
+  await addField("search-only", ["编码"], 10);
+  await addField("unscored", ["编码"]);
+  await addField("repo", ["开源/仓库"], 85);
+  await add("outside", "fieldmatch", "", { tags: [marker, "视频"], score: 80 });
+  await add("wrong-marker", "fieldmatch", "", { tags: ["视频"], score: 80, category: "paper" });
+  const base = { channel: "firstParty" as const, category: "paper" as const, tag: marker };
+  const scoped = { ...base, fields: ["coding", "video"], minScore: 55 };
+  const list = await loadPool({ ...scoped, now });
+  assert.deepEqual(list.items.map(i => [i.id, i.score]), [[id("coding"), 55], [id("video"), 75], [id("both"), 65]]);
+  assert.deepEqual([list.todayCount, list.total], [2, 3]);
+
+  for (const locale of READER_LANGUAGES) {
+    const get = async (params: string) => {
+      const res = await app.inject(`${readingApi("/pool", locale)}?${new URLSearchParams(base)}${params}`);
+      assert.equal(res.statusCode, 200);
+      return res.json<PoolResponse>();
+    };
+    const original = await get("");
+    assert.deepEqual(original.filters, { ...base, q: null, tab: "time" });
+    assert.equal(original.total, 6);
+    assert.equal((await get("&tab=time.coding")).total, 4, "no score threshold keeps unscored items");
+    assert.equal((await get("&tab=time.coding.0")).total, 3, "even a minimum of zero requires a score");
+    assert.equal((await get("&q=fieldmatch&tab=time.coding.0")).total, 4, "search still reaches scores below the browse floor");
+    assert.equal((await get("&tab=time.55")).total, 4, "score alone includes other fields");
+    assert.equal((await get("&tab=time.open-source")).items[0]?.id, id("repo"));
+    const filtered = await get("&tab=time.coding.video.55");
+    assert.deepEqual(filtered.filters, { ...scoped, q: null, tab: "time" });
+    assert.equal(filtered.total, 3, "cached totals distinguish fields and scores");
+    const [byTime, byRelevance, coding, stricter] = await Promise.all(
+      ["time.coding.video.55", "relevance.coding.video.55", "time.coding.55", "time.coding.video.70"]
+        .map(tab => get(`&q=fieldmatch&tab=${tab}`)),
+    );
+    assert.deepEqual(byTime.items.map(i => i.id), ["coding", "video", "both"].map(id));
+    assert.deepEqual(byRelevance.items.map(i => i.id), ["video", "both", "coding"].map(id));
+    assert.deepEqual([byTime.total, byRelevance.total, coding.total, stricter.total], [3, 3, 2, 1]);
+  }
+});
+
+test("field and score checks run before the page boundary in the list and both search orders", async () => {
+  const marker = id("pages");
+  const tags = [marker, "编码"];
+  await add("irrelevant", "pagehit", "", { tags: [marker, "视频"], score: 99, age: 1 });
+  await add("too-low", "pagehit", "", { tags, score: 45, age: 2, title: "pagehit" });
+  for (let i = 0; i <= POOL_PAGE_SIZE; i++) await add(`match-${i}`, "pagehit", "", { tags, score: 60, age: 10 + i });
+  const filters = { channel: "all" as const, category: null, tag: marker, fields: ["coding"], minScore: 55, page: 2, now };
+  for (const search of [{}, { q: "pagehit", tab: "time" }, { q: "pagehit", tab: "relevance" }] as const) {
+    const result = await loadPool({ ...filters, ...search });
+    assert.deepEqual(result.items.map(i => i.id), [id(`match-${POOL_PAGE_SIZE}`)]);
+    assert.deepEqual([result.total, result.pageCount], [POOL_PAGE_SIZE + 1, 2]);
+  }
 });
 
 test("search terms split where Han meets a Latin word, not before digits", () => {

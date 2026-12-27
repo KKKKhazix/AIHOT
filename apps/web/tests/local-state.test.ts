@@ -30,6 +30,19 @@ async function reader(starred: unknown[] = []) {
 
 const displayDate = (value: string) => `${beijingDate(value)} ${beijingTime(value)}`;
 
+test("the last pool selection survives clearing, damaged storage and failed saves are harmless", async () => {
+  const { state, values, setDenied } = await reader();
+  assert.equal(state.readLastPoolFilters(), null);
+  state.saveLastPoolFilters({ fields: ["video", "coding", "video"], minScore: 55 });
+  state.saveLastPoolFilters({});
+  assert.deepEqual(state.readLastPoolFilters(), { fields: ["coding", "video"], minScore: 55 });
+  values.set(state.KEYS.poolFilters, "time.unknown.101");
+  assert.equal(state.readLastPoolFilters(), null);
+  setDenied(true);
+  state.saveLastPoolFilters({ minScore: 70 });
+  assert.equal(state.readLastPoolFilters(), null);
+});
+
 test("import keeps bookmarks with invalid dates and persists displayable replacements", async () => {
   const invalid = ["broken", "", "999999-01-01", "+275760-09-13T00:00:00.000Z", null, 42, {}];
   const { state, values } = await reader();

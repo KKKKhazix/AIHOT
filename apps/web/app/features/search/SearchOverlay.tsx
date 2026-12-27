@@ -13,6 +13,7 @@ import { Collapse, Presence } from "../../components/ui/Presence";
 import { Link } from "../../lib/link";
 import { apiIn, localizePath, pagePath, useLocale, useT, type Locale } from "../../lib/i18n";
 import { filterKeep, listPath, readFilters } from "../../lib/seo";
+import { parsePoolTab, poolTabValue } from "@aihot/contracts/pool-filters";
 import { topicName } from "@aihot/contracts/taxonomy";
 import { watchMediaQuery } from "../../lib/media-query";
 
@@ -75,8 +76,9 @@ export function SearchOverlay() {
   // field does (filterKeep).
   const here = new URLSearchParams(search);
   const list = pagePath(pathname);
+  const view = parsePoolTab(list === "/all" ? here.get("tab") : null);
   const keep: Record<string, string | null> = list === "/" || list === "/all"
-    ? { ...filterKeep(readFilters(here)), tab: list === "/all" && here.get("q") && here.get("tab") === "relevance" ? "relevance" : null }
+    ? { ...filterKeep(readFilters(here)), tab: poolTabValue({ ...view, tab: here.get("q") ? view.tab : "time" }) }
     : {};
   const [more, setMore] = useState<Awaited<ReturnType<typeof loadSuggestions>> | null>(null);
   // Once opened, the lists stay in the overlay, so closing fades them out with it rather than clearing them first.

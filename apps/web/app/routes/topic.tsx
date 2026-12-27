@@ -8,6 +8,8 @@ import type { TopicPage } from "@aihot/contracts/site";
 import { cachedPage, loadOr404, pagePathname } from "../lib/api.server";
 import { pageReuse } from "../lib/page-reuse";
 import { breadcrumbLd, pageMeta, titled, topicLd } from "../lib/seo";
+import { poolTabValue } from "@aihot/contracts/pool-filters";
+import { Link } from "../lib/link";
 import { DayList, Pagination } from "../features/feed/DayList";
 import { BrandMark } from "../components/BrandMark";
 import { EmptyState } from "../components/ui/Page";
@@ -178,6 +180,11 @@ export default function TopicRoute() {
                 <><span className="num font-semibold text-ink-2">{topic.poolTotal.toLocaleString("en-US")}</span> {topic.poolTotal === 1 ? "item" : "items"} total</>,
               )}
             </span>
+            {topic.group === "field" && (
+              <Link to={`/all?tab=${poolTabValue({ fields: [topic.slug] })}`} rel="nofollow" className="relative text-accent hover:underline touch:before:absolute touch:before:-inset-y-3 touch:before:inset-x-0">
+                {t("看该方向全部动态", "All news in this field")} <span aria-hidden="true">→</span>
+              </Link>
+            )}
           </p>
         </div>
         <div className="flex items-center gap-4 text-ui-caption text-ink-4">

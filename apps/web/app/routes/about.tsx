@@ -3,11 +3,12 @@ import { IntentLink } from "../components/ui/IntentLink";
 import { useLoaderData } from "react-router";
 import type { SiteContact, SiteStats } from "@aihot/contracts/site";
 import { ABOUT, POLICY, REPORTS, SEO_TITLES, SITE, subjectAfter } from "@aihot/site";
+import { englishPages, registeredPages } from "@aihot/contracts/reader-pages";
 import { ENGLISH } from "@aihot/contracts/english";
 import type { Route } from "./+types/about";
 import { apiGet, cachedPage, pagePathname } from "../lib/api.server";
 import { pageReuse } from "../lib/page-reuse";
-import { breadcrumbLd, organizationLd, pageMeta } from "../lib/seo";
+import { breadcrumbLd, organizationLd, pageMeta, siteUrl } from "../lib/seo";
 import { Kicker } from "../components/ui/Kicker";
 import { buttonClass } from "../components/ui/Controls";
 import { IconArrowRight } from "../components/icons";
@@ -16,7 +17,7 @@ import { PhoneBar } from "../components/shell/PhoneBar";
 import type { Screen } from "../components/shell/screens";
 import { Link } from "../lib/link";
 import { useSwapped } from "../lib/motion";
-import { apiIn, L, localeOf, translator, useLocale, useT, type Text, type Translate } from "../lib/i18n";
+import { apiIn, L, localeOf, localizePath, translator, useLocale, useT, type Locale, type Phrase, type Text, type Translate } from "../lib/i18n";
 import { failedBeforeHydration } from "../lib/hydration";
 
 export const handle: Screen = { tab: "me", name: L("关于", "About") };
@@ -31,18 +32,53 @@ export async function loader({ request }: { request: Request }) {
   return cachedPage(contact && stats ? 86_400 : 60, { contact, stats });
 }
 
+// Editions supply their own links. Only advertise data pages installed and public in this language.
+interface References {
+  alsoFounded?: { name: Phrase; url: string };
+  data: readonly { name: Phrase; path: string }[];
+  coverage: readonly { name: Phrase; url: string }[];
+}
+const { references }: typeof ABOUT & { references?: References } = ABOUT;
+function dataPages(locale: Locale) {
+  const pages = locale === "en" ? englishPages() : registeredPages();
+  return references?.data.filter(({ path }) => pages.includes(path)) ?? [];
+}
+
 export function meta({ location }: Route.MetaArgs) {
   const locale = localeOf(location.pathname);
   const t = translator(locale);
+  const title = t(SEO_TITLES.about, ENGLISH?.seoTitles.about ?? SEO_TITLES.about);
+  const org = organizationLd();
+  const base = siteUrl();
+  const url = base + localizePath("/about", locale);
+  const makerId = base + "/about#maker";
+  const company = references?.alsoFounded;
+  const data = dataPages(locale);
   return pageMeta({
     locale,
-    title: t(SEO_TITLES.about, ENGLISH?.seoTitles.about ?? SEO_TITLES.about),
+    title,
     rawTitle: true,
     description: t(ABOUT.description, ENGLISH?.about.description ?? ABOUT.description),
     path: "/about",
     image: "/og/pages/about.png",
     jsonLd: [
-      organizationLd(),
+      {
+        ...org,
+        ...(org.founder && company && ABOUT.maker ? {
+          founder: {
+            ...org.founder,
+            "@id": makerId,
+            alternateName: [...new Set([org.founder.alternateName, ABOUT.maker.name, EN?.maker?.name].filter(Boolean))],
+            affiliation: { "@type": "Organization", "@id": company.url, name: t(company.name), url: company.url, founder: { "@id": makerId } },
+          },
+        } : {}),
+      },
+      {
+        "@type": "AboutPage", "@id": url, url, name: title,
+        inLanguage: t(SITE.locale, "en"), mainEntity: { "@id": org["@id"] },
+        relatedLink: data.length ? data.map(({ path }) => base + localizePath(path, locale)) : undefined,
+        citation: references?.coverage.map(({ url }) => url),
+      },
       breadcrumbLd([{ name: SITE.name, path: "/" }, { name: L(`关于 ${SITE.name}`, `About ${SITE.name}`), path: "/about" }], locale),
     ],
   });
@@ -182,6 +218,13 @@ function Maker({ maker, contact }: { maker: NonNullable<typeof ABOUT.maker>; con
             {t(<>嗨，我是 <span className="whitespace-nowrap text-accent">{maker.name}</span></>, <>Hi, I'm <span className="whitespace-nowrap text-accent">{EN?.maker?.name ?? maker.name}</span></>)}
           </span>
         </h2>
+        {references?.alsoFounded && SITE.organization.founder && (
+          <p className="mt-3 text-ui-label-lg text-ink-3">
+            {t(`${SITE.name} 创建者 · `, `Creator of ${SITE.name} · Founder of `)}
+            <a href={references.alsoFounded.url} target="_blank" rel="noopener noreferrer" className="text-accent hover:underline">{t(references.alsoFounded.name)}</a>
+            {t("创始人", "")}
+          </p>
+        )}
         <div className="mt-5 space-y-4 text-ui-body-plus leading-[1.9] text-ink-2 xl:text-ui-body-xl">
           {t(maker.greeting, EN?.maker?.greeting ?? maker.greeting).map((line) => (
             <p key={line}>{line}</p>
@@ -217,6 +260,38 @@ function Maker({ maker, contact }: { maker: NonNullable<typeof ABOUT.maker>; con
         </div>
       )}
     </section>
+  );
+}
+
+function ReferenceLinks() {
+  const t = useT();
+  const data = dataPages(useLocale());
+  const coverage = references?.coverage ?? [];
+  if (!data.length && !coverage.length) return null;
+  const link = "inline-flex items-center py-1 text-accent hover:underline touch:min-h-11";
+  return (
+    <div id="references" className="mt-12 grid gap-6 border-t border-line pt-6 text-ui-label-lg leading-relaxed text-ink-3 lg:grid-cols-2 lg:gap-16">
+      {data.length > 0 && (
+        <section>
+          <h2 className="font-semibold text-ink">{t("数据与引用", "Citing our data")}</h2>
+          <p className="mt-2">{t(
+            `引用时建议注明 ${SITE.name}、统计时段和具体页面链接。比较排名时，请核对评分方法是否一致。`,
+            `A useful citation includes ${SITE.name}, the period covered and the page URL. Check that rankings use the same scoring method before comparing them.`,
+          )}</p>
+          <div className="mt-2 flex flex-wrap gap-x-5">
+            {data.map(({ path, name }) => <Link key={path} to={path} className={link}>{t(name)}</Link>)}
+          </div>
+        </section>
+      )}
+      {coverage.length > 0 && (
+        <section>
+          <h2 className="font-semibold text-ink">{t("站外引用与讨论", "Citations and discussion")}</h2>
+          <ul className="mt-1">
+            {coverage.map(({ url, name }) => <li key={url}><a className={link} href={url} target="_blank" rel="noopener noreferrer">{t(name)}</a></li>)}
+          </ul>
+        </section>
+      )}
+    </div>
   );
 }
 
@@ -326,6 +401,8 @@ export default function AboutPage() {
       </section>
 
       {ABOUT.maker && (locale === "zh" || EN?.maker) && <Maker maker={ABOUT.maker} contact={contact} />}
+
+      <ReferenceLinks />
 
       <p className="mt-16 well rounded-card px-5 py-4 text-ui-label leading-[1.85] text-ink-3">
         {t(

@@ -50,8 +50,8 @@ export function meta({ loaderData, location }: Route.MetaArgs) {
     locale,
     title,
     description: t(
-      `${lead}${subjectAfter("过去 48 小时", "圈")}讨论最多的 10 个事件：热度、走势，以及都有谁在报道。`,
-      `${lead && `${lead} `}The 10 most-discussed ${SITE.subject} stories of the last 48 hours, with their heat, trend and who is covering them.`,
+      `${lead}查看${subjectAfter("过去 48 小时", "圈")}的热门事件、讨论热度走势和各方报道。`,
+      `${lead && `${lead} `}See which ${SITE.subject} stories drew the most discussion in the last 48 hours, how interest changed and who covered them.`,
     ),
     path: "/hot",
     markdown: "/api/v1/agent/hot",

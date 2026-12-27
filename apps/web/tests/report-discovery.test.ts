@@ -28,6 +28,12 @@ test('English pages offer the English feeds: the RSS panel, every category row a
   assert.equal(response.status, 200, web.logs());
   const $ = cheerio.load(await response.text());
   const feeds = $('#agent-panel code').map((_, el) => $(el).text()).get().filter((text) => text.includes('/feed'));
+  const ld = $('script[type="application/ld+json"]').toArray().map((node) => JSON.parse($(node).text()));
+  const rss = ld.find((entry) => entry['@type'] === 'CollectionPage');
+  assert.equal(rss.url, `${web.origin}/en/agent?tab=rss`);
+  const linked = rss.mainEntity.itemListElement.map((entry: { url: string }) => entry.url);
+  assert.ok(linked.includes(`${web.origin}/en/feed/weekly.xml`));
+  for (const url of linked) assert.ok(feeds.includes(url), `${url} must match a displayed feed`);
   assert.ok(feeds.some((a) => a.endsWith('/en/feed.xml')) && feeds.some((a) => a.includes('/en/feed/full/category/')), feeds.join(' '));
   assert.deepEqual(feeds.filter((a) => !a.includes('/en/feed')), [], 'a feed address on an English page is an English feed');
   assert.equal($('link[rel="alternate"][type="application/rss+xml"]').attr('href'), '/en/feed.xml');

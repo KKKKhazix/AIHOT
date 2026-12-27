@@ -53,6 +53,11 @@ export interface ItemRow {
   quoted_zh: string | null;
 }
 
+/** A restored selection can have a later release gate. Its first published copy keeps its date. */
+export const FIRST_SELECTION_DATE = sql`CASE WHEN p.selected AND p.visible_after IS NOT NULL THEN
+  least(p.visible_after, (SELECT changed_at FROM selected_ledger WHERE article_id = p.article_id AND op = 'upsert' ORDER BY seq LIMIT 1))
+END`;
+
 /** The article fields shared by the website, API, Agent tools and both RSS formats. */
 export const PUBLIC_ITEM_COLUMNS = sql`p.article_id AS id, p.title, p.summary, p.url, p.category, p.published_at, s.name AS source_name`;
 

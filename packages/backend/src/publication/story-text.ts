@@ -10,6 +10,7 @@ import { digestInputsHashMatches, digestReports } from "./story-evidence.ts";
 
 export interface StoryText {
   digest: string | null;
+  digestPublishedAt: Date | null;
   digestUpdatedAt: Date | null;
   /** A saved event summary still supported verbatim by a current public report. */
   summary: string | null;
@@ -38,8 +39,9 @@ registerLocalCacheInvalidator((scope) => {
 
 async function readTexts(storyIds: number[], now: Date): Promise<Map<number, StoryText>> {
   if (storyIds.length === 0) return new Map();
-  const rows = await sql<{ id: number; digest: string | null; digest_updated_at: Date | null; digest_version: number | null; article_ids: string[] | null; inputs_hash: string | null; current: boolean; summary: string | null; latest_id: string | null; latest_title: string; latest_at: Date }[]>`
+  const rows = await sql<{ id: number; digest: string | null; digest_updated_at: Date | null; first_digest_at: Date | null; digest_version: number | null; article_ids: string[] | null; inputs_hash: string | null; current: boolean; summary: string | null; latest_id: string | null; latest_title: string; latest_at: Date }[]>`
     SELECT st.id, st.digest, st.digest_updated_at, st.digest_version, saved.article_ids, saved.inputs_hash,
+      (SELECT created_at FROM story_digests WHERE story_id = st.id ORDER BY version LIMIT 1) AS first_digest_at,
       CASE WHEN EXISTS (
         SELECT 1 FROM facts f JOIN fact_articles fa ON fa.fact_id = f.id JOIN publications p ON p.article_id = fa.article_id
         WHERE f.story_id = st.id AND p.summary = st.summary AND ${evidenceCondition()} AND ${listedCondition(now)}
@@ -70,6 +72,7 @@ async function readTexts(storyIds: number[], now: Date): Promise<Map<number, Sto
       && digestInputsHashMatches((byStory.get(Number(r.id)) ?? []).filter((p) => saved.has(p.id)), r.inputs_hash, r.digest_version);
     return [Number(r.id), {
       digest: current ? r.digest : null,
+      digestPublishedAt: current ? r.first_digest_at : null,
       digestUpdatedAt: current ? r.digest_updated_at : null,
       summary: r.summary,
       latest: r.latest_id ? { id: r.latest_id, title: r.latest_title, at: r.latest_at } : null,

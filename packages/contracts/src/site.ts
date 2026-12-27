@@ -180,6 +180,8 @@ export interface OutlineEntry {
  * unless …/original asks for the original. Only the body shown is sent, with its outline.
  */
 export interface SiteItemDetail extends ItemSummary {
+  /** First release in this site's selection. The source's date stays in publishedAt / publishedDay. */
+  releasedAt?: string | null;
   /** The source supplied a calendar day without a time. */
   publishedDay: string | null;
   /** The post with all its media; its text is the body, and the post it quotes is set as that body is. */
@@ -327,6 +329,8 @@ export interface StoriesArchiveResponse {
 }
 
 export interface StoryDetail {
+  /** When this site first published its own digest, independent of subsequent rewrites or reports. */
+  digestPublishedAt?: string | null;
   publicId: string;
   title: string;
   status: "active" | "watching" | "settled";

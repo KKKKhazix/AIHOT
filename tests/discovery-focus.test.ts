@@ -12,6 +12,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
 import { sql, closeDb } from "@aihot/backend/db";
+import { digestInputsHash, digestReports } from "@aihot/backend/publication/story-evidence";
 import { loadDiscoveryEntries } from "@aihot/backend/publication/sitemap";
 import { ENGLISH, needsEnglish } from "@aihot/contracts/english";
 import { beijingDate } from "@aihot/contracts/time";
@@ -72,6 +73,18 @@ async function story(members: string[], own = false) {
   return publicId;
 }
 
+async function saveDigest(publicId: string, first: Date, last: Date) {
+  const [row] = await sql<{ id: number }[]>`SELECT id FROM stories WHERE public_id = ${publicId}`;
+  const storyId = Number(row!.id);
+  const reports = await digestReports(sql, [storyId]);
+  const hash = digestInputsHash(reports);
+  const articles = reports.map((r) => r.id);
+  await sql`INSERT INTO story_digests (story_id,version,digest,article_ids,inputs_hash,created_at) VALUES
+    (${storyId},1,'The first digest.',${articles},${hash},${first}),
+    (${storyId},2,'A verified update.',${articles},${hash},${last})`;
+  await sql`UPDATE stories SET digest='A verified update.', digest_version=2, digest_updated_at=${last} WHERE id=${storyId}`;
+}
+
 const long = "这是一篇完整的报道正文。".repeat(40);
 const longEn = "This is a full-length original English article body covering model architecture and benchmarks. ".repeat(6);
 const ids: Record<string, string> = {};
@@ -129,6 +142,10 @@ before(async () => {
     sameSource: await story([ids.sameSourceA!, ids.sameSourceB!], true),
     single: await story([ids.single!], true),
   });
+  await saveDigest(stories.fresh!, ago(2), ago(0.5));
+  await saveDigest(stories.stale!, ago(72), ago(0.25));
+  await sql`INSERT INTO selected_ledger (seq, article_id, op, changed_at) VALUES (1, ${ids.old!}, 'upsert', ${ago(72)})`;
+  await sql`UPDATE publications SET visible_after=${ago(1)} WHERE article_id=${ids.old!}`;
   // A daily that cites an article (including a withdrawn lead that must not leak into news.xml).
   await sql`INSERT INTO reports (kind,key,window_start,window_end,content,generated_at,updated_at) VALUES
     ('daily','2099-01-02',${ago(25)},${ago(1)},${sql.json({
@@ -139,6 +156,9 @@ before(async () => {
     })},${ago(1)},${ago(1)}),
     ('daily','2099-01-01',${ago(97)},${ago(73)},'{}',${ago(73)},${ago(73)}),
     ('weekly','2099-W01',${ago(169)},${ago(1)},'{}',${ago(1)},${ago(1)})`;
+  await sql`INSERT INTO report_revisions (report_id, revision, content, generated_at)
+    SELECT id, 1, content, generated_at FROM reports WHERE key='2099-01-01'`;
+  await sql`UPDATE reports SET generated_at=${ago(0.25)}, updated_at=${ago(0.25)} WHERE key='2099-01-01'`;
 });
 
 const urls = (xml: string) => [...xml.matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => new URL(m[1]!).pathname);
@@ -218,13 +238,21 @@ test("the news section lists the last 48 hours of events, selections and reports
     const block = newsBlock(path);
     assert.ok(block.includes(`<news:name>${SITE.name}</news:name>`), `${path} names the publication`);
     assert.match(block, /<news:language>[a-z]{2}(?:-[a-z]{2})?<\/news:language>/, `${path} declares ISO language`);
-    assert.ok(block.includes(`<news:publication_date>${lastmod(xml, path)}</news:publication_date>`), `${path} publication_date matches`);
+    const published = path.startsWith("/story/") ? ago(2) : ago(1);
+    assert.ok(block.includes(`<news:publication_date>${published.toISOString()}</news:publication_date>`), `${path} retains its original publication date`);
     assert.match(block, /<news:title>[^<]+<\/news:title>/, `${path} carries a non-empty news title`);
   }
   assert.ok(!newsBlock("/daily/2099-01-02").includes("已撤下的头条不应泄露"), "a withdrawn daily lead never leaks into news.xml");
+  assert.ok(!newsBlock("/daily/2099-01-02").includes("1月2日"), "news titles do not include an extra publication date");
   assert.ok(newsBlock("/daily/2099-01-02").includes("公开报道"), "daily news title advances to the next live citation");
-  assert.equal(lastmod(xml, `/items/${ids.long}`), ago(1).toISOString(), "a selection is dated by its release");
-  assert.equal(lastmod(index, "/sitemaps/news.xml"), lastmod(xml, `/items/${ids.long}`), "sitemap index carries the shard's latest lastmod");
+  assert.equal(lastmod(xml, `/story/${stories.fresh}`), ago(0.5).toISOString(), "a digest rewrite only advances lastmod");
+  assert.ok(!news.includes(`/story/${stories.pair}`), "current coverage alone cannot establish an original publication date");
+  assert.ok(urls(await file("stories")).includes(`/story/${stories.stale}`), "the ordinary sitemap retains updated older events");
+  assert.equal((await app.inject(`/api/site/items/${ids.old}`)).json().releasedAt, ago(72).toISOString());
+  const event = (await app.inject(`/api/site/stories/${stories.fresh}`)).json();
+  assert.equal(event.digestPublishedAt, ago(2).toISOString());
+  assert.equal(event.digestUpdatedAt, ago(0.5).toISOString());
+  assert.equal(lastmod(index, "/sitemaps/news.xml"), news.map((path) => lastmod(xml, path)).sort().at(-1), "sitemap index carries the shard's latest lastmod");
   assert.ok(lastmod(index, "/sitemaps/stories.xml"), "dated shards carry lastmod in the sitemap index");
   assert.ok(lastmod(index, "/sitemaps/pages.xml"), "pages.xml carries accurate content-derived lastmod in the sitemap index");
   assert.equal(lastmod(index, "/sitemaps/topics.xml"), undefined, "topics.xml omits lastmod when withdrawal monotonicity is not tracked per topic");
@@ -251,6 +279,9 @@ test("the news section lists the last 48 hours of events, selections and reports
     for (const path of [`/en/items/${ids.enLong}`, `/en/story/${stories.fresh}`, "/en/daily/2099-01-02", "/en/weekly/2099-W01"]) {
       assert.ok(enNewsUrls.includes(path), `${path} appears in en-news.xml`);
     }
+    assert.ok(!enNewsUrls.includes(`/en/story/${stories.stale}`));
+    assert.ok(!enNewsUrls.includes("/en/daily/2099-01-01"));
+    assert.ok(enNewsXml.includes(`<news:publication_date>${ago(2).toISOString()}</news:publication_date>`));
     assert.ok(!enNewsUrls.includes(`/en/items/${ids.long}`), "ZH-origin stub excluded from en-news.xml");
     assert.ok(!enNewsUrls.includes(`/en/items/${ids.enPartial}`), "partially translated item excluded from en-news.xml");
     for (const [, title] of enNewsXml.matchAll(/<news:title>([^<]+)<\/news:title>/g)) {
@@ -261,6 +292,7 @@ test("the news section lists the last 48 hours of events, selections and reports
 
 test("notification inventory omits article lastmod while cited reports carry accurate lastmod", async () => {
   const inventory = await loadDiscoveryEntries(new Date());
+  assert.equal(inventory.find((e) => e.loc === `/story/${stories.fresh}`)?.newsAt, null, "the notification inventory keeps stories in coverage order");
   assert.equal(inventory.find((e) => e.loc === `/items/${ids.long}`)?.lastmod, undefined, "notification inventory tracks articles by revision, not lastmod");
   assert.equal(inventory.find((e) => e.loc === "/daily/2099-01-02")?.lastmod?.toISOString(), ago(1).toISOString(), "cited reports carry greatest(updated_at, generated_at)");
   const reportsXml = await file("reports");
@@ -304,10 +336,30 @@ test("on a site with an English edition, EN sitemaps and en-news.xml enforce ato
   assert.ok(enNewsXml.includes("<news:language>en</news:language>") || urls(enNewsXml).length === 0);
   // Check freshly built en-news entries via a clock inside the 48h window by testing a clean build via loadDiscoveryEntries:
   const freshEnNews = await loadDiscoveryEntries(new Date(now), { urls: 45_000 });
+  assert.equal(freshEnNews.find((e) => e.loc === `/items/${ids.old}`)?.newsAt?.toISOString(), ago(72).toISOString());
   const enNewsLocs = new Set(freshEnNews.filter((e) => e.loc.startsWith("/en/") && e.newsAt && e.newsAt.getTime() >= now - 48 * HOUR && e.newsTitle && !needsEnglish(e.newsTitle)).map((e) => e.loc));
   assert.ok(enNewsLocs.has(`/en/items/${ids.enLong}`), "recent EN-origin item qualifies for en-news.xml");
   assert.ok(enNewsLocs.has(`/en/story/${stories.fresh}`), "recent EN-ready story qualifies for en-news.xml");
   assert.ok(enNewsLocs.has("/en/daily/2099-01-02"), "recent EN-ready report qualifies for en-news.xml");
   assert.ok(!enNewsLocs.has(`/en/items/${ids.long}`), "ZH-origin stub never enters en-news.xml");
   assert.ok(!enNewsLocs.has(`/en/items/${ids.enPartial}`), "untranslated-summary item never enters en-news.xml");
+});
+
+test("a wave of restored selections cannot crowd a new article out of either news sitemap", async (t) => {
+  // Move past the preceding test's cached sitemap. Old editions reappear ahead of the new article.
+  t.mock.timers.enable({ apis: ["Date"], now: now + 7 * 24 * HOUR });
+  const restored = new Date(Date.now() - HOUR);
+  const fresh = await report("first-release", { at: new Date(Date.now() - 2 * HOUR), body: longEn, language: "en", title: "英文原文标题" });
+  const prefix = id("restored-");
+  await sql`INSERT INTO articles (id,source_id,identity_key,url,title,timeline_at,discovered_at,body_status,body_text,body_html)
+    SELECT k, ${source}, k, 'https://example.org/' || k, 'Fixture', ${ago(72)}, ${ago(72)}, 'ok', ${long}, ${`<p>${long}</p>`}
+    FROM (SELECT ${prefix} || i::text AS k FROM generate_series(1,1000) i) q`;
+  await sql`INSERT INTO publications (article_id,source_id,title,summary,url,timeline_at,discovered_at,sort_at,selected,eligible,indexable,
+      visibility,visible_after,channel,category,body_mode)
+    SELECT id, source_id, title, '旧报道', url, timeline_at, discovered_at, timeline_at, true, true, true,
+      'public', ${restored}, 'news', 'ai-models', 'full' FROM articles WHERE starts_with(id, ${prefix})`;
+  await sql`INSERT INTO selected_ledger (seq,article_id,op,changed_at)
+    SELECT i + 1, ${prefix} || i::text, 'upsert', ${ago(72)} FROM generate_series(1,1000) i`;
+  assert.deepEqual(urls(await file("news")), [`/items/${fresh}`]);
+  if (ENGLISH) assert.deepEqual(urls(await file("en-news")), [`/en/items/${fresh}`]);
 });

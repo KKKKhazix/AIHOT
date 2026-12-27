@@ -65,11 +65,11 @@ export function meta({ loaderData, location }: Route.MetaArgs) {
 }
 
 export default function ReportDetailPage() {
-  const { report, index, today } = useLoaderData<typeof loader>();
+  const { report, index, today, title } = useLoaderData<typeof loader>();
   const locale = useLocale();
   return (
     <ReportLayout kind={report.kind} groups={archiveGroups(report.kind, index, locale)} current={report.key} today={today} outline={reportOutline(report, locale)}>
-      <ReportPaper report={report} index={index} />
+      <ReportPaper report={report} index={index} issueTitle={title} />
     </ReportLayout>
   );
 }

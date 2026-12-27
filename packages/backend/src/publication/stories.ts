@@ -137,6 +137,7 @@ async function storyContent(storyId: number, now: Date, textClock?: Date) {
     firstReportAt: firstReportAt.toISOString(),
     latestAt: latestAt.toISOString(),
     digest: text.digest,
+    digestPublishedAt: text.digestPublishedAt?.toISOString() ?? null,
     digestUpdatedAt: text.digestUpdatedAt?.toISOString() ?? null,
     summary: text.summary,
     excerpt,

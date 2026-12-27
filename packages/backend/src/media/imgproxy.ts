@@ -139,6 +139,22 @@ export function proxyBodyImages(html: string, absolute = false, lifetimeSeconds 
     // The viewer builds the full URL only on activation; bulk image fetchers see one src.
     img.attr("data-full-sig", signature(url, "full", exp));
   });
+  if (!absolute) {
+    // Keep native controls and signed URLs in the SSR document. A second copy of the same
+    // candidate can cause the player to repeat a failed range fetch before trying the next.
+    const lead = $("img, video").first().get(0);
+    $("video").each((_, el) => {
+      const video = $(el).removeAttr("autoplay");
+      if (el !== lead) video.attr("loading", "lazy");
+      const seen = new Set<string>();
+      video.children("source[src]").each((_, source) => {
+        const item = $(source);
+        const key = JSON.stringify([item.attr("src"), item.attr("type"), item.attr("media")]);
+        if (seen.has(key)) item.remove();
+        else seen.add(key);
+      });
+    });
+  }
   return $.html();
 }
 

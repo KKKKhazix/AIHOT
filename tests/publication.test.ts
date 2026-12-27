@@ -68,7 +68,7 @@ async function storyFor(id: string, role: "report" | "mention" = "report"): Prom
 const released = () => ({ releasedAt: new Date(Date.now() - 60_000) });
 async function get(url: string, headers: Record<string, string> = {}) {
   const res = await app.inject({ method: "GET", url, headers });
-  return { status: res.statusCode, body: res.body, etag: res.headers.etag as string | undefined };
+  return { status: res.statusCode, body: res.body, etag: res.headers.etag as string | undefined, link: String(res.headers.link) };
 }
 
 // Failure modes: a revoked score falls back to the erroneous model score, zero is treated as
@@ -561,13 +561,17 @@ test("minimal sync projection preserves snapshot fields, pagination bindings and
   assert.deepEqual(minimal.items, full.items.map(project));
   assert.ok(minimal.items.some((i: any) => i.id === id));
   for (const fields of ['default', 'minimal']) {
-    const first = JSON.parse((await get(`/api/v1/selected/snapshot?limit=1${fields === 'minimal' ? '&fields=minimal' : ''}`)).body);
+    const start = await get(`/api/v1/selected/snapshot?limit=1${fields === 'minimal' ? '&fields=minimal' : ''}`);
+    const first = JSON.parse(start.body);
+    assert.ok(start.link.includes(`</api/v1/selected/snapshot?limit=1&page=${encodeURIComponent(first.nextPage)}>; rel="next"`));
+    assert.ok(!start.link.includes("/selected/changes"));
     assert.ok(first.nextPage);
     const response = await get(`/api/v1/selected/snapshot?limit=1000&page=${encodeURIComponent(first.nextPage)}`);
     assert.equal(response.status, 200, 'continuations inherit the projection from the page token');
     const next = JSON.parse(response.body);
     assert.equal(next.fields, fields);
     assert.equal(next.cursor, first.cursor);
+    assert.ok(response.link.includes(`</api/v1/selected/changes?cursor=${encodeURIComponent(first.cursor)}>; rel="related"`));
     assert.equal(next.asOf, first.asOf);
     assert.equal(next.hasMore, false);
     assert.deepEqual([...first.items, ...next.items], fields === 'minimal' ? minimal.items : full.items);
@@ -587,6 +591,8 @@ test("minimal sync projection preserves snapshot fields, pagination bindings and
   assert.deepEqual(minimalChanges.changes, fullChanges.changes.map((c: any) => c.op === 'upsert' ? { ...c, item: project(c.item) } : c));
   assert.equal(minimalChanges.changes.find((c: any) => c.item?.id === id)?.item.title, 'Updated sync title');
   await setVisibility(id, { visibility: 'withdrawn', reason: 'sync test', version: 0 }, 'test');
+  const more = await get(`/api/v1/selected/changes?limit=1&cursor=${encodeURIComponent(minimal.cursor)}`);
+  assert.ok(more.link.includes(`</api/v1/selected/changes?limit=1&cursor=${encodeURIComponent(JSON.parse(more.body).cursor)}>; rel="next"`));
   const removed = await getChanges(minimalChanges.cursor);
   assert.ok(removed.changes.some((c: any) => c.op === 'remove' && c.id === id));
 });

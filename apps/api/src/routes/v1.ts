@@ -14,7 +14,7 @@ import { isReportKey } from "@aihot/contracts/reports";
 import { v1Dailies, v1Daily, v1Period, v1Periods } from "@aihot/backend/publication/reports";
 import * as english from "@aihot/backend/publication/english";
 import { requestJsonNotice } from "@aihot/backend/modules";
-import { applyPublicHeaders, QueryError, sendJsonWithNotice, sendJsonWithEtag, sendProblem, strictQuery } from "../http/respond.ts";
+import { appendLink, applyPublicHeaders, QueryError, sendJsonWithNotice, sendJsonWithEtag, sendProblem, strictQuery } from "../http/respond.ts";
 
 type Handler = (req: FastifyRequest, reply: FastifyReply) => Promise<unknown>;
 
@@ -197,6 +197,12 @@ export function registerV1(app: FastifyInstance) {
     const fields = q.fields === undefined ? undefined : enumParam(q.fields, "fields", ["default", "minimal"] as const, "default");
     const limit = intParam(q.limit, "limit", 1, 1000, 500);
     const body = await selectedSnapshot({ fields, limit, page: q.page ?? null });
+    // Never lead a sync client into changes until every bootstrap page is accounted for.
+    if (body.nextPage) {
+      appendLink(reply, `</api/v1/selected/snapshot?limit=${limit}&page=${encodeURIComponent(body.nextPage)}>; rel="next"`);
+    } else {
+      appendLink(reply, `</api/v1/selected/changes?cursor=${encodeURIComponent(body.cursor)}>; rel="related"; title="Incremental sync"`);
+    }
     // asOf (and the next-page token that carries it) differ per request; the page content does not.
     const etagOf = { fields: body.fields, cursor: body.cursor, count: body.count, hasMore: body.hasMore, items: body.items };
     return sendV1(req, reply, body, { etagPrefix: "v1-snapshot", cacheControl: V1_OPERATIONS.selectedSnapshot.cacheControl, etagOf });
@@ -207,6 +213,7 @@ export function registerV1(app: FastifyInstance) {
     const limit = intParam(q.limit, "limit", 1, 100, 100);
     if (!q.cursor) throw new SnapshotRequiredError("missing cursor");
     const body = await selectedChanges({ cursor: q.cursor, limit });
+    if (body.hasMore) appendLink(reply, `</api/v1/selected/changes?limit=${limit}&cursor=${encodeURIComponent(body.cursor)}>; rel="next"`);
     return sendV1(req, reply, body, { etagPrefix: "v1-changes", cacheControl: V1_OPERATIONS.selectedChanges.cacheControl });
   }));
 }

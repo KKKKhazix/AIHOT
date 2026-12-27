@@ -36,6 +36,11 @@ export interface ProblemInit extends Pick<ProblemDetails, "status" | "code" | "d
 }
 
 export function sendProblem(req: FastifyRequest, reply: FastifyReply, p: ProblemInit) {
+  return reply.send(problemPayload(req, reply, p));
+}
+
+/** Also usable from onSend, where Fastify expects a replacement payload rather than a second send(). */
+export function problemPayload(req: FastifyRequest, reply: FastifyReply, p: ProblemInit) {
   const body: ProblemDetails = {
     type: p.type ?? `/problems/${p.code.replace(/_/g, "-")}`,
     title: p.title ?? PROBLEM_TITLES[p.status] ?? "Error",
@@ -49,12 +54,12 @@ export function sendProblem(req: FastifyRequest, reply: FastifyReply, p: Problem
   if (p.retryAfter !== undefined) {
     reply.header("Retry-After", String(p.retryAfter));
   }
-  return reply
+  reply
     .code(p.status)
     .header("Content-Type", "application/problem+json")
     .header("X-Request-Id", req.id)
-    .header("Cache-Control", p.cacheControl ?? NO_STORE)
-    .send(Buffer.from(JSON.stringify(body)));
+    .header("Cache-Control", p.cacheControl ?? NO_STORE);
+  return Buffer.from(JSON.stringify(body));
 }
 
 export interface PublicHeadersOptions {

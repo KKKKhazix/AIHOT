@@ -9,7 +9,7 @@ import { readSnapshot, restoreAnchor, useSaveOnLeave } from "../../lib/restore";
 import { useLocation } from "react-router";
 import { Link, useNavigate } from "../../lib/link";
 import { apiIn, L, useLocale, useT } from "../../lib/i18n";
-import { badge, chip, dateLabel, normalizeTopic, typeLabel } from "./identity";
+import { badge, chip, dateLabel, normalizeTopic, onShortTimeline, typeLabel } from "./identity";
 
 type Change = TopicHistory["events"][number];
 const kinds = {
@@ -30,7 +30,8 @@ function Sources({ reports, event }: { reports: TopicReport[]; event?: Change })
       <summary className="flex w-fit cursor-pointer list-none items-center gap-1 text-accent hover:underline [&::-webkit-details-marker]:hidden">
         {event && event.source}
         {event && <span>·</span>}
-        {reports.length ? t(`${reports.length} 篇报道`, `${reports.length} ${reports.length === 1 ? "report" : "reports"}`) : t("查看来源", "View source")}
+        {!event ? t(`另 ${reports.length} 篇相关报道`, `${reports.length} more ${reports.length === 1 ? "report" : "reports"}`)
+          : reports.length ? t(`${reports.length} 篇报道`, `${reports.length} ${reports.length === 1 ? "report" : "reports"}`) : t("查看来源", "View source")}
         <IconChevronDown size={14} className="shrink-0 group-open/evidence:rotate-180" />
       </summary>
       <div className="mt-2 divide-y divide-line-soft rounded-control bg-bg px-3 text-ui-body-sm text-ink-2">
@@ -40,7 +41,9 @@ function Sources({ reports, event }: { reports: TopicReport[]; event?: Change })
             {t("原始来源", "Original source")} · {event.source}<IconArrowUpRight size={14} />
           </a>)}
         {reports.map(row => <Link key={row.id} className="block py-2 hover:text-accent" to={`/items/${row.id}`}>
-          <span className="mr-2 text-ui-caption text-ink-4">{row.source}</span>{row.title}
+          <span className="mr-2 text-ui-caption text-ink-4">
+            {!event && <time className="num mr-2" dateTime={row.date}>{dateLabel(row.date)}</time>}{row.source}
+          </span>{row.title}
         </Link>)}
       </div>
     </details>
@@ -144,11 +147,20 @@ function Reading({ history, recent, slug, latest }: { history: TopicHistory; rec
     && (!q || text.some(value => normalizeTopic(value).includes(q)));
   const years = [...new Set(events.map(e => e.date.slice(0, 4)))];
   const stages = [...new Set(events.map(e => e.stage))];
-  const filtered = events.filter(e => (narrowed || !major || e.major) && matches(e.date, [e.stage, e.title, e.change, e.source, e.date, ...e.links.map(r => r.title)]))
-    .sort((a, b) => compare(a, b, desc));
+  const filtered = events.filter((e, i) => (narrowed || !major || onShortTimeline(e, i, events)) && matches(e.date, [e.stage, e.title, e.change, e.source, e.date, ...e.links.map(r => r.title)]));
+  // History already has a canonical order, including changes on the same day.
+  if (desc) filtered.reverse();
   const chapters = [...new Set(filtered.map(e => e.stage))];
-  const news = (activity?.events ?? []).filter(e => (!kind || e.kind === kind) && matches(e.date, [e.title, e.source, e.date, ...e.more.map(r => r.title)]))
-    .sort((a, b) => compare(a, b, desc));
+  const news = (activity?.events ?? []).flatMap(event => {
+    if (kind && event.kind !== kind) return [];
+    // A date and a phrase must match the same report. Show that report as
+    // the direct link, keeping the original lead reachable in the disclosure.
+    const hit = (r: TopicReport) => matches(r.date, [r.title, r.source, r.date]);
+    if (hit(event)) return [event];
+    const lead = event.more.find(hit);
+    return lead ? [{ ...lead, kind: event.kind, more: [event, ...event.more.filter(r => r !== lead)] }] : [];
+  }).sort((a, b) => compare(a, b, desc));
+  const withRelease = major && !narrowed && events.at(-1)?.automatic;
   const count = recent ? news.length : filtered.length;
   function clearDates() { setFrom(""); setUntil(""); setYear(""); setDates(false); }
   function reset() { clearDates(); setQuery(""); setKind(""); setLimit(UPDATES_PER_PAGE); }
@@ -187,6 +199,7 @@ function Reading({ history, recent, slug, latest }: { history: TopicHistory; rec
       <div className="my-4 flex flex-wrap items-center justify-between gap-x-3 gap-y-2 text-ui-label text-ink-3">
         <span role="status" className="num">
           {recent ? activity && t(`近 30 天 · ${count} 条动态`, `Last 30 days · ${count} updates`)
+            : withRelease ? t(`${count - 1} 个关键变化和最新进展`, `${count - 1} highlights and the latest release`)
             : major && !narrowed ? t(`${count} 个关键变化`, `${count} highlights`) : t(`${count} 个节点`, `${count} milestones`)}
           {recent && count > UPDATES_PER_PAGE && <span className="sr-only">{t(`，已显示 ${Math.min(count, limit)} 条`, `, showing ${Math.min(count, limit)}`)}</span>}
           {narrowed && <button type="button" className="ml-3 text-accent hover:underline" onClick={reset}>{t("清除筛选", "Clear filters")}</button>}
@@ -246,7 +259,7 @@ function Reading({ history, recent, slug, latest }: { history: TopicHistory; rec
         <div className="xl:hidden"><Related history={history} /></div>
       </div>
       <p className="mt-6 text-ui-label leading-relaxed text-ink-4">
-        {recent ? t("报道按北京时间显示，同一事实的多篇报道合并展示。", "Dates use Beijing time. Reports on the same fact are grouped together.")
+        {recent ? t("日期按北京时间显示。同一事件或同一批评测的报道可展开查看。", "Dates use Beijing time. Expand related reports from the same event or review series.")
           : t("日期以原始来源为准。仅能确认年份或月份时，保留原有精度。", "Dates follow the source. Some early records specify only a year or month.")}
       </p>
     </>

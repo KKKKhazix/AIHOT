@@ -501,6 +501,8 @@ export interface TopicHistory {
     source: string;
     url: string;
     major?: boolean;
+    /** Verified first-party report since the last editorial review. */
+    automatic?: boolean;
     links: TopicReport[];
   }>;
 }

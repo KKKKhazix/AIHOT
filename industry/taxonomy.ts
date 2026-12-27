@@ -156,6 +156,7 @@ export const TOPIC_IDENTITIES: Record<string, string[]> = {
   apple: ["Apple Machine Learning Research", "Apple ML Research", "MacBook", "iPhone", "Apple Intelligence"],
   amazon: ["Amazon Science", "Amazon Web Services team"],
   baidu: ["百度文心团队"],
+  xiaohongshu: ["小红书 Dots 团队", "小红书 RedRSI 团队", "小红书大模型基建部（RAI Studio）"],
   openbmb: ["面壁智能 OpenBMB", "MiniCPM-V 团队"],
 };
 

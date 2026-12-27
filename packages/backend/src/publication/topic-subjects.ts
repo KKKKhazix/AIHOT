@@ -1,7 +1,22 @@
 // Project company subjects without enlarging the extraction prompt or changing editorial decisions.
 // The owner of a source may be reporting someone else's news. It is supporting evidence only.
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { REPO_ROOT } from "../config.ts";
+import type { TopicGroup, TopicGroupKey } from "@aihot/contracts/site";
 import { PRODUCT_TOPICS, TOPIC_IDENTITIES } from "@aihot/industry/taxonomy";
 import { ENTITIES, entityIdentity, entityNames } from "../editorial/vocabulary.ts";
+
+interface TopicFile {
+  groups: TopicGroup[];
+  topics: Array<{
+    ownerLaunchTerms?: string[];
+    family?: { name: string; models: string[] };
+    slug: string; name: string; group: TopicGroupKey; entityId?: string; aliases?: string[]; tags?: string[]; titleTerms?: string[]; definition: string;
+  }>;
+}
+
+export const topicCatalog = JSON.parse(readFileSync(path.join(REPO_ROOT, "industry/topics.json"), "utf8")) as TopicFile;
 
 export function topicNames(id: string): string[] {
   const entity = ENTITIES[id];
@@ -22,10 +37,32 @@ export function topicTitlePattern(names: string[]): string {
     return start + escape(name) + end;
   }).join("|");
 }
+// Some localised product names and short brands are ambiguous anywhere
+// except the owner's own news desk. Do not promote them to global aliases.
+const launchVerb = /(?:(?:今日|正式|首次|重磅|全新|已经|现已|宣布|全面|全球|即将)\s*)*(?:发布|开源|开放|推出|上线|更新|升级|完成融资|收购|宣布|launch(?:es|ed)?(?![A-Za-z0-9_])|releases?(?![A-Za-z0-9_])|introduces?(?![A-Za-z0-9_])|announces?(?![A-Za-z0-9_])|unveils?(?![A-Za-z0-9_]))/i;
+const release = new RegExp("^" + launchVerb.source, "i");
+const ownerLaunches = new Map(topicCatalog.topics.flatMap(t => {
+  if (!t.entityId || !t.ownerLaunchTerms?.length) return [];
+  const name = "^(?:" + topicTitlePattern(t.ownerLaunchTerms) + ")";
+  const action = "(?:" + launchVerb.source + "|[^，。！？]{0,20}面向.{1,10}用户(?:推出|开放|上线))";
+  return [[t.entityId, { subject: new RegExp(name + "$", "i"), headline: new RegExp(name + "\\s*" + action, "i") }] as const];
+}));
+export function ownAnnouncement(owner: string, title: string, subject?: string | null) {
+  const local = ownerLaunches.get(owner);
+  return !!local && (!subject || local.subject.test(subject)) && local.headline.test(title);
+}
+
+// Used only after the matching company tag is present. Both the SQL list and
+// the in-memory search projection must recognise the same launch headline.
+export function companyTitlePattern(id: string, names: string[]) {
+  const standard = topicTitlePattern(names);
+  const local = ownerLaunches.get(id);
+  return local ? standard + "|" + local.headline.source : standard;
+}
+
 const patterns = new Map(Object.keys(ENTITIES).map(id => [id, new RegExp(topicTitlePattern(topicNames(id)), "i")]));
 const head = new RegExp("^(?:" + names.sort((a, b) => b.name.length - a.name.length)
   .map(({ name }) => escape(name.normalize("NFKC")) + (/[a-z]$/i.test(name) ? "(?![a-z])" : "")).join("|") + ")", "i");
-const release = /^(?:(?:今日|正式|首次|重磅|全新|已经|现已|宣布|全面|全球|即将)\s*)*(?:发布|开源|开放|推出|上线|更新|升级|完成融资|收购|宣布|launch(?:es|ed)?\b|releases?\b|introduces?\b|announces?\b|unveils?\b)/i;
 const version = /^\s*[- ]?v?\d[.\d]*(?:\s+(?:API|Pro|Flash|Preview|Max|Turbo))*\s*/i;
 
 // Legacy articles with no fact: require the grammatical actor of an announcement. No substring
@@ -48,6 +85,7 @@ export interface TopicEvidence {
   title: string | null;
   originalTitle: string | null;
   factSubject: string | null;
+  firstParty?: boolean;
   composite?: boolean;
   manualTags?: unknown;
 }
@@ -74,6 +112,8 @@ export function projectTopicTags(row: TopicEvidence): string[] {
     });
     if (rejected.length) tags = tags.filter(tag => !rejected.includes(tag));
   }
+  const announcedBy = row.firstParty && row.owner && ownAnnouncement(row.owner, row.title ?? "", subject) ? row.owner : null;
+  if (announcedBy) ids.add(announcedBy);
   if (!ids.size && !tags.some(tag => tag.startsWith("entity:"))) {
     for (const title of [row.title, row.originalTitle]) {
       if (!title) continue;
@@ -86,7 +126,7 @@ export function projectTopicTags(row: TopicEvidence): string[] {
   const extra = [...ids].filter(id => {
     if (tags.includes("entity:" + id)) return false;
     // A secondary subject or a non-owner report also needs headline evidence.
-    if (!other && ids.size === 1 && id === owner) return true;
+    if (id === announcedBy || (!other && ids.size === 1 && id === owner)) return true;
     const pattern = patterns.get(id);
     return pattern?.test(row.title ?? "") || pattern?.test(row.originalTitle ?? "");
   }).map(id => "entity:" + id);

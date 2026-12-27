@@ -24,8 +24,10 @@ test("publication, repair and correction agree without moving releases, changing
   assert.ok(first!.tags.includes("entity:kling"));
   await sql`UPDATE publications SET tags = array_remove(tags, 'entity:kling') WHERE article_id=${id}`;
   assert.equal((await repairTopicTags()).proposed, 1);
+  assert.equal((await repairTopicTags({ ids: [], apply: true })).scanned, 0);
+  assert.equal((await repairTopicTags({ ids: [id] })).proposed, 1);
   assert.ok(!(await read())[0]!.tags.includes("entity:kling"));
-  assert.equal((await repairTopicTags({ apply: true })).written, 1);
+  assert.equal((await repairTopicTags({ ids: [id], apply: true })).written, 1);
   assert.deepEqual((await read())[0], first);
   assert.equal((await repairTopicTags({ apply: true })).proposed, 0);
   assert.equal((await loadTopicPage("kling", 1, new Date()))?.topic.poolTotal, 1);
@@ -68,6 +70,8 @@ test("repair removes historical subject terms even when both entity tags already
   await sql`UPDATE publications SET search_text=${legacy} WHERE article_id=${id}`;
   await sql`UPDATE pool_search SET direct=${legacy} WHERE article_id=${id}`;
   assert.equal((await repairTopicTags()).proposed, 1);
+  assert.equal((await repairTopicTags({ ids: [], apply: true })).scanned, 0);
+  assert.equal((await repairTopicTags({ ids: [id] })).proposed, 1);
   assert.equal((await read()).direct, legacy);
   assert.equal((await repairTopicTags({ apply: true })).written, 1);
   assert.deepEqual(await read(), canonical);
@@ -112,4 +116,23 @@ test("repair recognizes both prior subject projections, including a partially fi
   assert.equal((await repairTopicTags({ apply: true })).written, 1);
   assert.deepEqual(await read(), current);
   assert.equal((await repairTopicTags()).proposed, 0);
+});
+
+test("targeting a newly connected newsroom preserves other tags and leaves a second repair for later", async () => {
+  const source = mediaSource + "-apple-cn";
+  await sql`INSERT INTO sources (id,name,kind,tier,owner_entity_id,participation_mode,next_fetch_at)
+    VALUES (${source},'Apple 中国','rss','T1','apple','editorial','2100-01-01')`;
+  const publish = () => report({ source, title: "Apple 智能首批功能随 iOS 27.3 等更新面向中国用户推出",
+    subjects: ["qwen"], at: new Date(Date.now() - 3600_000), selected: false });
+  const id = await publish();
+  const other = await publish();
+  const tags = async (article: string) => (await sql`SELECT tags FROM publications WHERE article_id=${article}`)[0]!.tags;
+  const expected = await tags(id);
+  assert.ok(expected.includes("entity:apple") && expected.includes("entity:qwen"));
+  await sql`UPDATE publications SET tags=array_remove(tags,'entity:apple') WHERE article_id IN (${id},${other})`;
+  assert.deepEqual(await repairTopicTags({ ids: [id], apply: true }), { scanned: 1, written: 1, proposed: 1, conflicts: 0 });
+  assert.deepEqual(await tags(id), expected);
+  assert.ok(!(await tags(other)).includes("entity:apple"));
+  assert.equal((await repairTopicTags({ ids: [id] })).proposed, 0);
+  assert.equal((await repairTopicTags({ ids: [other], apply: true })).written, 1);
 });

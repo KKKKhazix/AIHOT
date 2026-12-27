@@ -225,6 +225,14 @@ export function llmsTxtEn(opts: LlmsAvailability): string {
   if (enAvailable("/leaderboard/prices")) {
     lines.push(`- [LLM API Prices](${u("/en/leaderboard/prices")}): Official per-million-token input, output and cache pricing across ranked models.`);
   }
+  for (const [kind, label] of [
+    ["rankings", "Daily leaderboard rankings and score changes"],
+    ["prices", "API price changes and promotion deadlines"],
+    ["releases", "Model release timeline and version comparisons"],
+  ]) {
+    const path = `/leaderboard/history/${kind}`;
+    if (enAvailable(path)) lines.push(`- [${label}](${u("/en" + path)})`);
+  }
   if (enAvailable("/leaderboard/open-weights")) {
     lines.push(`- [Open-Weight Models Leaderboard](${u("/en/leaderboard/open-weights")}): Independent rankings and inference pricing for open-weight models.`);
   }

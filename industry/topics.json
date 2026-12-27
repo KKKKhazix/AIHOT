@@ -54,6 +54,7 @@
       "name": "千问 Qwen",
       "group": "company",
       "entityId": "qwen",
+      "titleTerms": ["千问", "Qwen", "QwenCode", "QwenAgent", "QwQ", "QVQ"],
       "definition": "阿里千问 Qwen 从旗舰到端侧小模型的各代发布与开源动态。"
     },
     {

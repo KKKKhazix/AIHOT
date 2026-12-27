@@ -63,7 +63,7 @@ export const TOPICS: Topic[] = file.topics.map((t) => ({
   definition: t.definition,
   entityId: t.entityId ?? null,
   tags: t.entityId ? [`entity:${t.entityId}`] : (t.tags ?? []),
-  pattern: t.entityId ? titlePattern(t.name, t.entityId) : t.titleTerms?.length ? topicTitlePattern(t.titleTerms) : null,
+  pattern: t.titleTerms?.length ? topicTitlePattern(t.titleTerms) : t.entityId ? titlePattern(t.name, t.entityId) : null,
   aliases: t.entityId ? [t.slug, t.name, ...nameParts(t.name), ...(t.aliases ?? [])] : [],
 }));
 
@@ -118,6 +118,11 @@ export function topicBrowseLinks() {
   });
 }
 
+// Some entities cover multiple product lines. For a narrower topic, a sole owner tag
+// cannot substitute for the required name in the headline or original headline.
+const narrow = new Set(file.topics.filter(t => t.entityId && t.titleTerms?.length).map(t => t.slug));
+const acceptsSoleSubject = (t: Topic) => !!t.entityId && !narrow.has(t.slug);
+
 /** One membership rule for topic discovery and a single topic's page and count. */
 function topicMatch(tags: ReturnType<typeof sql>, pattern: ReturnType<typeof sql>, company: ReturnType<typeof sql>) {
   return sql`(cardinality(${tags}) = 0 AND ${pattern} IS NOT NULL OR p.tags && ${tags}) AND (${pattern} IS NULL OR p.title ~* ${pattern} OR coalesce(p.original_title, '') ~* ${pattern}
@@ -126,10 +131,10 @@ function topicMatch(tags: ReturnType<typeof sql>, pattern: ReturnType<typeof sql
 
 /**
  * The topics report `p` belongs to, in topic order: its tags meet the topic's and, for a company, the
- * title names it or it is the report's only subject company.
+ * title names it or the topic allows a sole subject tag as evidence.
  */
 export function topicMembership(topics: Topic[] = TOPICS) {
-  const rows = topics.map((t) => ({ slug: t.slug, tags: t.tags, pattern: t.pattern, company: !!t.entityId, position: position(t.slug) }));
+  const rows = topics.map((t) => ({ slug: t.slug, tags: t.tags, pattern: t.pattern, company: acceptsSoleSubject(t), position: position(t.slug) }));
   return sql`ARRAY(
     SELECT t.slug FROM jsonb_to_recordset(${sql.json(rows)}::jsonb) AS t(slug text, tags text[], pattern text, company boolean, position int)
     WHERE ${topicMatch(sql`t.tags`, sql`t.pattern`, sql`t.company`)}
@@ -139,11 +144,16 @@ export function topicMembership(topics: Topic[] = TOPICS) {
 type TopicText = { title: string; originalTitle: string | null; tags: string[] };
 const patterns = new WeakMap(TOPICS.flatMap(t => t.pattern === null ? [] : [[t, new RegExp(t.pattern, "i")] as const]));
 
+export function requiredCompanyTitle(slug: string) {
+  const t = narrow.has(slug) && findTopic(slug);
+  return t ? patterns.get(t) : undefined;
+}
+
 export function matchTopicSlugs(row: TopicText, topics: Topic[] = TOPICS): string[] {
   const singleEntity = row.tags.filter(tag => tag.startsWith("entity:")).length === 1;
   const matched = topics.filter(t => {
     if (t.tags.length ? !t.tags.some(tag => row.tags.includes(tag)) : !t.pattern) return false;
-    if ((singleEntity && t.entityId) || t.pattern === null) return true;
+    if ((singleEntity && acceptsSoleSubject(t)) || t.pattern === null) return true;
     let re = patterns.get(t);
     if (!re) patterns.set(t, re = new RegExp(t.pattern, "i"));
     return re.test(row.title) || re.test(row.originalTitle ?? "");
@@ -155,9 +165,20 @@ export function matchTopicSlugs(row: TopicText, topics: Topic[] = TOPICS): strin
 // The saved index, incremental overlay and searchable subject names all use the same
 // membership predicate. Full-text matches in an article remain searchable as before.
 const companies = TOPICS.filter(t => t.entityId);
+const narrowTags = new Set(companies.filter(t => narrow.has(t.slug)).flatMap(t => t.tags));
+export function needsSubjectFilter(tags: string[]) {
+  return tags.some(tag => narrowTags.has(tag)) || tags.filter(t => t.startsWith("entity:")).length > 1;
+}
+// Repair also needs the exact previous projection, when every company allowed a sole subject.
+const previousCompanies = companies.map(t => narrow.has(t.slug) ? { ...t, pattern: titlePattern(t.name, t.entityId!) } : t);
+export function previousSearchTags(row: TopicText) {
+  return row.tags.filter(tag => tag.startsWith("entity:")).length < 2 ? row.tags : filteredTags(row, previousCompanies);
+}
 export function searchTags(row: TopicText) {
-  if (row.tags.filter(t => t.startsWith("entity:")).length < 2) return row.tags;
-  const matches = matchTopicSlugs(row, companies);
+  return needsSubjectFilter(row.tags) ? filteredTags(row, companies) : row.tags;
+}
+function filteredTags(row: TopicText, candidates: Topic[]) {
+  const matches = matchTopicSlugs(row, candidates);
   const allowed = new Set(matches.flatMap(slug => findTopic(slug)!.tags));
   return row.tags.filter(tag => !tag.startsWith("entity:") || allowed.has(tag));
 }
@@ -165,7 +186,7 @@ export function searchTags(row: TopicText) {
 /** Report `p` is in topic `t`; the tag overlap comes first, for the tags index. */
 export function inTopic(t: Topic) {
   const pattern: ReturnType<typeof sql> = t.pattern === null ? sql`NULL::text` : sql`${t.pattern}::text`;
-  return topicMatch(sql`${t.tags}::text[]`, pattern, sql`${!!t.entityId}`);
+  return topicMatch(sql`${t.tags}::text[]`, pattern, sql`${acceptsSoleSubject(t)}`);
 }
 
 // ---------------------------------------------------------------------------------------------------

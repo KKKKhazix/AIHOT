@@ -33,7 +33,7 @@ export const TOPIC_EN: Record<string, { name: string; definition: string }> = {
   anthropic: { name: "Anthropic / Claude", definition: "Claude models, Claude Code and Anthropic's products, research and company news." },
   google: { name: "Google / Gemini", definition: "Gemini models and apps, Google DeepMind research and Google's AI products." },
   deepseek: { name: "DeepSeek", definition: "DeepSeek's model releases, papers, open weights and API changes." },
-  qwen: { name: "Qwen", definition: "Alibaba's Qwen models, the Qwen app and Alibaba Cloud's AI news." },
+  qwen: { name: "Qwen", definition: "Qwen models from flagship to on-device releases, open weights and updates to the Qwen app." },
   kimi: { name: "Moonshot AI / Kimi", definition: "Kimi models and apps from Moonshot AI, and the company's news." },
   minimax: { name: "MiniMax", definition: "MiniMax's models for text, speech, video and images, and its products." },
   zhipu: { name: "Zhipu GLM", definition: "Zhipu AI's GLM models, Z.ai products and company news." },

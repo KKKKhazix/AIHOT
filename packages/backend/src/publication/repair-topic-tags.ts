@@ -6,7 +6,7 @@ import { notifyPublicCache } from "../lib/cache-notify.ts";
 import { compositeCondition, listedCondition, ownFactEvidenceCondition } from "./scope.ts";
 import { publicationSearchText } from "./search-text.ts";
 import { projectTopicTags, type TopicEvidence } from "./topic-subjects.ts";
-import { searchTags } from "./topics.ts";
+import { needsSubjectFilter, previousSearchTags, searchTags } from "./topics.ts";
 
 export async function repairTopicTags({ apply = false, now = new Date() } = {}) {
   const result = { scanned: 0, proposed: 0, written: 0, conflicts: 0 };
@@ -29,17 +29,23 @@ export async function repairTopicTags({ apply = false, now = new Date() } = {}) 
     const changes = rows.flatMap(row => {
       const tags = projectTopicTags(row);
       const searchOnly = tags === row.tags;
-      if (searchOnly && (Array.isArray(row.manualTags) || !row.subjects.length || tags.filter(t => t.startsWith("entity:")).length < 2)) return [];
-      const kept = searchTags({ title: row.title ?? "", originalTitle: row.originalTitle, tags });
+      if (searchOnly && (Array.isArray(row.manualTags) || !row.subjects.length || !needsSubjectFilter(tags))) return [];
+      const evidence = { title: row.title ?? "", originalTitle: row.originalTitle, tags };
+      const kept = searchTags(evidence);
       const subjects = row.subjects.filter(id => kept.includes("entity:" + id));
       if (searchOnly && subjects.length === row.subjects.length) return [];
       const search = publicationSearchText({ ...row, tags });
-      // Older publications appended every analysis subject. Only replace that exact projection:
-      // a different direct text may carry independent terms and must survive this repair.
+      // Only rewrite exact historical projections (all subjects, then company-filtered
+      // subjects). The publication and pool may be at different versions.
       let previous = row.search_text;
       if (searchOnly) {
-        previous = [publicationSearchText({ ...row, subjects: [] }), ...row.subjects].join(" ").toLowerCase();
-        if (row.search_text !== previous && !(row.search_text === search && row.direct === previous)) return [];
+        const oldTags = previousSearchTags(evidence);
+        const base = publicationSearchText({ ...row, subjects: [] });
+        const legacy = new Set([row.subjects, row.subjects.filter(id => oldTags.includes("entity:" + id))]
+          .map(ids => [base, ...ids].join(" ").toLowerCase()).filter(text => text !== search));
+        const stalePool = row.direct !== null && legacy.has(row.direct);
+        if (!legacy.has(row.search_text) && !(row.search_text === search && stalePool)) return [];
+        if (stalePool) previous = row.direct!;
       }
       return [{ row, tags, search, previous, subjects, searchOnly }];
     });
@@ -54,7 +60,7 @@ export async function repairTopicTags({ apply = false, now = new Date() } = {}) 
         if (row.direct === previous && search !== previous) {
           await tx`UPDATE pool_search SET direct = ${search} WHERE article_id = ${row.id} AND direct = ${previous}`;
         }
-        if (searchOnly) await audit("ops-script", "topic.repair", "content:" + row.id, "移除搜索中误收的次要主体", row.subjects, subjects, { db: tx });
+        if (searchOnly) await audit("ops-script", "topic.repair", "content:" + row.id, "移除搜索中误收的主体", row.subjects, subjects, { db: tx });
         else await audit("ops-script", "topic.repair", "content:" + row.id, "校正公开报道的主题归属", row.tags, tags, { db: tx });
         await notifyPublicCache(`article:${row.id}`, tx);
         written++;

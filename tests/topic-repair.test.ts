@@ -40,6 +40,9 @@ test("repair also removes a hidden false search hit, while preserving text and t
   const at = new Date(Date.now() - 3600_000);
   const factId = await fact(null, "模型发布");
   const id = await report({ title: "腾讯混元推出新模型", fact: factId, subjects: ["qwen"], at });
+  // Recreate the old stored projection. A new publication now rejects this tag even before the correction.
+  await sql`UPDATE publications SET search_text=search_text || ' qwen' WHERE article_id=${id}`;
+  await sql`UPDATE pool_search SET direct=direct || ' qwen' WHERE article_id=${id}`;
   await sql`UPDATE facts SET subject='腾讯混元' WHERE id=${factId}`;
   const [before] = await sql`SELECT direct FROM pool_search WHERE article_id = ${id}`;
   assert.ok(before!.direct.includes("qwen"));
@@ -82,4 +85,31 @@ test("repair removes historical subject terms even when both entity tags already
     (${id}, ${sql.json({ tags: ["entity:zhipu", "entity:qwen"] })})`;
   assert.equal((await repairTopicTags({ apply: true })).proposed, 0);
   assert.equal((await read()).search_text, legacy);
+});
+
+test("a sibling product in the same company cannot supply a hidden Qwen keyword", async () => {
+  const at = new Date(Date.now() - 3600_000);
+  const id = await report({ title: "HappyWan 展示瓢虫变车轮视频", subjects: ["qwen"], at });
+  const read = async () => (await sql`SELECT p.tags, p.search_text, ps.direct FROM publications p
+    JOIN pool_search ps ON ps.article_id=p.article_id WHERE p.article_id=${id}`)[0]!;
+  const clean = await read();
+  assert.ok(clean.tags.includes("entity:qwen") && !clean.search_text.includes("qwen"));
+  await sql`UPDATE publications SET search_text=search_text || ' qwen' WHERE article_id=${id}`;
+  await sql`UPDATE pool_search SET direct=direct || ' qwen' WHERE article_id=${id}`;
+  assert.equal((await repairTopicTags({ apply: true })).written, 1);
+  assert.deepEqual(await read(), clean);
+  assert.equal((await repairTopicTags()).proposed, 0);
+});
+
+test("repair recognizes both prior subject projections, including a partially filtered publication", async () => {
+  const id = await report({ title: "阿里云发布新服务", subjects: ["qwen", "zhipu"], at: new Date(Date.now() - 3600_000) });
+  const read = async () => (await sql`SELECT p.search_text, ps.direct FROM publications p
+    JOIN pool_search ps ON ps.article_id=p.article_id WHERE p.article_id=${id}`)[0]!;
+  const current = await read();
+  assert.doesNotMatch(current.search_text, /qwen|zhipu/);
+  await sql`UPDATE publications SET search_text=search_text || ' qwen' WHERE article_id=${id}`;
+  await sql`UPDATE pool_search SET direct=direct || ' qwen zhipu' WHERE article_id=${id}`;
+  assert.equal((await repairTopicTags({ apply: true })).written, 1);
+  assert.deepEqual(await read(), current);
+  assert.equal((await repairTopicTags()).proposed, 0);
 });

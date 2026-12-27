@@ -109,7 +109,6 @@ export function McpPanel(props: AgentPanelProps) {
             body: (
               <Bullets items={[
                 t("先确认地址完整、客户端支持远程 Streamable HTTP；缺少新工具时，刷新工具列表或重新连接。", "First check that the URL is complete and that your client supports remote Streamable HTTP. If new tools are missing, refresh the tool list or reconnect."),
-                ...shownIn(locale, AGENT_PARTS.flatMap((a) => a.mcpTroubles ?? []), (x) => x).map((x) => t(x)),
                 t("服务不需要登录；客户端问起 OAuth 或 API Key，选“无”即可。", `No sign-in is needed. If your client asks for OAuth or an API key, choose "None".`),
                 t("收到 429 就按提示等一会儿，不要并发重试。", "If you get a 429 (too many requests), wait the time shown before trying again—don't retry in parallel."),
                 t(<>还连不上：把客户端名称、版本和报错写到<Link viewTransition to="/feedback" className={link}>反馈页</Link>。</>, <>Still stuck? Send your client's name, version and the error via the <Link viewTransition to="/feedback" className={link}>feedback page</Link>.</>),

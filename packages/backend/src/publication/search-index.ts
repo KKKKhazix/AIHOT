@@ -277,8 +277,10 @@ export function resetSearchIndexForTest(): void {
 export const isSearchIndexDirtyForTest = (): boolean => corpusDirty;
 const isEphemeralDb = (db: Db) => db !== sql || /\/standalone_test(?:$|\?)/.test(config.databaseUrl);
 const searchIndexDir = () => path.join(config.dataDir, "search-index", sha256(config.databaseUrl).slice(0, 16));
-const currentIndexPath = () => path.join(searchIndexDir(), "current.sqlite");
-const buildLockKey = () => `search-index:disk-build:${currentIndexPath()}`;
+// During a cutover, different index formats can be live. They use separate files and share the
+// legacy build lock so only one process at a time scans the source database.
+const currentIndexPath = () => path.join(searchIndexDir(), `current-v${SCHEMA_VERSION}${ENGLISH ? "-en" : ""}.sqlite`);
+const buildLockKey = () => `search-index:disk-build:${path.join(searchIndexDir(), "current.sqlite")}`;
 
 function toSigMap(pairs: ReadonlyArray<[string, string]>): { map: Map<string, bigint>; xor: bigint } {
   const map = new Map<string, bigint>();
@@ -822,7 +824,7 @@ async function rebuildInMemoryAndSwap(tx: Db, snap: string, dbNow: Date): Promis
   return rebuilt;
 }
 
-/** Serialize full disk builds across API and Worker processes via PG advisory xact lock so at most one process builds and swaps current.sqlite. */
+/** Serialize full disk builds across API and Worker processes, including across index formats. */
 async function rebuildDiskSerialized(beforeIno: number | null): Promise<{ corpus: DiskCorpus; builtBySelf: boolean }> {
   const deadline = Date.now() + BUILD_LOCK_MAX_WAIT_MS;
   for (;;) {

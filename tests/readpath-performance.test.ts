@@ -2,6 +2,7 @@
 // conditional reads, on a disposable database through the real HTTP handlers and SQL.
 import { tag } from './setup.ts';
 import assert from 'node:assert/strict';
+import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { after, before, test } from 'node:test';
@@ -217,6 +218,10 @@ test('in-memory search tracks body-only pool_search updates, out-of-order timest
 });
 
 test('worker disk index refresh throttles within cooldown, skips zero-change snapshots, and rebuilds at threshold or after cooldown', async () => {
+  const indexDir = path.join(config.dataDir, 'search-index', sha256(config.databaseUrl).slice(0, 16));
+  const legacyPath = path.join(indexDir, 'current.sqlite');
+  await mkdir(indexDir, { recursive: true });
+  await writeFile(legacyPath, 'previous release uses this file');
   const first = await refreshDiskSearchIndex({ force: true });
   assert.equal(first.rebuilt, true);
   assert.ok(first.docs >= 2108);
@@ -252,9 +257,11 @@ test('worker disk index refresh throttles within cooldown, skips zero-change sna
   assert.deepEqual((await loadPool({ ...filters, tag: null, tab: 'time', q: token3, now })).items.map((i) => i.id), [id(7)]);
 
   // PostgreSQL advisory xact lock: a concurrent connection holding the build lock causes background refresh to skip,
-  // and concurrent cold start (worker refresh + API read) builds current.sqlite strictly once.
-  const indexPath = path.join(config.dataDir, 'search-index', sha256(config.databaseUrl).slice(0, 16), 'current.sqlite');
-  const lockKey = `search-index:disk-build:${indexPath}`;
+  // and concurrent cold start (worker refresh + API read) builds the new index strictly once.
+  const indexFiles = (await readdir(indexDir)).filter(name => /^current-v\d+(?:-en)?\.sqlite$/.test(name));
+  assert.equal(indexFiles.length, 1);
+  const indexPath = path.join(indexDir, indexFiles[0]!);
+  const lockKey = `search-index:disk-build:${legacyPath}`;
   let releaseHolder!: () => void;
   const holderReleased = new Promise<void>((r) => { releaseHolder = r; });
   let lockAcquired!: () => void;
@@ -291,4 +298,5 @@ test('worker disk index refresh throttles within cooldown, skips zero-change sna
   const repaired = await refreshDiskSearchIndex({ minIntervalMs: 15 * 60_000 });
   assert.deepEqual(repaired, { rebuilt: true, docs: afterCooldown.docs });
   assert.deepEqual((await loadPool({ ...filters, tag: null, tab: 'time', q: token3, now })).items.map((i) => i.id), [id(7)]);
+  assert.equal(await readFile(legacyPath, 'utf8'), 'previous release uses this file');
 });

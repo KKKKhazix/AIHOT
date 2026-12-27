@@ -406,6 +406,7 @@
       "name": "Figure AI",
       "group": "company",
       "entityId": "figure-ai",
+      "ownerLaunchTerms": ["Figure"],
       "definition": "人形机器人公司 Figure AI 的 Helix 具身模型、工厂落地演示与融资进展。"
     },
     {
@@ -451,6 +452,7 @@
       "name": "Apple",
       "group": "company",
       "entityId": "apple",
+      "ownerLaunchTerms": ["Apple 智能"],
       "aliases": [
         "苹果",
         "Apple Intelligence"

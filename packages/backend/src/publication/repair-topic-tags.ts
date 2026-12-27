@@ -8,20 +8,21 @@ import { publicationSearchText } from "./search-text.ts";
 import { projectTopicTags, type TopicEvidence } from "./topic-subjects.ts";
 import { needsSubjectFilter, previousSearchTags, searchTags } from "./topics.ts";
 
-export async function repairTopicTags({ apply = false, now = new Date() } = {}) {
+export async function repairTopicTags({ apply = false, now = new Date(), ids }: { apply?: boolean; now?: Date; ids?: string[] } = {}) {
   const result = { scanned: 0, proposed: 0, written: 0, conflicts: 0 };
   let cursor = "";
   for (;;) {
     const rows = await sql<(TopicEvidence & { id: string; revision: number; source: string; summary: string | null; subjects: string[]; search_text: string; direct: string | null })[]>`
       SELECT p.article_id AS id, p.revision, p.title, p.original_title AS "originalTitle", p.tags,
         s.name AS source, p.summary, p.search_text, ps.direct, coalesce(a.subjects, ARRAY[]::text[]) AS subjects,
-        s.owner_entity_id AS owner, f.subject AS "factSubject", o.fields->'tags' AS "manualTags"
+        s.owner_entity_id AS owner, p.first_party AS "firstParty", f.subject AS "factSubject", o.fields->'tags' AS "manualTags"
       FROM publications p JOIN sources s ON s.id = p.source_id
       LEFT JOIN pool_search ps ON ps.article_id = p.article_id
       LEFT JOIN analyses a ON a.id = p.analysis_id
       LEFT JOIN editorial_overrides o ON o.article_id = p.article_id
       LEFT JOIN facts f ON f.id = p.fact_id AND ${ownFactEvidenceCondition()}
       WHERE ${listedCondition(now)} AND NOT ${compositeCondition()} AND p.article_id > ${cursor}
+        AND ${ids ? sql`p.article_id = ANY(${ids}::text[])` : sql`true`}
       ORDER BY p.article_id LIMIT 500`;
     if (!rows.length) return result;
     cursor = rows.at(-1)!.id;

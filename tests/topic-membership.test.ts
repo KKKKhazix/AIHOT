@@ -43,6 +43,9 @@ test("topic lists and pool counts share the exact membership predicate", async (
     { title: "", original: null, tags: ["entity:anthropic"], topics: ["anthropic"] },
     { title: "Unrelated", original: null, tags: ["entity:anthropic", "entity:openai"], topics: [] },
     { title: "Unrelated", original: "ANTHROPIC launches a model", tags: ["entity:anthropic", "entity:openai"], topics: ["anthropic"] },
+    { title: "Figure 推出 The Loop", original: null, tags: ["entity:figure-ai", "entity:openai"], topics: ["figure-ai"] },
+    { title: "Figure 3 表示准确率", original: null, tags: ["entity:figure-ai", "entity:openai"], topics: [] },
+    { title: "Figure 推出 The Loop", original: null, tags: ["entity:openai"], topics: ["openai"] },
     { title: "Metadata", original: null, tags: ["entity:meta", "entity:openai"], topics: [] },
     { title: "发布Meta的新模型", original: null, tags: ["entity:meta", "entity:openai"], topics: ["meta"] },
     { title: "Unselected", original: null, tags: ["Agent", "entity:anthropic"], topics: ["agent", "anthropic"], selected: false },
@@ -59,7 +62,7 @@ test("topic lists and pool counts share the exact membership predicate", async (
       VALUES (${id}, ${prefix}, ${row.title}, ${row.original}, ${`https://example.org/${id}`}, ${at}, ${at},
         ${at}, ${row.future ? new Date(+now + 1) : at}, ${row.selected ?? true}, true, ${row.visibility ?? "public"}, 'news', ${row.tags})`;
   }
-  const topics = ["openai", "anthropic", "meta", "qwen", "zhipu", "agent", "mcp", "codex", "claude-code", "glm-5-4"].map(slug => findTopic(slug)!);
+  const topics = ["figure-ai", "openai", "anthropic", "meta", "qwen", "zhipu", "agent", "mcp", "codex", "claude-code", "glm-5-4"].map(slug => findTopic(slug)!);
   const membership = new Map((await sql<{ id: string; topics: string[] }[]>`
     SELECT p.article_id AS id, ${topicMembership(topics)} AS topics FROM publications p WHERE p.source_id = ${prefix}`)
     .map(row => [row.id, row.topics]));

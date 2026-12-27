@@ -9,11 +9,8 @@ import type { CategoryKey } from "@aihot/contracts/taxonomy";
 import type {
   Brand, TopicGroup, TopicGroupKey, TopicLink, TopicPage, TopicSummary, TopicsResponse,
 } from "@aihot/contracts/site";
-import { readFileSync } from "node:fs";
-import path from "node:path";
-import { REPO_ROOT } from "../config.ts";
 import { sql } from "../db.ts";
-import { topicNames, topicTitlePattern } from "./topic-subjects.ts";
+import { companyTitlePattern, topicCatalog as file, topicNames, topicTitlePattern } from "./topic-subjects.ts";
 import { ENTITIES } from "../editorial/vocabulary.ts";
 import { isCacheNotifyConnected, matchesCacheScope, registerLocalCacheInvalidator } from "../lib/cache-notify.ts";
 import { cached, type Cached } from "../lib/cache.ts";
@@ -37,22 +34,12 @@ export interface Topic {
   aliases: string[];
 }
 
-interface TopicFile {
-  groups: TopicGroup[];
-  topics: Array<{
-    family?: { name: string; models: string[] };
-    slug: string; name: string; group: TopicGroupKey; entityId?: string; aliases?: string[]; tags?: string[]; titleTerms?: string[]; definition: string;
-  }>;
-}
-
 const nameParts = (name: string) => name.split("/").map((s) => s.trim()).filter(Boolean);
 
 /** Any name of the company: the topic's name and its parts, the subject's names. Latin names match as whole words. */
 function titlePattern(name: string, entityId: string): string {
-  return topicTitlePattern([name, ...nameParts(name), ...topicNames(entityId)]);
+  return companyTitlePattern(entityId, [name, ...nameParts(name), ...topicNames(entityId)]);
 }
-
-const file = JSON.parse(readFileSync(path.join(REPO_ROOT, "industry/topics.json"), "utf8")) as TopicFile;
 
 export const TOPIC_GROUPS: TopicGroup[] = file.groups;
 

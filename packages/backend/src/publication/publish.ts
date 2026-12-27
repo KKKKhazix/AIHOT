@@ -382,7 +382,7 @@ async function writePublication(tx: Tx, articleId: string, options: PublishOptio
   const originalTitle = suppressOriginal || (isChineseTitle && title === collapseWhitespace(article.title)) ? null : collapseWhitespace(article.title);
 
   const tags = projectTopicTags({
-    tags: baseTags, owner: source.owner_entity_id, title, originalTitle, factSubject: membership?.subject ?? null,
+    tags: baseTags, owner: source.owner_entity_id, firstParty: source.tier === "T1", title, originalTitle, factSubject: membership?.subject ?? null,
     composite: analysis?.output?.scope === "composite", manualTags: f.tags,
   });
 

@@ -81,13 +81,6 @@ export function formatAlert(f: Finding, since: Date, now: number, repeat = false
   return { title: `${MARK[level]} ${repeat ? "仍未恢复：" : ""}${f.title}${lasting}`, lines: lines.filter((l): l is string => !!l) };
 }
 
-/** A problem handed to the agent that keeps coming back: told once, with no recovery to follow. */
-export function formatReturn(f: Finding, count: number): { title: string; lines: string[] } {
-  const level = f.level === "later" ? "today" : f.level;
-  const lines = [f.impact && `影响：${f.impact}`, "会自己好吗：每次都交给 AI 处理好了，但又出现，说明还没修到根上", "你需要：让 AI 查清它为什么反复出现，不只处理这一次"];
-  return { title: `${MARK[level]} 反复出现：${f.title}（一天内第 ${count} 次）`, lines: lines.filter((l): l is string => !!l) };
-}
-
 export function formatRecovery(title: string, since: Date, now: number): { title: string; lines: string[] } {
   return { title: `✅ 已恢复：${title}`, lines: [`持续 ${duration(now - since.getTime())}（${beijingStamp(since)} 起）`] };
 }

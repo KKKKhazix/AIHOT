@@ -10,6 +10,8 @@ import { pageReuse } from "../lib/page-reuse";
 import { breadcrumbLd, pageMeta, titled, topicLd } from "../lib/seo";
 import { poolTabValue } from "@aihot/contracts/pool-filters";
 import { Link } from "../lib/link";
+import { HistoryReader } from "../features/topics/HistoryReader";
+import { badge, typeLabel } from "../features/topics/identity";
 import { DayList, Pagination } from "../features/feed/DayList";
 import { BrandMark } from "../components/BrandMark";
 import { EmptyState } from "../components/ui/Page";
@@ -96,16 +98,17 @@ export function meta({ loaderData, location }: Route.MetaArgs) {
   if (!loaderData) return [{ title: titled(t("主题不存在", "Topic not found")) }, { name: "robots", content: "noindex" }];
   const data = loaderData.data;
   const { topic, page } = data;
-  const name = topicName(topic.slug, topic.name, locale);
+  const name = topic.history?.name ?? topicName(topic.slug, topic.name, locale);
   const parts = partsOf(data);
   const path = page > 1 ? `/topics/${topic.slug}/page/${page}` : `/topics/${topic.slug}`;
-  const text = page > 1 ? t(`${topic.name} 精选归档（第 ${page} 页）。${topic.definition}`, `${name}: top picks archive, page ${page}. ${topicDefinition(topic.slug, topic.definition, locale)}`) : description(data, parts, locale);
+  const text = page > 1 ? t(`${name} 精选归档（第 ${page} 页）。${topic.definition}`, `${name}: top picks archive, page ${page}. ${topicDefinition(topic.slug, topic.definition, locale)}`) : data.history?.intro ?? description(data, parts, locale);
   const crumbs = breadcrumbLd([{ name: SITE.name, path: "/" }, ...UP.crumbs, { name, path: `/topics/${topic.slug}` }], locale);
   const updated = topic.latest ? monthDay(beijingDate(topic.latest.at), Date.now(), locale) : null;
   return pageMeta({
     locale,
     title: page > 1
-      ? t(`${topic.name} 精选 · 第 ${page} 页`, `${name} Top Picks · Page ${page}`)
+      ? t(`${name} 精选 · 第 ${page} 页`, `${name} Top Picks · Page ${page}`)
+      : data.history ? t(`${name} 发展历程与最新动态`, `${name}: History and Updates`)
       : t(SEO_TITLES.topic(topic.name, topic.group, updated), ENGLISH?.seoTitles.topic(name, topic.group, updated) ?? SEO_TITLES.topic(name, topic.group, updated)),
     description: text,
     path,
@@ -119,10 +122,10 @@ export function meta({ loaderData, location }: Route.MetaArgs) {
           topicLd({
             locale,
             path,
-            name: t(`${topic.name} 最新动态`, `${name}: Latest News`),
+            name: data.history ? name : t(`${topic.name} 最新动态`, `${name}: Latest News`),
             description: text,
             dateModified: topic.latest?.at ?? null,
-            lists: parts.map((p) => ({ name: t(p.name), entries: p.entries(p.data) })),
+            lists: data.history ? [{ name: t("发展历程", "Timeline"), entries: data.history.events.filter(e => e.major).map(e => ({ title: e.title, href: null })) }] : parts.map((p) => ({ name: t(p.name), entries: p.entries(p.data) })),
           }),
           crumbs,
         ],
@@ -134,19 +137,67 @@ export default function TopicRoute() {
   const locale = useLocale();
   const { data } = useLoaderData<typeof loader>();
   const { topic, items, page, pageCount, pageSize } = data;
-  const name = topicName(topic.slug, topic.name, locale);
+  const name = topic.history?.name ?? topicName(topic.slug, topic.name, locale);
   const selectedEn = ENGLISH?.reports.metricUnits.selectedCount;
   const parts = partsOf(data);
-  const href = (p: number) => (p <= 1 ? `/topics/${topic.slug}` : `/topics/${topic.slug}/page/${p}`);
+  const href = (p: number) => (p <= 1 ? `/topics/${topic.slug}${topic.history ? "#archive" : ""}` : `/topics/${topic.slug}/page/${p}`);
   const first = (page - 1) * pageSize + 1;
   const last = first + items.length - 1;
   // Another page of this topic on its way: the list it replaces dims, if the wait is long enough to notice.
   const navigation = useNavigation();
   const paging = navigation.state === "loading" && !!navigation.location && pagePath(navigation.location.pathname).startsWith(`/topics/${topic.slug}`);
+  const archive = (
+    <>
+      {parts.map(p => (
+        <div key={`${p.key}:${topic.slug}`} className="mb-8">
+          <p.Block data={p.data} topic={topic} />
+        </div>
+      ))}
+      <h2 className="sr-only">{page === 1 ? t(`${topic.name}的精选`, `Top picks on ${name}`) : t(`精选归档 · 第 ${page} 页`, `Top picks archive · Page ${page}`)}</h2>
+      <div className={`transition-opacity ${paging ? "opacity-55 delay-150" : ""}`}>
+      {items.length === 0 ? (
+        <div className="lg:card">
+          <EmptyState title={t("这个主题暂时还没有精选内容", "No top picks on this topic yet")} />
+        </div>
+      ) : (
+        <DayList items={items} rows={data.rows} tagTopics={data.tagTopics} currentTopicSlug={topic.slug} headerAside={<span className="num whitespace-nowrap">{t(
+          <>第 {first}–{last} 条<span className="hidden sm:inline"> · 共 {topic.total.toLocaleString("zh-CN")} 条</span></>,
+          <>Items {first.toLocaleString("en-US")}–{last.toLocaleString("en-US")}<span className="hidden sm:inline"> of {topic.total.toLocaleString("en-US")}</span></>,
+        )}</span>} />
+      )}
+      </div>
+      <Pagination page={page} pageCount={pageCount} href={href} />
+    </>
+  );
   return (
     <div className="pb-6">
       <PhoneBar back={{ to: UP.to, label: UP.back }} title={name} />
       <BackLink to={UP.to} label={t(`返回${t(UP.back)}`, `Back to ${t(UP.name)}`)} showPrevious={false} />
+      {page > 1 && topic.history ? (
+        <>
+          <header className="pb-4 pt-3 lg:pt-1">
+            <div className="flex flex-wrap items-center gap-3">
+              {topic.brand && <BrandMark brand={topic.brand} size={34} />}
+              <h1 data-page-title="" className="text-ui-title-4 font-bold leading-tight tracking-tight text-ink lg:text-ui-title-6">{name}</h1>
+              <span className={badge}>{t(typeLabel[topic.history.type])}</span>
+              <Link to={UP.to} className="ml-auto py-2 text-ui-label text-accent hover:underline">{t(UP.back)}</Link>
+            </div>
+            <nav aria-label={t("阅读方式", "View")} className="mt-3 flex flex-wrap gap-x-5 border-b border-line text-ui-body font-semibold text-ink-3 sm:gap-x-8 sm:text-ui-body-lg">
+              <Link to={`/topics/${topic.slug}`} className="pb-3 pt-2 hover:text-accent">{t("发展历程", "Timeline")}</Link>
+              <Link to={`/topics/${topic.slug}#activity`} className="pb-3 pt-2 hover:text-accent">{t("相关动态", "Updates")}</Link>
+              <Link to={href(1)} aria-current="location" className="-mb-px border-b-2 border-accent pb-3 pt-2 text-accent">{t("精选归档", "Top picks")}</Link>
+            </nav>
+            <p className="num mt-3 flex flex-wrap gap-x-4 gap-y-1 text-ui-label text-ink-3">
+              <span>{t(`第 ${page} 页，共 ${pageCount} 页`, `Page ${page} of ${pageCount}`)}</span>
+              <span>{t(`共 ${topic.total.toLocaleString("zh-CN")} 条精选`, `${topic.total.toLocaleString("en-US")} top picks`)}</span>
+              <span>{t(`近 30 天精选 ${topic.recent} 条`, `${topic.recent} ${topic.recent === 1 ? "pick" : "picks"} in the last 30 days`)}</span>
+            </p>
+          </header>
+          {archive}
+        </>
+      ) : data.history && topic.history ? (
+        <HistoryReader key={locale + topic.slug} history={data.history} topic={topic}>{archive}</HistoryReader>
+      ) : <>
       <header className="flex flex-wrap items-end justify-between gap-x-6 gap-y-2 pb-5 pt-3 lg:pt-1">
         <div className="min-w-0 max-w-[760px]">
           <p className="text-ui-caption font-semibold tracking-[0.08em] text-accent">{t(topic.groupName, TOPIC_GROUP_EN[topic.group]?.name ?? topic.groupName)}</p>
@@ -156,7 +207,7 @@ export default function TopicRoute() {
               {t(
                 <>
                   {topic.name}{" "}
-                  <span className="whitespace-nowrap font-semibold text-ink-4">最新动态</span>
+                  <span className="whitespace-nowrap font-semibold text-ink-4">{topic.group === "genre" ? "精选归档" : "最新动态"}</span>
                 </>,
                 // English titles the page with the topic's name alone ("OpenAI / ChatGPT", "Tutorials").
                 <>{name}</>,
@@ -180,7 +231,7 @@ export default function TopicRoute() {
                 <><span className="num font-semibold text-ink-2">{topic.poolTotal.toLocaleString("en-US")}</span> {topic.poolTotal === 1 ? "item" : "items"} total</>,
               )}
             </span>
-            {topic.group === "field" && (
+            {topic.group === "field" && !topic.history && (
               <Link to={`/all?tab=${poolTabValue({ fields: [topic.slug] })}`} rel="nofollow" className="relative text-accent hover:underline touch:before:absolute touch:before:-inset-y-3 touch:before:inset-x-0">
                 {t("看该方向全部动态", "All news in this field")} <span aria-hidden="true">→</span>
               </Link>
@@ -191,34 +242,16 @@ export default function TopicRoute() {
           {topic.latest && (
             <span>
               {t(
-                <><time dateTime={topic.latest.at} className="num">{monthDayTime(topic.latest.at)}</time> 更新</>,
-                <>Updated <time dateTime={topic.latest.at} className="num">{monthDayTime(topic.latest.at, "en")}</time> GMT+8</>,
+                <>最新精选 <time dateTime={topic.latest.at} className="num">{monthDayTime(topic.latest.at)}</time></>,
+                <>Latest pick <time dateTime={topic.latest.at} className="num">{monthDayTime(topic.latest.at, "en")}</time> GMT+8</>,
               )}
             </span>
           )}
         </div>
       </header>
 
-      {parts.map((p) => (
-        <div key={`${p.key}:${topic.slug}`} className="mb-8">
-          <p.Block data={p.data} topic={topic} />
-        </div>
-      ))}
-
-      <h2 className="sr-only">{page === 1 ? t(`${topic.name}的精选`, `Top picks on ${name}`) : t(`精选归档 · 第 ${page} 页`, `Top picks archive · Page ${page}`)}</h2>
-      <div className={`transition-opacity ${paging ? "opacity-55 delay-150" : ""}`}>
-      {items.length === 0 ? (
-        <div className="lg:card">
-          <EmptyState title={t("这个主题暂时还没有精选内容", "No top picks on this topic yet")} />
-        </div>
-      ) : (
-        <DayList items={items} rows={data.rows} tagTopics={data.tagTopics} currentTopicSlug={topic.slug} headerAside={<span className="num whitespace-nowrap">{t(
-          <>第 {first}–{last} 条<span className="hidden sm:inline"> · 共 {topic.total.toLocaleString("zh-CN")} 条</span></>,
-          <>Items {first.toLocaleString("en-US")}–{last.toLocaleString("en-US")}<span className="hidden sm:inline"> of {topic.total.toLocaleString("en-US")}</span></>,
-        )}</span>} />
-      )}
-      </div>
-      <Pagination page={page} pageCount={pageCount} href={href} />
+      {archive}
+      </>}
     </div>
   );
 }

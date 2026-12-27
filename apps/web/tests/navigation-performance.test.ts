@@ -47,7 +47,10 @@ const api=fakeApi((url,res,req)=>{
   if(p==='/api/site/track')return;
   hits.push(req.url!);
   if(p===failing){res.statusCode=503;return {code:'unavailable'};}
-  if(p==='/api/site/search/suggestions')return {topics:[{slug:'openai',name:'OpenAI',group:'company'}],hot:[{rank:1,title:'建议版本 '+suggestionsVersion,to:'/story/fixture'}]};
+  if(p==='/api/site/search/suggestions'||p==='/api/site/en/search/suggestions')return {
+    topics:[{slug:'openai',name:'OpenAI',group:'company',aliases:['OpenAI Foundation']},{slug:'cursor',name:'Cursor',group:'company',aliases:['Grok Build']}],
+    hot:[{rank:1,title:'建议版本 '+suggestionsVersion,to:'/story/fixture'}],
+  };
   if(p==='/api/site/topics')return {groups:[],topics:[{slug:'openai',name:'OpenAI',group:'company',definition:'Fixture',brand:null,total:0,recent:0,indexable:false,latest:null}]};
   if (p === "/api/site/topics/openai" || p === "/api/site/en/topics/openai") {
     const page = Number(url.searchParams.get("page"));
@@ -352,6 +355,27 @@ test('phone suggestions load only on opening, use one small read, retry failures
     await page.getByRole('button',{name:'搜索',exact:true}).click();
     await expect(page.getByRole('link',{name:'1 建议版本 3',exact:true})).toBeVisible();
   }finally{failing='';await context.close();}
+});
+
+test("phone suggestions match exact history aliases in both languages", async () => {
+  for (const prefix of ENGLISH ? ["", "/en"] : [""]) {
+    const page = await safari.newPage({ viewport: { width: 390, height: 844 } });
+    try {
+      await visit(page, origin + prefix + "/all");
+      await page.getByRole("button", { name: prefix ? "Search" : "搜索", exact: true }).click();
+      const dialog = page.getByRole("dialog");
+      const field = dialog.getByRole("searchbox");
+      const link = dialog.getByRole("link", { name: /^(查看主题|Explore topic)/ });
+      await field.fill("Ｇｒｏｋ－Ｂｕｉｌｄ");
+      await expect(link).toHaveAttribute("href", prefix + "/topics/cursor");
+      await field.fill("openai foundation");
+      await expect(link).toHaveAttribute("href", prefix + "/topics/openai");
+      await field.fill("foundation");
+      await expect(link).toHaveCount(0);
+    } finally {
+      await page.close();
+    }
+  }
 });
 
 for (const phone of [false, true]) {

@@ -23,7 +23,7 @@ import { loadChangelog, siteMeta } from "@aihot/backend/site/meta";
 import { loadContact, loadMakerAvatar } from "@aihot/backend/site/contact";
 import { loadSiteStats } from "@aihot/backend/site/stats";
 import { itemAvailability } from "@aihot/backend/publication/availability";
-import { listTopicSummaries, loadTopicPage, topicBrowseLinks, topicLastPage } from "@aihot/backend/publication/topics";
+import { listTopicSummaries, loadTopicActivity, loadTopicPage, topicBrowseLinks, topicLastPage } from "@aihot/backend/publication/topics";
 import * as english from "@aihot/backend/publication/english";
 import { loadHot, loadStoriesArchive, loadStoryDetail, resolveStory, storiesArchiveLastPage } from "@aihot/backend/publication/stories";
 import { listReports, loadReport, reportNavigation, loadReportNavigation, loadReportMonth } from "@aihot/backend/publication/reports";
@@ -189,6 +189,12 @@ function registerReading(app: FastifyInstance, lang: Locale, base: string) {
   app.get(`${base}/search/suggestions`, siteHandler(async (req, reply) => {
     const body: SearchSuggestions = { topics: topicBrowseLinks(), hot: await hotSearchLinks() };
     return send(req, reply, body, english.suggestions, { etagPrefix: "suggestions", cacheControl: "public, max-age=30, s-maxage=30, must-revalidate" });
+  }));
+
+  app.get(`${base}/topics/:slug/activity`, siteHandler(async (req, reply) => {
+    const data = await loadTopicActivity((req.params as { slug: string }).slug);
+    if (!data) return sendProblem(req, reply, { status: 404, code: "not_found", detail: "topic activity not found" });
+    return send(req, reply, data, english.topicActivity, { etagPrefix: "topic-activity", cacheControl: "private, no-store" });
   }));
 
   app.get(`${base}/topics/:slug`, siteHandler(async (req, reply) => {

@@ -53,6 +53,26 @@ test("short and multi-term relevance keep cross-field AND and deterministic scor
   assert.deepEqual([beyond.items, beyond.total, beyond.pageCount], [[], 4, 1]);
 });
 
+test("mixed company subjects and full legal names follow topic identity in both search orders", async () => {
+  await add("mixed", "", "", { title: "腾讯混元发布 Hy4.1", tags: ["entity:qwen", "entity:tencent"] });
+  await add("amd", "", "", { title: "AMD 芯片", tags: ["entity:amd"] });
+  for (const tab of ["time", "relevance"] as const) {
+    for (const [q, expected] of [["Qwen", []], ["腾讯", [id("mixed")]], ["Advanced Micro Devices", [id("amd")]]] as const) {
+      const result = await loadPool({ ...query(q), tab });
+      assert.deepEqual(result.items.map(row => row.id), expected);
+    }
+  }
+});
+
+test("a family search includes model names but leaves out unrelated company reports", async () => {
+  await add("family-member", "", "", { title: "Sonnet 新版发布", tags: ["entity:anthropic"] });
+  await add("family-other", "", "", { title: "Anthropic 扩建办公室", tags: ["entity:anthropic"] });
+  await add("family-no-subject", "", "", { title: "Opus 音频格式更新" });
+  for (const tab of ["time", "relevance"] as const) {
+    assert.deepEqual((await loadPool({ ...query("Claude"), tab })).items.map(row => row.id), [id("family-member")]);
+  }
+});
+
 test("company relevance retains tag-only candidates, boosts and unique totals", async () => {
   await add("company-both", "openai", "openai", { title: "OpenAI", tags: ["entity:openai"], age: 100 });
   await add("company-tag", "", "", { tags: ["entity:openai"], noSearchRow: true, age: 1 });
@@ -62,6 +82,8 @@ test("company relevance retains tag-only candidates, boosts and unique totals", 
   const company = await loadPool(query("OpenAI"));
   assert.deepEqual(company.items.map(item => item.id), ["company-both", "company-tag", "company-text", "company-low"].map(id));
   assert.equal(company.total, 4, "the text-and-tag candidate counts once");
+  const product = await loadPool(query("ChatGPT"));
+  assert.equal(product.total, 0, "a product query must not expand to every company story");
   const multi = await loadPool(query("openai qy"));
   assert.deepEqual(multi.items.map(item => item.id), [id("company-text")], "only the whole company alias expands the candidates");
 });

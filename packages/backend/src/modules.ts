@@ -14,6 +14,7 @@ import type { EditorialPolicy } from "./editorial/policy.ts";
 import type { QueueOptions } from "./jobs/queue.ts";
 import type { Finding, FollowUp } from "./lib/alerts.ts";
 import type { WantedText } from "./publication/english.ts";
+import type { TopicHistory, TopicHistoryCard, TopicActivity } from "@aihot/contracts/site";
 import type { Topic, TopicMember } from "./publication/topics.ts";
 
 /** A cron schedule (Asia/Shanghai), recorded in job_runs like the engine's (apps/worker/src/schedules.ts). */
@@ -300,6 +301,16 @@ export interface ServerModule {
   english?: () => Promise<WantedText[]>;
   /** Topic pages (publication/topics.ts). */
   topics?: {
+    /** Dated public histories are independent of selected report counts. */
+    history?: {
+      cards: ReadonlyMap<string, TopicHistoryCard>;
+      /** Topic pages that explicitly cite an article even when it is outside their feed. */
+      references: ReadonlyMap<string, string[]>;
+      additional?: (row: { title: string; url: string; timeline_at: Date }) => string[];
+      revisions?: (now: Date) => Promise<ReadonlyMap<string, string>>;
+      read: (topic: Topic, now: Date) => Promise<TopicHistory | undefined>;
+      activity: (topic: Topic, now: Date) => Promise<TopicActivity>;
+    };
     /**
      * Its part of a topic page, under its name in TopicPage.modules; its web module draws it. The page names
      * reports only as they are now, so withdrawals and corrections apply although the index is a minute old.

@@ -10,7 +10,7 @@ import { localizePath } from "@aihot/contracts/reader-pages";
 import type {
   ChangelogResponse, FeedItemSummary, GroupReport, GroupReportsResponse, HotEntryView, HotParticipant, HotResponse, HotStripEntry, ItemAvailability,
   PoolResponse, SearchSuggestions, SiteItemDetail, SiteStats, SourceRef, StoriesArchiveResponse, StoryArchiveEntry, StoryDetail, StoryFollowupsResponse, StoryReportView, TimelineResponse,
-  TopicGroup, TopicLink, TopicPage, TopicSummary, TopicsResponse,
+  TopicGroup, TopicLink, TopicPage, TopicSummary, TopicsResponse, TopicHistory, TopicActivity,
 } from "@aihot/contracts/site";
 import {
   reportIssueName, REPORT_NAMES_EN, type ReportCitation, type ReportDetail, type ReportIndexResponse, type ReportKind, type ReportLatestPage, type ReportNavigationResponse,
@@ -262,7 +262,7 @@ export const timeline: Overlay<TimelineResponse> = (r, c) => ({
   hot: r.hot && r.hot.map((h) => hotStrip(h, c)),
 });
 
-export const pool: Overlay<PoolResponse> = (r, c) => ({ ...r, items: r.items.map((it) => feedItem(it, c)) });
+export const pool: Overlay<PoolResponse> = (r, c) => ({ ...r, ...(r.historyTopic ? { historyTopic: { ...r.historyTopic, name: c.one("name", r.historyTopic.name) } } : {}), items: r.items.map((it) => feedItem(it, c)) });
 
 /**
  * An article page in English. Its body is the original (the route asks for it); the Chinese translation is not
@@ -447,8 +447,13 @@ export const reportLatest: Overlay<ReportLatestPage> = async (r, c) => ({
   report: r.report && await report(r.report, c),
 });
 
+const historyCard = everyText<NonNullable<TopicSummary["history"]>>({ keep: ["aliases", "type"], names: ["name"] });
+const historyCopy = everyText<TopicHistory>({ keep: ["url", "slug", "id"], names: ["name", "source"] });
+export const topicActivity = everyText<TopicActivity>({ keep: ["kind", "id"], names: ["source"] });
+
 const topicSummary = <S extends TopicSummary>(t: S, c: Copy): S => ({
   ...topicLink(t),
+  ...(t.history ? { history: historyCard(t.history, c) } : {}),
   definition: topicDefinition(t.slug, t.definition, "en"),
   brand: t.brand && !t.brand.src ? { ...t.brand, monogram: monogramOf(topicName(t.slug, t.name, "en")) } : t.brand,
   latest: t.latest && { ...t.latest, title: c.one("headline", t.latest.title, t.latest.id) },
@@ -458,6 +463,7 @@ export const topics: Overlay<TopicsResponse> = (r, c) => ({ groups: r.groups.map
 
 export const topicPage: Overlay<TopicPage> = (r, c) => ({
   ...r,
+  ...(r.history ? { history: historyCopy(r.history, c) } : {}),
   topic: { ...topicSummary(r.topic, c), groupName: TOPIC_GROUP_EN[r.topic.group]?.name ?? r.topic.groupName },
   items: r.items.map((it) => feedItem(it, c)),
   ...(r.rows ? { rows: r.rows.map((row) => (row.developments ? { ...row, developments: row.developments.map((d) => groupReport(d, c)) } : row)) } : {}),

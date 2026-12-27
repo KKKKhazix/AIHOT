@@ -34,10 +34,16 @@ export const isRelease = (category: string | null, tags: readonly string[]) => R
 export const entityNames = (e: (typeof ENTITIES)[string]) => [e.name, ...e.aliases, ...(e.orgNames ?? []), ...(e.otherNames ?? [])];
 
 const key = (value: string) => value.normalize("NFKC").trim().toLowerCase().replace(/\s+/g, "");
+const identities = new Map<string, string | null>();
+for (const [id, entity] of Object.entries(ENTITIES)) {
+  for (const name of [id, ...entityNames(entity)]) {
+    const alias = key(name);
+    identities.set(alias, identities.has(alias) && identities.get(alias) !== id ? null : id);
+  }
+}
+
 /** Exact entity/alias only: mentions embedded in a sentence are not ownership. */
 export function entityIdentity(value: string | null | undefined): string | null {
   if (!value?.trim()) return null;
-  const normalized = key(value);
-  const matches = Object.entries(ENTITIES).filter(([id, entity]) => [id, ...entityNames(entity)].some((alias) => key(alias) === normalized));
-  return matches.length > 1 ? null : matches[0]?.[0] ?? null;
+  return identities.get(key(value)) ?? null;
 }

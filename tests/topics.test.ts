@@ -79,10 +79,28 @@ test("a company topic takes the articles about it, not the ones that only mentio
     const res = await app.inject({ method: "GET", url: `/api/site/items/${id}` });
     return (JSON.parse(res.body) as { topics: Array<{ slug: string }> }).topics.map((t) => t.slug);
   };
-  assert.deepEqual(await topicsOf(about), ["anthropic", "model-releases"]);
+  assert.deepEqual(await topicsOf(about), ["anthropic", "claude-code", "model-releases"]);
+  assert.deepEqual(await topicsOf(product), ["anthropic", "model-releases"]);
   assert.deepEqual(await topicsOf(subpoena), ["openai", "model-releases"]);
   assert.deepEqual(await topicsOf(pact), ["model-releases"]);
   assert.deepEqual(await topicsOf(agent), ["agent", "model-releases"]);
+});
+
+test("specific product and version topics agree across articles, stories and selected lists", async () => {
+  const launch = await story(`编程工具与模型对比 ${T}`);
+  const id = await report({
+    at: hoursAgo(40), title: `Codex 和 Claude Code 对比 ${T}`,
+    originalTitle: `Comparing coding tools with GLM-5.4 ${T}`, fact: await fact(launch.id, "对比测试"),
+  });
+  const expected = ["codex", "claude-code", "glm-5-4", "model-releases"];
+  const response = await app.inject({ method: "GET", url: `/api/site/items/${id}` });
+  assert.equal(response.statusCode, 200);
+  const article = JSON.parse(response.body) as { topics: Array<{ slug: string }> };
+  assert.deepEqual(article.topics.map(t => t.slug), expected);
+  assert.deepEqual((await topicsOfStory(launch.id)).map(t => t.slug), expected);
+  for (const slug of ["codex", "claude-code", "glm-5-4"]) {
+    assert.ok((await members(slug)).includes(id), slug);
+  }
 });
 
 test("an article page says which of its tags are a topic's own", async () => {
@@ -127,7 +145,7 @@ test("withdrawn articles stay out of lists and counts", async () => {
 // now only (307), since the page comes back as the topic grows; a permanent redirect would outlive it.
 test("every topic has a page; unknown topics have none, and a page past the end leads to the last one", async () => {
   const empty = await page("cursor");
-  assert.equal(empty.topic.indexable, false, "a topic without content is not indexed");
+  assert.equal(empty.topic.indexable, !!empty.history, "a topic without picks needs a reviewed history to be indexed");
   assert.deepEqual(empty.items, []);
   assert.equal(await loadTopicPage("not-a-topic", 1, new Date()), null);
   assert.equal(await loadTopicPage("cursor", 2, new Date()), null);

@@ -17,8 +17,9 @@ import { config } from "../config.ts";
 import { sql, type Db } from "../db.ts";
 import { sha256 } from "../lib/ids.ts";
 import { cacheNotifyEpoch, isCacheNotifyConnected, matchesCacheScope, registerLocalCacheInvalidator } from "../lib/cache-notify.ts";
+import { indexTags } from "./topics.ts";
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 const DOC_ROWS2 = 1024, DOC_ROWS3 = 4096, DOC_TOTAL_ROWS = 256 + DOC_ROWS2 + DOC_ROWS3;
 const SAFETY_SYNC_MS = 60_000, MAX_DELTA_ROWS = 500;
 const WORKER_DEBOUNCE_MS = 60_000, WORKER_REFRESH_INTERVAL_MS = 15 * 60_000;
@@ -162,7 +163,7 @@ export interface PubRow {
   article_id: string; source_id: string; visibility: string; eligible: boolean; selected: boolean; seat: boolean;
   channel: "news" | "x"; category: string | null; tags: string[]; score: number | null;
   timeline_at: Date; sort_at: Date; pub_or_disc: Date; visible_after: Date | null;
-  title: string; summary: string | null; search_text: string; updated_at: Date; row_sig: string;
+  title: string; original_title?: string | null; summary: string | null; search_text: string; updated_at: Date; row_sig: string;
 }
 export interface PoolRow { article_id: string; direct: string; body: string; row_sig: string; }
 export interface EngRow { zh_hash: string; en: string | null; original_of: string | null; updated_at: Date; row_sig: string; }
@@ -453,7 +454,7 @@ class SqliteIndexWriter {
     if (r.updated_at > this.pubMaxAt) { this.pubMaxAt = r.updated_at; this.pubMaxIso = this.pubMaxAt.toISOString(); }
     this.insRaw.run(
       r.article_id, r.source_id, r.visibility, r.eligible ? 1 : 0, r.selected ? 1 : 0, r.seat ? 1 : 0,
-      r.channel, r.category, encodeTags(r.tags), r.score === null ? null : Number(r.score),
+      r.channel, r.category, encodeTags(indexTags({ tags: r.tags, title: r.title, originalTitle: r.original_title ?? null })), r.score === null ? null : Number(r.score),
       r.timeline_at.getTime(), r.sort_at.getTime(), r.pub_or_disc.getTime(), r.visible_after ? r.visible_after.getTime() : null,
       r.title.toLowerCase(), sha256(r.title), r.summary ? sha256(r.summary) : null, r.search_text.toLowerCase(), r.row_sig,
     );
@@ -599,7 +600,7 @@ async function buildSqliteFromTx(tx: Db, snap: string, dbNow: Date, persistToDis
       const rows = await tx<PubRow[]>`
         SELECT article_id, source_id, visibility, eligible, selected, seat, channel, category, tags, score,
                timeline_at, sort_at, coalesce(published_at, discovered_at) AS pub_or_disc, visible_after,
-               title, summary, search_text, updated_at,
+               title, original_title, summary, search_text, updated_at,
                hashtextextended(article_id || ':' || xmin::text || ':' || ctid::text, 0)::text AS row_sig
         FROM publications WHERE (eligible OR selected) AND article_id > ${after} ORDER BY article_id LIMIT 2000`;
       for (const r of rows) writer.addPub(r);
@@ -759,7 +760,7 @@ function toDocRow(r: PubRow, pool: { direct: string; body: string } | null): Doc
   return {
     id: r.article_id, source_id: r.source_id, visibility: r.visibility,
     eligible: r.eligible ? 1 : 0, selected: r.selected ? 1 : 0, seat: r.seat ? 1 : 0,
-    channel: r.channel, category: r.category, tags: encodeTags(r.tags), score: r.score === null ? null : Number(r.score),
+    channel: r.channel, category: r.category, tags: encodeTags(indexTags({ tags: r.tags, title: r.title, originalTitle: r.original_title ?? null })), score: r.score === null ? null : Number(r.score),
     timeline_ms: r.timeline_at.getTime(), sort_ms: r.sort_at.getTime(), pub_disc_ms: r.pub_or_disc.getTime(),
     visible_after_ms: r.visible_after ? r.visible_after.getTime() : null,
     title_lower: r.title.toLowerCase(), title_zh_hash: sha256(r.title),
@@ -775,7 +776,7 @@ async function applyPubAndPoolIds(tx: Db, c: DiskCorpus, ids: string[]) {
     tx<PubRow[]>`
       SELECT article_id, source_id, visibility, eligible, selected, seat, channel, category, tags, score,
              timeline_at, sort_at, coalesce(published_at, discovered_at) AS pub_or_disc, visible_after,
-             title, summary, search_text, updated_at,
+             title, original_title, summary, search_text, updated_at,
              hashtextextended(article_id || ':' || xmin::text || ':' || ctid::text, 0)::text AS row_sig
       FROM publications WHERE article_id = ANY(${ids}::text[])`,
     tx<PoolRow[]>`

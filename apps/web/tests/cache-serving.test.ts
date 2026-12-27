@@ -259,7 +259,7 @@ test("cold documents and cached 200/304 bot reads invoke requestAnswered directl
 
 test("leaderboard loaders honor upstream cache deadlines, absorb random queries and evict topics on invalidation", { skip: !MODULES.some((m) => m.name === "leaderboard") && "no leaderboard module" }, async (t) => {
   const { cache, get } = await site(t);
-  const boardPayload = { run: {}, models: {}, boards: [{ board: { key: "overall" }, entries: [], filterEntries: [], pending: [] }] };
+  const boardPayload = { run: { generatedAt: "2026-11-01T00:00:00Z" }, models: {}, boards: [{ board: { key: "overall" }, entries: [], filterEntries: [], pending: [] }] };
   for (const [page, endpoint, payload] of [
     ["/leaderboard", "/leaderboard/boards", boardPayload],
     ["/leaderboard/foo", "/leaderboard/models/foo", { run: {}, model: { slug: "foo", name: "Foo" } }],

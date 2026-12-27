@@ -72,6 +72,9 @@ export interface ReportDetail {
   issueNumber: number;
   title: string;
   generatedAt: string;
+  /** Original issue date, even when the current edition was regenerated. */
+  firstPublishedAt?: string;
+  modifiedAt?: string;
   /** The issue's coverage window [windowStart, windowEnd) in ISO 8601. */
   windowStart?: string;
   windowEnd?: string;

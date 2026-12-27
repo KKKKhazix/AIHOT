@@ -423,7 +423,8 @@ export function reportLd(r: ReportDetail, path: string, description: string, loc
     path,
     headline: reportTitle(r, locale),
     description,
-    publishedAt: r.generatedAt,
+    publishedAt: r.firstPublishedAt ?? r.generatedAt,
+    modifiedAt: r.modifiedAt !== (r.firstPublishedAt ?? r.generatedAt) ? r.modifiedAt : undefined,
     image: `/og/reports/${r.kind}/${r.key}.png`,
     section: [...new Set(r.sections.map((s) => sectionLabelIn(s.label, locale, s.key)))],
   });
@@ -451,13 +452,13 @@ export function reportHubLd(r: ReportDetail, hubPath: string, title: string, des
     isPartOf: websiteRef(locale),
     image: `${base}${ogPath(`/og/reports/${r.kind}/${r.key}.png`, locale)}`,
     publisher: siteOrganization(),
-    dateModified: r.generatedAt,
+    dateModified: r.modifiedAt ?? r.generatedAt,
     mainEntity: {
       "@type": "NewsArticle",
       "@id": `${issueUrl}#article`,
       url: issueUrl,
       headline: reportTitle(r, locale),
-      datePublished: r.generatedAt,
+      datePublished: r.firstPublishedAt ?? r.generatedAt,
     },
   };
 }
@@ -492,12 +493,12 @@ export function storyLd(story: StoryDetail, locale: Locale) {
 
 /**
  * An indexable event page with a site-authored digest or summary also carries a NewsArticle node,
- * dated by its digest time (or latest coverage time when no digest timestamp exists yet).
+ * but never borrow a source’s timestamp or a rewrite date for the first publication.
  */
 export function storyArticleLd(story: StoryDetail, locale: Locale) {
   const description = story.digest?.trim() || story.summary?.trim();
-  const publishedAt = story.digestUpdatedAt ?? story.latestAt;
-  if (story.sourceCount < STORY_INDEX_MIN_SOURCES || !description || !publishedAt) return null;
+  const publishedAt = story.digestPublishedAt;
+  if (story.sourceCount < STORY_INDEX_MIN_SOURCES || !description) return null;
   const updated = [story.latestAt, story.digestUpdatedAt]
     .filter((at): at is string => !!at).sort((a, b) => Date.parse(b) - Date.parse(a))[0];
   return articleLd({
@@ -506,7 +507,7 @@ export function storyArticleLd(story: StoryDetail, locale: Locale) {
     headline: story.title,
     description,
     publishedAt,
-    modifiedAt: updated && updated !== publishedAt ? updated : undefined,
+    modifiedAt: updated && (!publishedAt || Date.parse(updated) > Date.parse(publishedAt)) ? updated : undefined,
     image: `/og/stories/${story.publicId}.png`,
     section: story.topics.map((t) => topicName(t.slug, t.name, locale)),
   });

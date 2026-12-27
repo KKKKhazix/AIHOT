@@ -49,15 +49,15 @@ export function meta({ loaderData, location }: Route.MetaArgs) {
   const path = page > 1 ? `/stories/page/${page}` : "/stories";
   const pageTitle = page > 1
     ? t(`${withSubject("事件档案")} · 第 ${page} 页`, `${SITE.subject} Stories Archive · Page ${page}`)
-    : t(`${withSubject("事件档案")}：多信源追踪与完整时间线`, `${SITE.subject} Stories Archive: Multi-Source Events & Timelines`);
+    : t(`${withSubject("事件档案")}：热点新闻追踪与事件时间线`, `${SITE.subject} Stories Archive: News Timelines and Coverage`);
   const description = page > 1
     ? t(
         `第 ${page} 页：按最新进展倒序归档的 ${total.toLocaleString("zh-CN")} 个多信源${withSubject("事件")}，附报道时间线与综述。`,
         `Page ${page} of ${total.toLocaleString("en-US")} multi-source ${SITE.subject} stories, ordered by latest coverage with timelines and digests.`,
       )
     : t(
-        `集中归档 ${total.toLocaleString("zh-CN")} 个由多家独立来源共同报道的${withSubject("事件")}：综述、来源数量与完整报道时间线，按最新进展持续更新。`,
-        `Browse ${total.toLocaleString("en-US")} multi-source ${SITE.subject} stories with digests, source counts and full coverage timelines, updated continuously.`,
+        `回顾 ${total.toLocaleString("zh-CN")} 个${withSubject("事件")}，按最新进展排序。沿时间线追踪每件事的起因和后续，对照多家独立来源的报道。`,
+        `Explore ${total.toLocaleString("en-US")} ${SITE.subject} stories, sorted by the latest developments. Trace each story from its first report and compare coverage across sources.`,
       );
   const crumbs = breadcrumbLd(
     [
@@ -215,7 +215,7 @@ export default function StoriesArchivePage() {
         )}
       </div>
 
-      <Pagination page={page} pageCount={pageCount} href={href} />
+      <Pagination archiveJumps page={page} pageCount={pageCount} href={href} />
     </div>
   );
 }

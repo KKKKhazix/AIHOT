@@ -74,7 +74,7 @@ export function meta({ loaderData, location }: Route.MetaArgs) {
     jsonLd: [
       storyLd(s, locale),
       ...(article ? [article] : []),
-      breadcrumbLd([{ name: SITE.name, path: "/" }, ...UP.crumbs, { name: s.title, path: `/story/${s.publicId}` }], locale),
+      breadcrumbLd([{ name: SITE.name, path: "/" }, ...UP.crumbs, { name: L("事件档案", "Stories archive"), path: "/stories" }, { name: s.title, path: `/story/${s.publicId}` }], locale),
     ],
   });
 }
@@ -247,7 +247,7 @@ export default function StoryPage() {
           className="relative inline-flex items-center gap-1.5 transition-colors hover:text-ink touch:before:absolute touch:before:inset-x-0 touch:before:top-1/2 touch:before:h-11 touch:before:-translate-y-1/2 touch:before:content-['']"
         />
         <span className="h-3 w-px bg-line-strong" aria-hidden="true" />
-        <span>{t("事件详情", "Story details")}</span>
+        <IntentLink viewTransition to="/stories" className="transition-colors hover:text-accent">{t("事件档案", "Stories archive")}</IntentLink>
       </nav>
 
       <header className="max-w-[960px] pt-3 lg:pt-0">

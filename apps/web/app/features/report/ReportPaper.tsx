@@ -36,7 +36,7 @@ const LINK = "inline-flex min-h-7 items-center gap-0.5 font-medium transition-co
 /** What comes before `noun` at the end of `phrase` ("往期 AI " of "往期 AI 周报"), so the kind's name is its own text. */
 const before = (phrase: string, noun: string) => phrase.slice(0, -noun.length);
 
-function Masthead({ report, index, quiet }: { report: ReportDetail; index: ReportNavigationEntry[]; quiet: boolean }) {
+function Masthead({ report, index, quiet, issueTitle }: { report: ReportDetail; issueTitle?: string; index: ReportNavigationEntry[]; quiet: boolean }) {
   const locale = useLocale();
   const t = useT();
   const mark = dateMark(report.kind, report.key, locale);
@@ -54,7 +54,7 @@ function Masthead({ report, index, quiet }: { report: ReportDetail; index: Repor
           <h1 id="report-start" className="scroll-mt-[calc(var(--bar-h)+1.5rem)]">
             <span className="sr-only">
               {/* What the issue is searched by, as its title says, with its full date. */}
-              {t(SEO_TITLES.latestReport(report.kind, dateLine(report.kind, report.key)), (ENGLISH?.seoTitles ?? SEO_TITLES).latestReport(report.kind, dateLine(report.kind, report.key, locale)))}
+              {issueTitle ?? t(SEO_TITLES.latestReport(report.kind, dateLine(report.kind, report.key)), (ENGLISH?.seoTitles ?? SEO_TITLES).latestReport(report.kind, dateLine(report.kind, report.key, locale)))}
             </span>
           </h1>
           <Nameplate which={report.kind} className="block h-[44px] w-auto @[520px]:h-[58px] @[880px]:h-[74px] @[1040px]:h-[84px]" />
@@ -520,7 +520,7 @@ export function reportOutline(report: ReportDetail, locale: Locale): OutlineEntr
   ];
 }
 
-export function ReportPaper({ report, index }: { report: ReportDetail; index: ReportNavigationEntry[] }) {
+export function ReportPaper({ report, index, issueTitle }: { report: ReportDetail; issueTitle?: string; index: ReportNavigationEntry[] }) {
   const locale = useLocale();
   const t = useT();
   const daily = report.kind === "daily";
@@ -540,7 +540,7 @@ export function ReportPaper({ report, index }: { report: ReportDetail; index: Re
   return (
     <Linked.Provider value={linked}>
     <article className="@container [overflow-wrap:anywhere]">
-      <Masthead report={report} index={index} quiet={quiet} />
+      <Masthead report={report} index={index} quiet={quiet} issueTitle={issueTitle} />
       {quiet ? (
         report.lead && <QuietFront lead={report.lead} />
       ) : (

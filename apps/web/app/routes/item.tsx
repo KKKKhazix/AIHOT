@@ -100,7 +100,7 @@ export function meta({ loaderData, location }: Route.MetaArgs) {
     googleNoindex: item.googleNoindex,
     enIndexable: thinEnglish ? false : item.enIndexable,
     jsonLd: [
-      articleLd({ locale, path: `/items/${item.id}`, headline: item.title, description: item.summary, publishedAt: item.publishedDay ?? item.publishedAt ?? item.discoveredAt, image: `/og/items/${item.id}.png`, basedOn: item.links.original, section }),
+      articleLd({ locale, path: `/items/${item.id}`, headline: item.title, description: item.summary, publishedAt: item.releasedAt ?? item.publishedDay ?? item.publishedAt ?? item.discoveredAt, image: `/og/items/${item.id}.png`, basedOn: item.links.original, section }),
       breadcrumbLd([
         { name: SITE.name, path: "/" },
         { name: item.selected ? t("精选", "Top Picks") : t("全部动态", `All ${SITE.subject} News`), path: item.selected ? "/" : "/all" },

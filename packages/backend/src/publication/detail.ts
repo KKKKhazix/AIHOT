@@ -8,7 +8,7 @@ import { isChineseText, stripTagMarkup } from "../lib/text.ts";
 import { filterCover, proxyBodyImages, stripBodyImages } from "../media/imgproxy.ts";
 import { textToHtml } from "../content/sanitize.ts";
 import { xArticleBody } from "../content/posts.ts";
-import { exportTranslation, isChineseBody, ITEM_COLUMNS, ITEM_FROM, seatHolders, showsPost, storyIndexableCondition, thinPageCondition, toItemSummary, xView, type ItemRow } from "./items.ts";
+import { exportTranslation, isChineseBody, FIRST_SELECTION_DATE, ITEM_COLUMNS, ITEM_FROM, seatHolders, showsPost, storyIndexableCondition, thinPageCondition, toItemSummary, xView, type ItemRow } from "./items.ts";
 import { evidenceCondition, listedCondition } from "./scope.ts";
 import { itemUrl, siteUrl } from "./links.ts";
 import { hasItemPage, isConfirmedWithdrawnItem, publicSourceName } from "./rules.ts";
@@ -20,6 +20,7 @@ import { leadRowOf } from "./timeline.ts";
 
 interface DetailRow extends ItemRow {
   published_day: string | null;
+  released_at: Date | null;
   /** A post's long X Article as its page shows it (xArticleHtml); lists leave it out. */
   x_article_html: string | null;
   body_html: string | null;
@@ -60,7 +61,7 @@ function withOutline(html: string): { html: string; outline: OutlineEntry[] } {
 async function loadRow(id: string, now: Date, includeContext: boolean) {
   type Row = Omit<DetailRow, "topics"> & { related: StoryRef[] | null; item_group: SiteItemDetail["group"] };
   const [row] = await sql<Row[]>`
-    SELECT ${ITEM_COLUMNS},
+    SELECT ${ITEM_COLUMNS}, ${FIRST_SELECTION_DATE} AS released_at,
       CASE WHEN p.published_at = a.published_at AND length(a.publication_time) = 10 THEN a.publication_time END AS published_day,
       CASE WHEN p.body_mode = 'full' THEN a.x_article->>'html' END AS x_article_html,
       a.body_html, a.body_text, a.body_status, a.cover, tr.body_html AS tr_html, tr.complete AS tr_complete,
@@ -224,6 +225,7 @@ export async function loadItemDetail(id: string, language: "zh" | "original" = "
   const sameEvent = holders.get(row.id) ?? null;
   const item: SiteItemDetail = {
     ...summary,
+    releasedAt: row.released_at?.toISOString() ?? null,
     story: summary.story ? { ...summary.story, indexable: row.story_indexable } : null,
     x,
     ...(sameEvent ? { reason: null, sameEvent } : {}),

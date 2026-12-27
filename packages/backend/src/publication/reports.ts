@@ -88,6 +88,11 @@ export interface V1PeriodResponse {
   report: V1PeriodReport;
 }
 
+/** Regeneration saves the preceding issue in report_revisions before replacing generated_at. */
+export const FIRST_ISSUE_DATE = sql`coalesce(
+  (SELECT generated_at FROM report_revisions WHERE report_id = r.id ORDER BY revision LIMIT 1),
+  r.generated_at)`;
+
 interface ReportRow {
   kind: ReportKind;
   key: string;
@@ -556,8 +561,9 @@ function issueAsShown(kind: ReportKind, c: StoredReport, avail: Map<string, Avai
 
 export async function loadReport(kind: ReportKind, key: string): Promise<ReportDetail | null> {
   // Persisted issue_number stays fixed; fallback counts every issue up to it for unbackfilled rows.
-  const [r] = await sql<(Pick<ReportRow, "content" | "generated_at" | "window_start" | "window_end"> & { issue_number: number })[]>`
+  const [r] = await sql<(Pick<ReportRow, "content" | "generated_at" | "window_start" | "window_end"> & { issue_number: number; first_published_at: Date; modified_at: Date })[]>`
     SELECT r.content, r.generated_at, r.window_start, r.window_end,
+      ${FIRST_ISSUE_DATE} AS first_published_at, greatest(r.updated_at, r.generated_at) AS modified_at,
       coalesce(r.issue_number, (SELECT count(*)::int FROM reports earlier WHERE earlier.kind = r.kind AND earlier.key <= r.key)) AS issue_number
     FROM reports r WHERE r.kind = ${kind} AND r.key = ${key}`;
   if (!r) return null;
@@ -583,6 +589,8 @@ export async function loadReport(kind: ReportKind, key: string): Promise<ReportD
     issueNumber: r.issue_number,
     title,
     generatedAt: r.generated_at.toISOString(),
+    firstPublishedAt: r.first_published_at.toISOString(),
+    modifiedAt: r.modified_at.toISOString(),
     windowStart: r.window_start.toISOString(),
     windowEnd: r.window_end.toISOString(),
     lead,

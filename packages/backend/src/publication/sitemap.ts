@@ -10,7 +10,7 @@ import type { StoredReport } from "../reports/content.ts";
 import { mkdir, readFile, stat, utimes, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { STORY_INDEX_MIN_SOURCES } from "@aihot/contracts/site";
-import { REPORT_NAMES, REPORT_NAMES_EN, reportDateLabel, reportDateLabelEn, type ReportKind } from "@aihot/contracts/reports";
+import { REPORT_NAMES, REPORT_NAMES_EN, reportDateLabelEn, type ReportKind } from "@aihot/contracts/reports";
 import { ENGLISH, needsEnglish } from "@aihot/contracts/english";
 import { hasEnglish } from "@aihot/contracts/reader-pages";
 import { inLanguage, localeOf, pagePath } from "@aihot/contracts/i18n";
@@ -21,7 +21,7 @@ import { sha256, stableJson } from "../lib/ids.ts";
 import { matchesCacheScope, registerLocalCacheInvalidator } from "../lib/cache-notify.ts";
 import { loadChangelog } from "../site/meta.ts";
 import { latestHotRanking } from "./hot.ts";
-import { eventPageCondition, isChineseOriginItem, ITEM_FROM, thinPageCondition } from "./items.ts";
+import { eventPageCondition, FIRST_SELECTION_DATE, isChineseOriginItem, ITEM_FROM, thinPageCondition } from "./items.ts";
 import { sql } from "../db.ts";
 import { shared } from "../lib/cache.ts";
 import { escapeXml } from "../lib/text.ts";
@@ -29,7 +29,7 @@ import { siteUrl } from "./links.ts";
 import { publicSourceNameSql } from "./rules.ts";
 import { evidenceCondition, listedCondition, selectedCondition, storyReportCondition } from "./scope.ts";
 import { areTextsReady, copyKey, englishOf, itemAtomicTexts, storyAtomicTexts, usableCopy } from "./english.ts";
-import { reportFrontTexts } from "./reports.ts";
+import { FIRST_ISSUE_DATE, reportFrontTexts } from "./reports.ts";
 import { storyOriginSummaries, storyTexts } from "./story-text.ts";
 import { topicPageCounts } from "./topics.ts";
 import { serverModules, type SitemapEntry } from "../modules.ts";
@@ -191,7 +191,7 @@ async function loadCoreEntries(at: Date, forSitemap: boolean): Promise<Entry[]> 
   const reports = forSitemap
     ? await sql<{ kind: ReportKind; key: string; t: Date; changed: Date; content?: StoredReport; revision?: string }[]>`
         SELECT r.kind, r.key,
-          greatest(r.updated_at, r.generated_at) AS t,
+          ${FIRST_ISSUE_DATE} AS t,
           greatest(r.updated_at, r.generated_at, citations.max_updated_at) AS changed
           ${needReportContent ? sql`, r.content` : sql``}
         FROM reports r LEFT JOIN LATERAL (
@@ -245,7 +245,7 @@ async function loadCoreEntries(at: Date, forSitemap: boolean): Promise<Entry[]> 
     ? reports.map((r) => ({ kind: r.kind, key: r.key, content: r.content ?? {} }))
     : forSitemap
       ? await (async () => {
-          const recentKeys = reports.filter((r) => r.changed.getTime() >= since);
+          const recentKeys = reports.filter((r) => r.t.getTime() >= since);
           if (!recentKeys.length) return [];
           return sql<{ kind: ReportKind; key: string; content: StoredReport }[]>`
             SELECT r.kind, r.key, r.content FROM reports r
@@ -266,12 +266,14 @@ async function loadCoreEntries(at: Date, forSitemap: boolean): Promise<Entry[]> 
   for (const r of reports) {
     const key = `${r.kind}/${r.key}`;
     const front = reportFronts.get(key);
-    const zhLabel = `${withSubject(REPORT_NAMES[r.kind])}｜${reportDateLabel(r.kind, r.key)}`;
+    // The news title identifies the edition and its visible lead. The date has its own XML element.
+    const zhLabel = withSubject(REPORT_NAMES[r.kind]);
     const zhNewsTitle = front ? (front.leadTitle ? `${zhLabel}：${front.leadTitle}` : zhLabel) : undefined;
     const enReady = ENGLISH !== null && (!front || areTextsReady(front.atomicTexts, reportEnMap));
     let enNewsTitle: string | null = null;
     if (enReady && ENGLISH) {
-      const enLabel = `${SITE.subject} ${REPORT_NAMES_EN[r.kind]} | ${reportDateLabelEn(r.kind, r.key)}`;
+      // Keep the edition date in the existing English notification fingerprint.
+      const enLabel = `${SITE.subject} ${REPORT_NAMES_EN[r.kind]}${forSitemap ? "" : ` | ${reportDateLabelEn(r.kind, r.key)}`}`;
       const leadEn = front?.leadTitle
         ? (reportEnMap.get(front.leadTitle) ?? (!needsEnglish(front.leadTitle) ? front.leadTitle : null))
         : null;
@@ -355,7 +357,7 @@ async function loadCoreEntries(at: Date, forSitemap: boolean): Promise<Entry[]> 
     entries.push({
       loc: `/story/${s.public_id}`,
       lastmod,
-      newsAt: lastmod,
+      newsAt: forSitemap ? text?.digestPublishedAt : null,
       newsTitle: forSitemap ? s.title : undefined,
       revision: s.revision,
       english: enReady,
@@ -394,14 +396,14 @@ async function queryItems(
       CASE WHEN p.body_mode = 'full' THEN a.x_article - 'html' END AS x_article,
       (p.body_mode = 'full' AND a.x_article->>'html' IS NOT NULL) AS has_x_article_html,
       CASE WHEN p.channel = 'x' AND NOT p.suppress_original THEN tr.body_text END AS zh_text,
-      CASE WHEN p.selected THEN p.visible_after END AS released,
+      ${opts.forSitemap && !opts.month ? FIRST_SELECTION_DATE : sql`CASE WHEN p.selected THEN p.visible_after END`} AS released,
       greatest(p.updated_at, coalesce(CASE WHEN p.selected THEN p.visible_after END, p.timeline_at)) AS lastmod
       ${revisionColumn}
     ${ITEM_FROM}
     WHERE ${storyReportCondition(at)} AND p.indexable
       ${opts.forSitemap ? sql`AND NOT ${thinPageCondition()} AND NOT ${eventPageCondition(at)}` : sql``}
       ${opts.month ? sql`AND p.timeline_at >= ${opts.month.start} AND p.timeline_at < ${opts.month.endExcl}` : sql``}
-      ${opts.newsSince ? sql`AND p.selected AND p.visible_after >= ${opts.newsSince}` : sql``}
+      ${opts.newsSince ? sql`AND p.selected AND p.visible_after BETWEEN ${opts.newsSince} AND ${at} AND ${FIRST_SELECTION_DATE} >= ${opts.newsSince}` : sql``}
     ORDER BY ${opts.newsSince ? sql`p.visible_after DESC, p.article_id DESC` : sql`p.timeline_at DESC, p.article_id DESC`}
     ${opts.limit !== undefined ? sql`LIMIT ${Math.max(0, opts.limit)}` : sql``}`;
 }
@@ -442,7 +444,7 @@ function urlset(entries: Entry[]): string {
   return `${URLSET_OPEN}${body}${URLSET_CLOSE}`;
 }
 
-function newsUrlset(entries: Array<Entry & { lastmod: Date }>, language = NEWS_LANGUAGE): string {
+function newsUrlset(entries: Array<Entry & { lastmod: Date; newsAt: Date }>, language = NEWS_LANGUAGE): string {
   const pubName = escapeXml(SITE.name);
   const pubLang = escapeXml(language);
   const body = entries
@@ -460,7 +462,7 @@ function newsUrlset(entries: Array<Entry & { lastmod: Date }>, language = NEWS_L
           `<news:name>${pubName}</news:name>`,
           `<news:language>${pubLang}</news:language>`,
           `</news:publication>`,
-          `<news:publication_date>${iso}</news:publication_date>`,
+          `<news:publication_date>${e.newsAt.toISOString()}</news:publication_date>`,
           `<news:title>${escapeXml(title)}</news:title>`,
           `</news:news>`,
         );
@@ -585,30 +587,32 @@ async function build(at: Date): Promise<Record<string, string>> {
   const [coreZh, itemShards, recentNewsRows] = await Promise.all([
     loadCoreEntries(at, true),
     buildItemMonthShards(at),
-    queryItems(at, { forSitemap: true, newsSince: new Date(since), limit: MAX_NEWS_URLS }),
+    // Only cap after eligibility and translation checks, separately for each language.
+    queryItems(at, { forSitemap: true, newsSince: new Date(since) }),
   ]);
   const recentNewsZh = await itemRowsToEntries(recentNewsRows, true);
   const recentNewsEn = inEnglish(recentNewsZh, false);
   const coreEn = inEnglish(coreZh, false);
   const coreAll = [...coreZh, ...coreEn];
 
-  const zhNews = [...coreZh, ...recentNewsZh]
-    .flatMap((e) => (e.newsAt && e.newsAt.getTime() >= since ? [{ ...e, lastmod: e.newsAt }] : []))
-    .sort((a, b) => b.lastmod.getTime() - a.lastmod.getTime())
-    .slice(0, MAX_NEWS_URLS);
+  // Editing an issue, a digest or a citation can advance lastmod, never the original news window.
+  function recentNews(entries: Entry[], english = false) {
+    return entries.flatMap((e) => e.newsAt && e.newsAt.getTime() >= since && e.newsAt <= at
+      && e.newsTitle?.trim() && (!english || !needsEnglish(e.newsTitle))
+      ? [{ ...e, newsAt: e.newsAt, lastmod: e.lastmod ?? e.newsAt }]
+      : [])
+      .sort((a, b) => b.newsAt.getTime() - a.newsAt.getTime())
+      .slice(0, MAX_NEWS_URLS);
+  }
 
+  const zhNews = recentNews([...coreZh, ...recentNewsZh]);
   const files: Record<string, string> = { [NEWS]: newsUrlset(zhNews, NEWS_LANGUAGE) };
   const sectionLastmod = new Map<string, Date>();
   const zhNewsLatest = maxDate(zhNews.map((e) => e.lastmod));
   if (zhNewsLatest) sectionLastmod.set(NEWS, zhNewsLatest);
 
   if (ENGLISH) {
-    const enNews = [...coreEn, ...recentNewsEn]
-      .flatMap((e) => (e.newsAt && e.newsAt.getTime() >= since && e.newsTitle && !needsEnglish(e.newsTitle)
-        ? [{ ...e, lastmod: e.newsAt }]
-        : []))
-      .sort((a, b) => b.lastmod.getTime() - a.lastmod.getTime())
-      .slice(0, MAX_NEWS_URLS);
+    const enNews = recentNews([...coreEn, ...recentNewsEn], true);
     files[EN_NEWS] = newsUrlset(enNews, "en");
     const enNewsLatest = maxDate(enNews.map((e) => e.lastmod));
     if (enNewsLatest) sectionLastmod.set(EN_NEWS, enNewsLatest);

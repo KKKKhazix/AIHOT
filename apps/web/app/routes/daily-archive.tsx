@@ -28,15 +28,19 @@ export function meta({ loaderData, location }: { loaderData?: { index: ReportInd
   const locale = localeOf(location.pathname);
   const t = translator(locale);
   const daily = REPORT_NAMES_EN.daily;
+  const title = t(`${withSubject("日报")}合订本：按日期查阅往期新闻`, `${withSubject(daily)} Archive: Browse Past Issues by Date`);
   const entries = (loaderData?.index ?? []).map((e: ReportIndexEntry) => ({ path: `/daily/${e.key}`, name: e.title ? `${e.key} · ${e.title}` : t(`${SITE.name} 日报 · ${e.key}`, `${SITE.name} ${daily} · ${e.key}`) }));
   return pageMeta({
     locale,
-    title: t(`${withSubject("日报")} · 历史存档`, `${withSubject(daily)} · Archive`),
-    description: t(`${SITE.name} 历史日报，按日期归档。`, `Past issues of ${SITE.name}'s ${withSubject(daily)}, archived by date.`),
+    title,
+    description: t(
+      `按月份和日期查阅 ${SITE.name} 的${withSubject("日报")}，回看每天的头条和重要进展，点进各期查看摘要和报道来源。`,
+      `Browse ${SITE.name}'s ${withSubject(daily)} by month and date. Revisit each day's top headlines, summaries and links to the original coverage.`,
+    ),
     path: "/daily/archive",
     image: "/og/pages/daily.png",
     jsonLd: [
-      archiveLd("/daily/archive", t(`${SITE.name} 日报 · 历史存档`, `${SITE.name} ${daily} · Archive`), entries, locale),
+      archiveLd("/daily/archive", title, entries, locale),
       breadcrumbLd([
         { name: SITE.name, path: "/" },
         { name: t(withSubject("日报"), withSubject(daily)), path: "/daily" },
@@ -64,7 +68,7 @@ export default function DailyArchive() {
           </div>
           <div data-page-title="" className="py-6 @[880px]:py-8">
             <h1 id="report-start" className="scroll-mt-[calc(var(--bar-h)+1.5rem)]">
-              <span className="sr-only">{t("日报合订本", "Daily archive")}</span>
+              <span className="sr-only">{t(withSubject("日报合订本"), `${withSubject(REPORT_NAMES_EN.daily)} Archive`)}</span>
             </h1>
             <Nameplate which="archive" className="block h-[50px] w-auto @[520px]:h-[70px] @[880px]:h-[98px]" />
           </div>

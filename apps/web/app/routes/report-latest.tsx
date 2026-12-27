@@ -1,7 +1,7 @@
 import { useLoaderData } from "react-router";
 import type { Route } from "./+types/report-latest";
 import { REPORT_NAMES, REPORT_NAMES_EN, reportDateLabel, reportDateLabelEn, type ReportLatestPage } from "@aihot/contracts/reports";
-import { REPORTS, SEO_TITLES, SITE, subjectAfter, withSubject } from "@aihot/site";
+import { EDITION_WHEN, SEO_TITLES, SITE, subjectAfter, withSubject } from "@aihot/site";
 import { ENGLISH, WAITING_ENGLISH_SECONDS } from "@aihot/contracts/english";
 import { cachedPage, loadOr404, pagePathname } from "../lib/api.server";
 import { pageReuse } from "../lib/page-reuse";
@@ -34,8 +34,13 @@ export function meta({ loaderData, location }: Route.MetaArgs) {
   const name = t(withSubject(REPORT_NAMES[kind]), withSubject(REPORT_NAMES_EN[kind]));
   if (!loaderData) return [{ title: titled(name) }];
   const report = loaderData.report;
-  // What this issue says, so a search result shows today's date and news rather than what the page is.
-  const description = (report && reportDescription(report, locale)) ?? t(`${REPORTS.descriptions[kind]}。`, `${ENGLISH?.reports.descriptions[kind] ?? REPORTS.descriptions[kind]}.`);
+  // A permanent entry also tells readers when to come back. The issue itself leads with its headlines.
+  const schedule = t(
+    `${SITE.name} ${name}（北京时间${EDITION_WHEN[kind]} 出刊）。`,
+    `${SITE.name}'s ${name} is published ${(ENGLISH?.editionWhen ?? EDITION_WHEN)[kind]}.`,
+  );
+  const summary = report && reportDescription(report, locale);
+  const description = summary ? `${schedule}${t("", " ")}${summary}` : schedule;
   // One address however it was written (/daily/, a different case): the router matches them all.
   const path = KIND_PATH[kind];
   const title = report ? t(SEO_TITLES.latestReport(kind, reportDateLabel(kind, report.key)), (ENGLISH?.seoTitles ?? SEO_TITLES).latestReport(kind, reportDateLabelEn(kind, report.key))) : name;

@@ -67,8 +67,8 @@ export function meta({ loaderData, location }: Route.MetaArgs) {
     locale,
     title,
     description: t(
-      `${SITE.name} 收录的${subjectAfter("全部", "相关动态")}，可按频道、类别与标签筛选，支持中英文搜索。`,
-      `Every ${SITE.subject} story ${SITE.name} tracks, newest first: filter by channel, category and tag, or search in English or Chinese.`,
+      `${SITE.name} 按时间汇总${subjectAfter("最新", "资讯")}，从快讯、媒体报道到社交平台原帖。可按频道、类别和标签筛选，支持中英文搜索。`,
+      `Follow the latest ${SITE.subject} news and social posts in chronological order. Filter by channel, category or tag, or search in English and Chinese.`,
     ),
     path,
     noindex,

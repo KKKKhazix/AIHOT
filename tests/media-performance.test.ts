@@ -235,11 +235,46 @@ test("site media exposes responsive previews and full lightboxes while RSS retai
   assert.ok(single[0]!.url.includes("mode=thumb"));
 });
 
+test("article photo grids reuse thumbnails for large stills while zoom and single images retain their own resolution", () => {
+  const photo = { url: "https://pbs.twimg.com/media/1.jpg", width: 1600, height: 900 };
+  const small = { ...photo, url: "https://pbs.twimg.com/media/2.jpg", width: 600 };
+  const gif = { ...photo, url: "https://pbs.twimg.com/media/3.gif" };
+  const row = { zh_text: null, x_post: { media: [photo, small, gif] } };
+  const [tile, smallTile, animation] = xView(row, false, true)!.media;
+  assert.match(tile!.url, /mode=thumb/);
+  assert.equal(tile!.srcSet, undefined);
+  assert.match(tile!.fullUrl!, /mode=full/);
+  assert.match(smallTile!.url, /mode=reading/);
+  assert.match(animation!.url, /mode=reading/);
+  row.x_post.media = [photo];
+  assert.match(xView(row, false, true)!.media[0]!.url, /mode=reading/);
+});
+
+test("web players retain a lead poster and distinct fallbacks without duplicate media candidates", async () => {
+  const { proxyBodyImages } = await import("@aihot/backend/media/imgproxy");
+  const { load } = await import("cheerio");
+  const source = '<source src="https://example.org/clip.mp4" type="video/mp4">';
+  const player = '<video poster="https://example.org/photo.jpg" autoplay>' + source + source +
+    '<source src="https://example.org/other.webm" type="video/webm"></video>';
+  const body = player + player;
+  const videos = load(proxyBodyImages(body))("video");
+  assert.equal(videos.length, 2);
+  assert.equal(videos.first().attr("loading"), undefined);
+  assert.equal(videos.last().attr("loading"), "lazy");
+  assert.equal(videos.filter("[controls][preload=none][poster]").length, 2);
+  assert.equal(videos.filter("[autoplay]").length, 0);
+  assert.equal(videos.children("source").length, 4);
+  assert.equal(videos.children('[type="video/webm"]').length, 2);
+  assert.doesNotMatch(proxyBodyImages(body, true), /loading="lazy"/);
+});
+
 test("concurrent cold OG and poster requests all succeed with identical cached bytes", async () => {
   const card = { kicker: SITE.name, title: "并发渲染验证", subtitle: "同一图片只生成一次" };
   const cards = await Promise.all(Array.from({ length: 3 }, () => renderOg(card)));
   for (const result of cards) assert.deepEqual(result, cards[0]);
-  assert.equal((await sharp(cards[0]!.png).metadata()).width, 1200);
+  assert.deepEqual(await renderOg(card), cards[0], "a warm share request gets identical bytes and ETag");
+  const { width, height, format } = await sharp(cards[0]!.png).metadata();
+  assert.deepEqual([width, height, format], [1200, 630, "png"]);
   const poster = { url: "https://example.com/items/test", kicker: SITE.name, title: "海报并发验证", summary: null, source: SITE.name, date: "2026-09-28", score: null };
   const posters = await Promise.all(Array.from({ length: 2 }, () => renderPoster(poster)));
   for (const result of posters) assert.deepEqual(result, posters[0]);

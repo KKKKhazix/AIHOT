@@ -10,7 +10,7 @@ import { config, REPO_ROOT } from "../config.ts";
 import { needsEnglish } from "@aihot/contracts/english";
 import { SITE } from "@aihot/site";
 
-export const OG_TEMPLATE_VERSION = "og-2026-09-29.1";
+export const OG_TEMPLATE_VERSION = "og-2026-12-28.1";
 /**
  * How English cards and posters are set (englishText here and in poster.ts): changed with them, so English images
  * already drawn and cached are drawn again. Only English keys carry it; Chinese ones stay as they were.
@@ -272,12 +272,10 @@ async function tree(card: OgCard): Promise<Node> {
   );
 }
 
-/**
- * Palette PNG at full quality with dithering: the flat card and its soft glow look the same as a
- * truecolour PNG at about half the bytes (117 → 62 KB for a typical article card). Share crawlers
- * keep getting PNG.
- */
-const OG_PNG = { compressionLevel: 9, palette: true, quality: 100, dither: 1, effort: 6 } as const;
+// A near-lossless palette keeps text edges sharp without dithering noise in the gradients.
+// Leave the separate, taller phone poster (including its QR code) at its original settings.
+const OG_PNG = { compressionLevel: 9, palette: true, quality: 98, dither: 0, effort: 6 } as const;
+const POSTER_PNG = { ...OG_PNG, quality: 100, dither: 1 } as const;
 
 const inflight = new Map<string, Promise<Buffer>>();
 
@@ -343,7 +341,7 @@ async function render(name: string, size: { width: number; height: number }, tre
     }
   }
   const svg = await satori(await tree() as never, { ...size, fonts: await fonts() });
-  const png = await sharp(Buffer.from(svg)).png(OG_PNG).toBuffer();
+  const png = await sharp(Buffer.from(svg)).png(name.startsWith("poster-") ? POSTER_PNG : OG_PNG).toBuffer();
   await mkdir(path.dirname(sharded), { recursive: true });
   const tmp = `${sharded}.${process.pid}.${randomUUID()}.tmp`;
   await writeFile(tmp, png);

@@ -10,8 +10,9 @@ import {
   type ItemRow,
 } from "./items.ts";
 import { browsedCondition, listedCondition } from "./scope.ts";
+import { ENTITIES } from "../editorial/vocabulary.ts";
 import { searchPoolIds } from "./search-index.ts";
-import { tagTopics, TOPICS } from "./topics.ts";
+import { familySearchTag, historyTopic, tagTopics, TOPICS } from "./topics.ts";
 
 export const POOL_PAGE_SIZE = 40;
 export const POOL_MAX_PAGES = 50;
@@ -72,16 +73,16 @@ export function searchTerms(q: string): string[] {
 
 const normalizeAlias = (value: string) => value.trim().replace(/\s+/g, " ").toLowerCase();
 
-/**
- * The company a whole query names: a company topic's slug, full name,
- * each part of "OpenAI / ChatGPT" and its other names. Then the search also takes the articles about
- * that company (their subject tag), so "claude" finds Anthropic's news that never writes the word.
- * Only the whole query counts: "deepseek v4" stays a text search, not all of DeepSeek.
- */
+// An exact product search stays on that product. Only the organisation, its slug or the
+// complete legacy directory name expands to every company subject.
 function queryEntityTag(q: string): string | null {
   const want = normalizeAlias(q);
   if (!want) return null;
-  const topic = TOPICS.find((t) => t.entityId && t.aliases.some((a) => normalizeAlias(a) === want));
+  const family = familySearchTag(want);
+  if (family) return family;
+  const topic = TOPICS.find((t) => t.entityId && [
+    t.slug, t.name, ...t.aliases.filter(a => a.includes("/")), ...(ENTITIES[t.entityId]?.orgNames ?? t.aliases),
+  ].some(a => normalizeAlias(a) === want));
   return topic ? `entity:${topic.entityId}` : null;
 }
 
@@ -198,6 +199,7 @@ async function queryPool(query: PoolQuery, now: Date): Promise<PoolResponse> {
   const items = rows.map((r) => (holders.has(r.id) ? { ...toFeedItemSummary(r), reason: null, sameEvent: holders.get(r.id)! } : toFeedItemSummary(r)));
   return {
     filters: { ...filters, q, tab },
+    ...(q && page === 1 ? { historyTopic: historyTopic(q) } : {}),
     items,
     tagTopics: tagTopics([...new Set(items.flatMap((i) => i.tags))]),
     page,

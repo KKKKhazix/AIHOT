@@ -143,6 +143,22 @@ export const ENTITIES: Record<string, { name: string; displayTag: string | null;
   apple: { name: "Apple", displayTag: null, ownerOnly: true, aliases: ["Apple", "苹果"], orgNames: ["Apple", "苹果"] },
 };
 
+// These legacy company slugs identify individual products. When a different actor
+// is on record, a third-party article needs independent evidence of the product.
+export const PRODUCT_TOPICS: Record<string, string[]> = { cursor: ["Grok Build"], kling: [] };
+
+// Extra product names belong to topic browsing only, not to grouping or prompt identity.
+export const TOPIC_IDENTITIES: Record<string, string[]> = {
+  bytedance: ["字节", "Seedance", "Seedream", "Volcano Engine", "字节跳动火山引擎"],
+  tencent: ["混元"],
+  stepfun: ["Step Plan"],
+  "ant-group": ["inclusionAI（蚂蚁）", "inclusionAI（蚂蚁集团 Venus Team）", "Ant Group Bailing"],
+  apple: ["Apple Machine Learning Research", "Apple ML Research", "MacBook", "iPhone", "Apple Intelligence"],
+  amazon: ["Amazon Science", "Amazon Web Services team"],
+  baidu: ["百度文心团队"],
+  openbmb: ["面壁智能 OpenBMB", "MiniCPM-V 团队"],
+};
+
 /**
  * 身份词典：摘要和标题里出现的公司，必须在原文里也出现过，否则退回原标题、丢掉摘要（防止模型张冠李戴）。
  * 行业没有这个问题时可以留空数组。

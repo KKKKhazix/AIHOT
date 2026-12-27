@@ -17,11 +17,13 @@ import { type ArticleMediaFields, extractArticleRawMediaUrls, mediaShownBy, reco
 import { isStrippedImage, normalizeStrippedImages } from "../media/imgproxy.ts";
 import { hasPicture } from "../content/cover.ts";
 import {
-  bodyModeOf, channelOf, displayTags, isAwaitingReview, isIndexable, isOriginalSuppressed, isPoolEligible, isSelectable, isIndependentSelectedSource, mayRedistribute, publicSourceName, type SourceFacts,
+  bodyModeOf, channelOf, isAwaitingReview, isIndexable, isOriginalSuppressed, isPoolEligible, isSelectable, isIndependentSelectedSource, mayRedistribute, type SourceFacts,
 } from "./rules.ts";
 import { showsPost } from "./items.ts";
 import { foldableSelectionCondition, latestCompositeCondition, ownFactEvidenceCondition } from "./scope.ts";
-import { matchTopicSlugs } from "./topics.ts";
+import { publicationSearchText } from "./search-text.ts";
+import { projectTopicTags } from "./topic-subjects.ts";
+import { historyReferences, matchTopicSlugs } from "./topics.ts";
 
 interface ArticleRow {
   id: string;
@@ -56,7 +58,7 @@ interface AnalysisRow {
   score: number | null;
   selected: boolean | null;
   created_at: Date;
-  output: { suppressOriginal?: boolean; summaryOnly?: boolean; strippedImages?: string[]; withdrawn?: boolean } | null;
+  output: { scope?: string; suppressOriginal?: boolean; summaryOnly?: boolean; strippedImages?: string[]; withdrawn?: boolean } | null;
 }
 
 interface OverrideRow {
@@ -300,8 +302,8 @@ async function writePublication(tx: Tx, articleId: string, options: PublishOptio
     await tx`UPDATE articles SET grouping_status = 'complete', grouped_at = coalesce(grouped_at, ${options.releasedAt}) WHERE id = ${articleId}`;
     article.grouping_status = "complete";
   }
-  const [source] = await tx<SourceFacts[]>`
-    SELECT id, name, kind, tier, participation_mode, site_fulltext, syndicate_fulltext FROM sources WHERE id = ${article.source_id}`;
+  const [source] = await tx<(SourceFacts & { owner_entity_id: string | null })[]>`
+    SELECT id, name, kind, tier, owner_entity_id, participation_mode, site_fulltext, syndicate_fulltext FROM sources WHERE id = ${article.source_id}`;
   if (!source) return null;
   const [previous] = await tx<PublicationRow[]>`SELECT * FROM publications WHERE article_id = ${articleId}`;
   // Non-editorial material (hot_signal / isolated) is never inserted into publications; only an
@@ -312,8 +314,8 @@ async function writePublication(tx: Tx, articleId: string, options: PublishOptio
     SELECT id, input_revision, relevance, category, tags, subjects, title_zh, summary_zh, reason_zh, score, selected, created_at, output
     FROM analyses WHERE article_id = ${articleId} ORDER BY input_revision DESC, id DESC LIMIT 1`;
   const [override] = await tx<OverrideRow[]>`SELECT fields, visibility FROM editorial_overrides WHERE article_id = ${articleId}`;
-  const [membership] = await tx<{ fact_id: number; story_id: number | null }[]>`
-    SELECT fa.fact_id, f.story_id FROM fact_articles fa JOIN facts f ON f.id = fa.fact_id
+  const [membership] = await tx<{ fact_id: number; story_id: number | null; subject: string | null }[]>`
+    SELECT fa.fact_id, f.story_id, f.subject FROM fact_articles fa JOIN facts f ON f.id = fa.fact_id
     LEFT JOIN stories s ON s.id = f.story_id
     WHERE fa.article_id = ${articleId} AND NOT ${latestCompositeCondition(sql`${articleId}`)} AND fa.role IN ('primary', 'report') AND (s.id IS NULL OR s.merged_into IS NULL)
     ORDER BY (fa.role = 'primary') DESC, fa.created_at LIMIT 1`;
@@ -347,7 +349,7 @@ async function writePublication(tx: Tx, articleId: string, options: PublishOptio
   const summary = pickString(f.summary, original ? original.summary : analysis?.summary_zh ?? null);
   const category = pickString(f.category, analysis?.category ?? null);
   const entityTags = (analysis?.subjects ?? []).map((s) => `entity:${s}`);
-  const tags = Array.isArray(f.tags)
+  const baseTags = Array.isArray(f.tags)
     ? [...new Set([...(f.tags as string[]), ...((f.tags as string[]).some((t) => t.startsWith("entity:")) ? [] : entityTags)])]
     : [...new Set([...(analysis?.tags ?? []), ...entityTags])];
   const score = f.score === null || typeof f.score === "number" ? f.score : analysis?.score ?? null;
@@ -378,6 +380,11 @@ async function writePublication(tx: Tx, articleId: string, options: PublishOptio
     ? []
     : normalizeStrippedImages(analysis?.output?.strippedImages);
   const originalTitle = suppressOriginal || (isChineseTitle && title === collapseWhitespace(article.title)) ? null : collapseWhitespace(article.title);
+
+  const tags = projectTopicTags({
+    tags: baseTags, owner: source.owner_entity_id, title, originalTitle, factSubject: membership?.subject ?? null,
+    composite: analysis?.output?.scope === "composite", manualTags: f.tags,
+  });
 
   // Waiting candidates are readable in the pool, with no selected seat, sync entry or push.
   // Completion stamps the actual release after lock waits, including across report cutoffs.
@@ -414,9 +421,7 @@ async function writePublication(tx: Tx, articleId: string, options: PublishOptio
   const indexable = isIndexable({
     visibility, sourceMode: source.participation_mode, hasSummary: !!summary, selected, seoIndexedAt: previous?.seo_indexed_at ?? null, seoExcludedAt: previous?.seo_excluded_at ?? null,
   });
-  const searchText = collapseWhitespace(
-    [title, originalTitle, summary, publicSourceName(source.name), ...displayTags(tags), ...(analysis?.subjects ?? [])].filter(Boolean).join(" "),
-  ).toLowerCase();
+  const searchText = publicationSearchText({ title, originalTitle, summary, source: source.name, tags, subjects: analysis?.subjects ?? [] });
 
   // Ordinary selected reports share their reading group's first arrival; independent articles keep
   // their own arrival and never date the ordinary group.
@@ -549,8 +554,9 @@ async function writePublication(tx: Tx, articleId: string, options: PublishOptio
       (previous!.body_mode === "full" && bodyMode !== "full") ||
       (!previous!.suppress_original && suppressOriginal) ||
       newlyStripped.length > 0);
-  const previousTopicSlugs = previous?.tags?.length
-    ? matchTopicSlugs({ title: previous.title ?? "", originalTitle: previous.original_title, tags: previous.tags })
+  const previousTopicSlugs = previous
+    ? [...matchTopicSlugs({ title: previous.title ?? "", originalTitle: previous.original_title, tags: previous.tags ?? [] }),
+      ...historyReferences(articleId, previous)]
     : [];
   return {
     result: { articleId, changed, changeKind, selected, visibility, visibleAfter, publicTitle: next.title, publicSummary: summary, ledger, reduced },

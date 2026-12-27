@@ -139,6 +139,12 @@ export default function AllPage() {
         <SearchField defaultValue={f.q ?? ""} keep={keep} />
       </div>
       <PoolFilterSummary />
+      {data.historyTopic && (
+        <Link to={`/topics/${data.historyTopic.slug}`} className="card card-hover mb-4 flex items-center justify-between gap-3 px-4 py-3 text-ui-body font-semibold text-accent">
+          {t(`查看 ${data.historyTopic.name} 的发展历程`, `Explore the history of ${data.historyTopic.name}`)}
+          <span aria-hidden="true">→</span>
+        </Link>
+      )}
 
       {f.q && (
         <div className="mb-3 mt-1 flex flex-wrap items-center justify-between gap-2 lg:mt-0">

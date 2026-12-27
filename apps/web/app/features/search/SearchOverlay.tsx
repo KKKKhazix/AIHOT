@@ -5,6 +5,7 @@ import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Form, useLocation, useNavigation } from "react-router";
 import type { SearchSuggestions } from "@aihot/contracts/site";
 import { IconClose, IconSearch } from "../../components/icons";
+import { normalizeTopic } from "../topics/identity";
 import { topicsInNav } from "../../components/shell/nav";
 import { DESKTOP_MEDIA } from "../../components/shell/screens";
 import { addRecentSearch, clearRecentSearches, useRecentSearches } from "../../lib/local-state";
@@ -68,7 +69,7 @@ export function SearchOverlay() {
   const panel = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLInputElement>(null);
   // The field is uncontrolled: openSearch() fills and focuses it inside the tap, before React renders.
-  const [hasText, setHasText] = useState(false);
+  const [searchText, setSearchText] = useState("");
   const recent = useRecentSearches();
   const navigation = useNavigation();
   const { key, pathname, search } = useLocation();
@@ -99,7 +100,7 @@ export function SearchOverlay() {
   useEffect(() => {
     if (!shown) return;
     let active = true;
-    setHasText(!!input.current?.value);
+    setSearchText(input.current?.value ?? "");
     setOpened(true);
     // The last suggestions stay up while fresh ones load, so the sections do not pop in on every opening; a read
     // that fails takes them down rather than leave old ones standing.
@@ -128,6 +129,10 @@ export function SearchOverlay() {
     setOpen(false);
   }
 
+  const query = normalizeTopic(searchText);
+  const subject = query && more?.topics.find(topic =>
+    [topic.slug, ...topic.name.split("/"), topicName(topic.slug, topic.name, locale), ...topic.aliases ?? []]
+      .some(n => normalizeTopic(n) === query));
   const companies = (more?.topics ?? []).filter((topic) => topic.group === "company").slice(0, 6);
   const chip = "inline-flex h-11 max-w-full items-center rounded-full px-3.5 text-ui-body-sm transition-colors";
   return (
@@ -162,7 +167,7 @@ export function SearchOverlay() {
             ref={input}
             name="q"
             type="search"
-            onInput={(e) => setHasText(!!e.currentTarget.value)}
+            onInput={(e) => setSearchText(e.currentTarget.value)}
             tabIndex={shown ? 0 : -1}
             placeholder={t("搜索标题、摘要…", "Search titles, summaries…")}
             maxLength={200}
@@ -170,14 +175,14 @@ export function SearchOverlay() {
             enterKeyHint="search"
             className="h-10 w-full rounded-full bg-surface pl-10 pr-9 text-ui-body-lg text-ink outline-none ring-1 ring-inset ring-line-strong transition-shadow placeholder:text-ink-4 focus:ring-accent focus:shadow-[0_0_0_3px_var(--accent-soft)] [&::-webkit-search-cancel-button]:hidden"
           />
-          <Presence show={hasText} motion="fade">
+          <Presence show={!!searchText} motion="fade">
             <button
               type="button"
               aria-label={t("清空", "Clear")}
               tabIndex={shown ? 0 : -1}
               onClick={() => {
                 if (input.current) input.current.value = "";
-                setHasText(false);
+                setSearchText("");
                 input.current?.focus();
               }}
               className="absolute right-1 top-1/2 grid size-11 -translate-y-1/2 place-items-center rounded-full text-ink-4"
@@ -193,6 +198,9 @@ export function SearchOverlay() {
 
       {opened && (
         <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-[max(24px,env(safe-area-inset-bottom))]">
+          {subject && <Link to={`/topics/${subject.slug}`} className="mt-3 block rounded-tile bg-accent-soft p-3 text-ui-body-sm font-medium text-accent">
+            {t("查看主题", "Explore topic")} · {topicName(subject.slug, subject.name, locale)} →
+          </Link>}
           {/* Cleared, the searches fold away and what is below rises to meet the field. */}
           <Collapse open={recent.length > 0}>
             <section className="pt-3">
@@ -223,7 +231,7 @@ export function SearchOverlay() {
                 ))}
                 {topicsInNav && (
                   <Link viewTransition to="/topics" className={`${chip} gap-0.5 font-medium text-accent`}>
-                    {t(`全部 ${more!.topics.length} 个主题`, `All ${more!.topics.length} topics`)}
+                    {t("全部主题", "All topics")}
                   </Link>
                 )}
               </div>

@@ -29,6 +29,7 @@
       "name": "Anthropic / Claude",
       "group": "company",
       "entityId": "anthropic",
+      "family": { "name": "Claude", "models": ["Sonnet", "Opus", "Haiku"] },
       "definition": "Claude 模型和 Claude Code 的更新，以及 Anthropic 在安全研究与商业上的动向。"
     },
     {
@@ -597,12 +598,13 @@
     },
     {
       "slug": "mcp",
-      "name": "MCP 与工具调用",
+      "name": "MCP 协议",
+      "titleTerms": ["MCP", "Model Context Protocol", "模型上下文协议"],
       "group": "field",
       "tags": [
         "MCP/工具调用"
       ],
-      "definition": "让模型连上外部软件和数据的 MCP 协议、工具调用（Function Calling）及各类生态集成。"
+      "definition": "模型上下文协议（MCP）的规范演进、开发工具与应用接入。"
     },
     {
       "slug": "rag",
@@ -621,6 +623,27 @@
         "搜索"
       ],
       "definition": "用大模型改写信息获取方式的 AI 搜索产品、深度研究（Deep Research）与联网检索能力进展。"
+    },
+    {
+      "slug": "codex",
+      "name": "Codex",
+      "group": "field",
+      "titleTerms": ["Codex"],
+      "definition": "OpenAI 编程模型和编程智能体 Codex 的演进，覆盖终端、桌面和云端。"
+    },
+    {
+      "slug": "claude-code",
+      "name": "Claude Code",
+      "group": "field",
+      "titleTerms": ["Claude Code", "ClaudeCode", "Claude-Code"],
+      "definition": "Anthropic 的编程工具 Claude Code 从终端走向云端协作的发展历程。"
+    },
+    {
+      "slug": "glm-5-4",
+      "name": "GLM-5.4",
+      "group": "field",
+      "titleTerms": ["GLM-5.4", "GLM5.4", "GLM 5.4"],
+      "definition": "智谱 GLM-5.4 的模型发布、接口开放、权重下载和部署。"
     },
     {
       "slug": "model-releases",

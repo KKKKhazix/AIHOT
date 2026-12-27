@@ -11,18 +11,11 @@
 // and its recovery only if it was told.
 // A finding with agentOnly is still now or today, but it only wakes the agent: nothing is sent when it
 // opens, nothing is sent when it clears, and it stays off the 09:00 digest.
-// With an agent taking the alerts (notify/agent.ts), a now or today problem that is not the owner's own
-// (Finding.owner) is handed to the agent instead, and once more if it is still open HANDED_MS later and the owner
-// was not told of it meanwhile: the first round has long ended by then. The owner hears of it when the same problem
-// comes back for a third time in a day, or when it is still open AGAIN_MS after the second handoff, with the
-// reminders above but no recovery: ending it was the agent's work, not the owner's. An incident the agent holds
-// (holdAlert: judged not a fault, waiting for the owner's answer to its card, or for a booked recheck) is not handed
-// over again (unless that was already on its way), told or repeated before the hold ends; the hub's receipts do not
-// come back here, so the agent places the hold itself, and what the owner is then told does not say whether the
-// agent is still on it. The agent is not woken for what is the owner's alone (owner "only" or "private"). While the
-// channel to the agent fails, the owner hears everything again, recoveries included.
-// The shared hub owns serial execution and retry; an accepted event is never dispatched again here (an incident
-// handed over once more is an event of its own).
+// Non-owner incidents go to the agent. Before another handoff, check the actual result:
+// active work, a pending decision, a booked follow-up and an explicit stop must never be replayed.
+// A third occurrence in a day asks for root cause analysis in its ordinary wake. If the business
+// check stays red after two finished rounds, one fresh handoff checks the work and takes over.
+// Only a persistent problem after that, an unavailable channel or an owner matter reaches the owner.
 // Delivery goes through sendAlert (alert webhook or ops chat, internal-chat fallback; off unless FEISHU_INTERNAL_ENABLED).
 import { collectionEnabled, modelCallsEnabled } from "../config.ts";
 import { randomUUID } from "node:crypto";
@@ -31,8 +24,8 @@ import { ALERTS, EDITION_TIMES } from "@aihot/site";
 import { audit } from "../audit.ts";
 import { NOTHING_TO_JUDGE } from "../content/materials.ts";
 import { sql } from "../db.ts";
-import { agentConfigured, agentTransportFindings, flushAgentEvents, handoffs, wakeAgent, wakeDigest } from "../notify/agent.ts";
-import { duration, formatAlert, formatRecovery, formatReturn, type Finding, type FollowUp, type Level } from "../lib/alerts.ts";
+import { alertProgress, agentConfigured, agentReceipt, agentTransportFindings, flushAgentEvents, handoffs, wakeAgent, wakeDigest } from "../notify/agent.ts";
+import { duration, formatAlert, formatRecovery, type Finding, type FollowUp, type Level } from "../lib/alerts.ts";
 import { sendAlert } from "../notify/feishu.ts";
 import { wrongFigures } from "../editorial/figures.ts";
 import { stepsOnService } from "../editorial/models.ts";
@@ -53,7 +46,7 @@ const REPEAT_MS: Record<Exclude<Level, "later">, number> = { now: 3600_000, toda
 const HANDED_MS: Record<Exclude<Level, "later">, number> = { now: 3600_000, today: 3 * 3600_000 };
 /** How long it has one handed over once more. On 12-25, of its last 120 rounds 95% began within 14 minutes and the longest took 25. */
 const AGAIN_MS = 3600_000;
-/** The handoff that tells the owner a problem keeps coming back, counted over a day; told at most once a day. */
+/** The first handoff requesting root cause analysis in a rolling day. */
 const RETURNS = 3;
 const DAY_MS = 86_400_000;
 const LEVEL_RANK: Record<Level, number> = { later: 0, today: 1, now: 2 };
@@ -632,6 +625,12 @@ interface AlertEntry {
   handedAt?: string;
   /** When the hub took it once more, for not being ended in time (once per incident); null while it is yet to. */
   againAt?: string | null;
+  /** Null means queued for durable dispatch, not accepted yet. */
+  takeoverAt?: string | null;
+  recurrence?: number;
+  previousIncidents?: string;
+  priorRuns?: number[];
+  unreadableAt?: string;
   /** The owner was last told of it as the agent's to end. */
   agentHas?: boolean;
 }
@@ -653,7 +652,7 @@ async function alertState(): Promise<AlertState> {
   return { ...(row?.value ?? {}) };
 }
 
-/** When the owner was last told that a problem keeps coming back, by key, for the last day. */
+/** When recurrence analysis was last requested, by key, for the last day. */
 async function returnsTold(now: number): Promise<Record<string, string>> {
   const [row] = await sql<{ value: Record<string, string> }[]>`SELECT value FROM settings WHERE key = 'alerts.returns'`;
   return Object.fromEntries(Object.entries(row?.value ?? {}).filter(([, at]) => now - Date.parse(at) < DAY_MS));
@@ -803,20 +802,39 @@ export async function checkAlerts(now = Date.now()) {
     if (handing && !f.owner && !open?.sentAt) {
       const handedAt = open?.handedAt ?? new Date(now).toISOString();
       const againAt = open?.againAt;
-      const late = !held && (againAt ? now - Date.parse(againAt) >= AGAIN_MS : now - Date.parse(handedAt) >= HANDED_MS[f.level]);
-      if (!late || !againAt) {
-        // Before this round's handoff is published, the earlier ones of the day are counted.
-        const earlier = open || returns[f.key] ? 0 : await handoffs(f.key, new Date(now - DAY_MS));
-        if (earlier >= RETURNS - 1) {
-          const msg = formatReturn(f, earlier + 1);
-          await sendAlert(msg.title, msg.lines);
-          returns[f.key] = new Date(now).toISOString();
-          sent.push(`${f.key}:repeated`);
+      const at = open?.takeoverAt ?? againAt ?? handedAt;
+      const late = !held && now - Date.parse(at) >= (againAt ? AGAIN_MS : HANDED_MS[f.level]);
+      const entry: AlertEntry = { ...open, title: f.title, since: open?.since ?? (f.since ?? new Date(now)).toISOString(), handedAt };
+      state[f.key] = entry;
+      if (!open && !returns[f.key]) {
+        const prior = await handoffs(f.key, new Date(now - DAY_MS));
+        const count = 1 + prior.length;
+        if (count >= RETURNS) {
+          entry.recurrence = count;
+          entry.previousIncidents = prior.slice(0,2).map(p => beijingStamp(p.at) + (p.hub ? " 中台事件 " + p.hub : "")).join("、");
+          returns[f.key] = handedAt;
         }
-        state[f.key] = { title: f.title, since: open?.since ?? (f.since ?? new Date(now)).toISOString(), handedAt, againAt: late ? null : againAt };
-        continue;
+      }
+      if (!late || againAt === null || entry.takeoverAt === null) continue;
+      const step = entry.takeoverAt ? "takeover" : againAt ? "again" : "initial";
+      const progress = await alertProgress({ ...f, since: new Date(handedAt) }, step);
+      if (progress.state === "unavailable") {
+        // Allow a transient read failure, but never equate it to a stopped process.
+        entry.unreadableAt ??= new Date(now).toISOString();
+        if (now - Date.parse(entry.unreadableAt) < AGAIN_MS) continue;
+      } else {
+        delete entry.unreadableAt;
+        if (progress.state !== "finished") continue;
+        if (step !== "takeover") {
+          entry.priorRuns = progress.runs;
+          if (step === "initial") entry.againAt = null;
+          else entry.takeoverAt = null;
+          continue;
+        }
       }
     }
+    // A persistent incident already reported to the owner needs a recovery, not hourly repeats.
+    if (open?.agentHas && !escalated(open, f)) continue;
     const accountRefusal = f.key.startsWith(REFUSED_PREFIX) && open?.title === ACCESS_TITLE && f.title !== ACCESS_TITLE;
     if (open?.sentAt && (held || f.once || now - Date.parse(open.sentAt) <= REPEAT_MS[f.level]) && !escalated(open, f) && !accountRefusal) continue;
     const since = open ? new Date(open.since) : (f.since ?? new Date(now));
@@ -834,8 +852,8 @@ export async function checkAlerts(now = Date.now()) {
     // A problem the agent has had and not closed: the owner learns it is the agent's, and for how long.
     const agentHas = handing && !f.owner && !!open?.handedAt;
     const shown = agentHas
-      ? { ...f, heals: `AI 接手 ${duration(now - Date.parse(open.handedAt!))}${open.againAt ? "，派了两次" : ""}还没修好${hold ? `；它 ${beijingStamp(hold.at)} 说：${hold.reason}` : "，也没说卡在哪"}`,
-          action: "有 AI 发来的卡片没回，就先回卡片；没有就把这条发给 AI 接着查。修好后不再另发通知" }
+      ? { ...f, heals: `AI 接手 ${duration(now - Date.parse(open.handedAt!))}，${open.takeoverAt ? "独立复核后问题仍在" : "处理结果尚未确认"}${hold ? `；上次进展：${hold.reason}` : ""}`,
+          action: "系统会继续监测，恢复后通知你。已有待决定的卡片时只需处理原卡片" }
       : woken
         ? { ...f, action: "已自动通知 AI 排查处理，修不好或要你拍板时会再找你；恢复后会再发一条通知" }
         : f;
@@ -870,8 +888,8 @@ export async function checkAlerts(now = Date.now()) {
       state[key] = { ...open, goneAt: new Date(goneAt).toISOString() };
       continue;
     }
-    // Never told to the owner, or told as the agent's to end: clearing it stays quiet too.
-    if (!open.sentAt || open.agentHas) {
+    // Only incidents previously announced to the owner get a recovery.
+    if (!open.sentAt) {
       delete state[key];
       continue;
     }
@@ -898,15 +916,27 @@ export async function checkAlerts(now = Date.now()) {
     const entry = state[f.key]!;
     // The handoff tells incidents apart where `since` cannot: the hub takes an ID once.
     const incident = { ...f, since: new Date(entry.handedAt ?? entry.since) };
-    // Once more only after the first, and then held or not: its hour begins when the hub has it, and a timeout may
-    // mean that it has.
-    if (!(await wakeAgent(incident, now)) || entry.againAt !== null) continue;
+    const first = entry.recurrence ? {
+      ...incident, title: `复发排查：${f.title}`,
+      detail: `24 小时内第 ${entry.recurrence} 次出现。前两次为 ${entry.previousIncidents}。核对原因、改动和验证，复现根因后补回归并跟踪复发。\n${f.detail ?? ""}`,
+    } : incident;
+    if (!(await wakeAgent(first, now))) continue;
+    const take = entry.takeoverAt === null;
+    if (!take && entry.againAt !== null) continue;
     const hold = holdOn(f.key, entry);
     const left = hold ? `上次留的话（${beijingStamp(hold.at)}）：${hold.reason}` : "没有收到进展";
-    if (await wakeAgent(incident, now, `${beijingStamp(entry.handedAt!)} 派过一次，到点还没好；${left}`))
-      await saveAlertEntry(f.key, { ...entry, againAt: new Date(now).toISOString() });
+    const note = `${beijingStamp(entry.handedAt!)} 派过一次，到点还没好；${left}。上一轮 ${entry.priorRuns?.join("、")} 已结束，先核对处理结果和未完改动。`;
+    // An accepted but unrouted wake has a durable id too. Reconcile that exact step
+    // instead of leaving it in the pre-dispatch state forever.
+    if (await wakeAgent(incident, now, note, take) || await agentReceipt(incident, take ? "takeover" : "again") === "unrouted") {
+      const accepted = new Date(now).toISOString();
+      await saveAlertEntry(f.key, take ? { ...entry, takeoverAt: accepted } : { ...entry, againAt: accepted });
+    }
   }
   await flushAgentEvents();
+  // A live worker can still have a broken alert task. Stamp only fully completed checks.
+  await sql`INSERT INTO settings (key,value,updated_by) VALUES ('alerts.checked','{}','alerts')
+            ON CONFLICT (key) DO UPDATE SET updated_at=now()`;
   return { open: Object.keys(state), sent };
 }
 

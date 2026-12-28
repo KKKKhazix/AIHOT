@@ -18,7 +18,7 @@ process.env.MODEL_CALLS_ENABLED = "false";
 const { produceImage } = await import("@aihot/backend/media/images");
 const { renderOg, ogEtag, fallbackFontFiles, FALLBACK_FONTS, OG_TEMPLATE_VERSION, ENGLISH_LAYOUT_VERSION, ASCII_WIDTHS, cardText, ems, fitLines, plainEnglish, wrapLines } = await import("@aihot/backend/media/og");
 const { REPO_ROOT } = await import("@aihot/backend/config");
-const { posterEtag, posterText, renderPoster, POSTER_TEMPLATE_VERSION } = await import("@aihot/backend/media/poster");
+const { posterEtag, posterText, posterWaiting, renderPoster, POSTER_TEMPLATE_VERSION } = await import("@aihot/backend/media/poster");
 const { xView } = await import("@aihot/backend/publication/items");
 
 let imageHits = 0;
@@ -279,6 +279,43 @@ test("concurrent cold OG and poster requests all succeed with identical cached b
   const posters = await Promise.all(Array.from({ length: 2 }, () => renderPoster(poster)));
   for (const result of posters) assert.deepEqual(result, posters[0]);
   assert.equal((await sharp(posters[0]!.png).metadata()).width, 1080);
+});
+
+test("story posters attribute the new information in a follow-up and skip repeated coverage", async () => {
+  const first = { title: "新一代芯片开始量产", summary: "厂商宣布开始量产，首批推出八层版本。", source: "产业报", publishedAt: "2026-12-27T00:13:00Z" };
+  const next = { ...first, summary: first.summary + "大规模出货前还需通过客户认证。", source: "科技周刊", publishedAt: "2026-12-27T06:45:00Z" };
+  const p = { kind: "story" as const, title: first.title, summary: first.summary + "新一代芯片能效提高。", coverage: "2 篇报道 · 2 个来源",
+    kicker: "热点事件", url: "https://example.com/story/1", date: "2026-12-27", timeline: [first, next] };
+  const text = posterText(p);
+  assert.equal(text.summary, "新一代芯片能效提高。");
+  assert.match(text.timeline!.stamp, /北京时间/);
+  assert.deepEqual(text.timeline!.points.map(r => [r.time, r.source, r.text]), [
+    ["08:13", first.source, first.summary], ["14:45", next.source, "大规模出货前还需通过客户认证。"],
+  ]);
+  const duplicate = { ...p, timeline: [first, { ...next, summary: first.summary }] };
+  assert.equal(posterText(duplicate).timeline, undefined);
+  assert.notEqual(posterEtag(p), posterEtag(duplicate));
+  const { png } = await renderPoster(p);
+  assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [1080, 1440]);
+});
+
+test("poster timeline fits a long English story, keeps dates across New Year and waits for translated reports", async () => {
+  const first = { title: "Testing starts", summary: null, source: "News", publishedAt: "2026-12-31T15:59:00Z" };
+  const middle = { ...first, title: "Results released", publishedAt: "2026-12-31T16:01:00Z" };
+  const last = { ...first, title: "New orders open", publishedAt: "2026-12-31T19:04:00Z", source: "Industry ".repeat(20) };
+  const p = { kind: "story" as const, lang: "en" as const, title: "New chip ".repeat(50), summary: "Detailed overview ".repeat(40), coverage: "3 reports · 2 sources",
+    kicker: "Story", url: "https://example.com/en/story/1", date: "January 1, 2027", timeline: [first, middle, last] };
+  const text = posterText(p);
+  assert.equal(posterWaiting(p), false);
+  assert.deepEqual(text.timeline!.points.map(r => [r.day, r.time]), [["2026-12-31", "23:59"], ["2027-01-01", "00:01"], ["2027-01-01", "03:04"]]);
+  assert.ok(text.title.split("\n").length <= 3 && text.summary!.split("\n").length <= 3);
+  assert.ok(ems(text.timeline!.points.at(-1)!.source, 400) * 25 <= 728);
+  const pending = { ...p, timeline: [first, { ...last, title: "等待翻译" }] };
+  assert.equal(posterWaiting(pending), true);
+  assert.equal(posterText(pending).timeline, undefined);
+  const dense = { ...p, timeline: [first, { ...middle, title: "Researchers release results from the first independent evaluation" }, last] };
+  assert.deepEqual(posterText(dense).timeline!.points.map(r => r.time), ["23:59", "03:04"], "preserve the endpoints when a row wraps");
+  assert.ok((await renderPoster(p)).png.length > 0);
 });
 
 test("share images take added fonts only from <name>-400/-700.ttf beside Noto Sans SC", () => {

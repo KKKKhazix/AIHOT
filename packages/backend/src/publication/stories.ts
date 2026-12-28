@@ -169,10 +169,23 @@ async function storyRank(storyId: number): Promise<number | null> {
   return ranking?.entries.find((entry) => entry.storyId === storyId)?.rank ?? null;
 }
 
+/** Keep the first and latest direct reports. Between them, prefer the best covered
+ * other development. A representative's time and source always travel together. */
+function keyReports({ primaryReports, developments }: NonNullable<Awaited<ReturnType<typeof storyContent>>>): StoryReportView[] {
+  if (primaryReports.length < 2) return [];
+  const first = primaryReports.at(-1)!;
+  const last = primaryReports.find(r => r.title !== first.title || r.summary !== first.summary);
+  if (!last) return [];
+  const middle = developments
+    .filter(({ representative: r }) => r.at > first.at && r.at < last.at && r.fact_id !== first.fact_id && r.fact_id !== last.fact_id)
+    .sort((a, b) => b.reportCount - a.reportCount)[0]?.representative;
+  return (middle ? [first, middle, last] : [first, last]).map(reportView);
+}
+
 /** The public fields the share image draws, from the same reports and ranking as the story page. */
 export async function loadStoryShare(storyId: number, now?: Date) {
   const content = await storyContent(storyId, now ?? new Date(), now);
-  return content && { ...content.head, signalLatestAt: content.signalLatestAt, rank: await storyRank(storyId) };
+  return content && { ...content.head, timeline: keyReports(content), signalLatestAt: content.signalLatestAt, rank: await storyRank(storyId) };
 }
 
 const clocks = cached(sourceClocks, { freshMs: 30_000, maxStaleMs: 30_000, listenHealthy: isCacheNotifyConnected, requireListen: true });

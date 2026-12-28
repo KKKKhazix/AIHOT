@@ -96,6 +96,7 @@ export function storyPoster(s: NonNullable<Awaited<ReturnType<typeof loadStorySh
     kicker: section ? `${label} · ${section}` : label,
     title: s.title,
     summary: s.digest ?? s.summary ?? s.excerpt?.text ?? null,
+    timeline: s.timeline.map(({ title, summary, source, publishedAt }) => ({ title, summary, source: source.name, publishedAt })),
     coverage: en
       ? `${s.reportCount} ${s.reportCount === 1 ? 'report' : 'reports'} · ${s.sourceCount} ${s.sourceCount === 1 ? 'source' : 'sources'}`
       : `${s.reportCount} 篇报道 · ${s.sourceCount} 个来源`,

@@ -265,6 +265,8 @@ export interface ServerModule {
   independentSelectedEchoes?: Readonly<Record<string, string>>;
   /** Its HTTP routes, and hooks on the app such as what to flush when it closes, registered before the engine's v1 fallbacks (apps/api/src/app.ts). */
   http?: (app: FastifyInstance) => void;
+  /** Optional public schedule for the existing external health probe (apps/api/src/http/server.ts). */
+  watchdog?: (now: number) => Promise<{ eventId: string; from: number; until: number } | null>;
   /** Worker startup hook (runs after queues, schedules and heartbeat are live). */
   start?: () => Promise<void>;
   /** Flushes any in-memory buffers on non-HTTP process shutdown (worker, media). */

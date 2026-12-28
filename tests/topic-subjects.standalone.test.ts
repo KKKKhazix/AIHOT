@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ENTITIES, entityIdentity } from "@aihot/backend/editorial/vocabulary";
+import { ENTITIES, entityIdentity, entitySubjects } from "@aihot/backend/editorial/vocabulary";
 import { TOPICS, matchTopicSlugs, searchTags } from "@aihot/backend/publication/topics";
 import { projectTopicTags, type TopicEvidence } from "@aihot/backend/publication/topic-subjects";
 
@@ -79,4 +79,10 @@ test("a local name still needs a verified launch to add a second company beside 
   assert.deepEqual(project({ ...evidence, firstParty: false }), evidence.tags);
   assert.deepEqual(project({ ...evidence, factSubject: "Another team" }), evidence.tags);
   assert.deepEqual(project({ ...evidence, title: "Figure 2 展示测评数据" }), evidence.tags);
+});
+
+test("joint subjects survive projection without pre-existing tags", () => {
+  assert.deepEqual(project({ title: "腾讯与字节跳动联合发布新模型", factSubject: "腾讯与字节跳动" }), ["entity:tencent", "entity:bytedance"]);
+  assert.deepEqual(entitySubjects("OpenAI, Anthropic, and Google"), ["openai", "anthropic", "google"]);
+  assert.deepEqual(entitySubjects("OpenAI, Unknown team, and Google"), ["openai", null, "google"]);
 });

@@ -340,6 +340,8 @@ export interface ServerModule {
    * manual fetch, and what it returns is recorded in the audit trail.
    */
   sourceKinds?: Record<string, {
+    /** Preserve a collector's existing binding while the previous address is still available. */
+    beforeConfigChange?: (sourceId: string, next: Record<string, unknown>, tx: Db) => Promise<void>;
     resumed?: (sourceId: string, tx: Db) => Promise<void>;
     fetchNow?: (source: { id: string; config: Record<string, unknown> }) => Promise<Record<string, unknown>>;
   }>;

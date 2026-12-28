@@ -54,7 +54,7 @@ export function isWechatArticleAddress(u: URL): boolean {
 }
 
 /** Page-confirmed account and post identifiers, independent of the signature or short access path. */
-export function wechatPostUrl(url: string): string | null {
+export function wechatPost(url: string): { url: string; biz: string } | null {
   let u: URL;
   try { u = new URL(url); } catch { return null; }
   if (!isWechatArticleAddress(u)) return null;
@@ -64,7 +64,11 @@ export function wechatPostUrl(url: string): string | null {
     if (!value) return null;
     post.searchParams.set(key, value);
   }
-  return post.toString();
+  return { url: post.toString(), biz: post.searchParams.get("__biz")! };
+}
+
+export function wechatPostUrl(url: string): string | null {
+  return wechatPost(url)?.url ?? null;
 }
 
 /**

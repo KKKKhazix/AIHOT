@@ -5,7 +5,7 @@ import path from "node:path";
 import { REPO_ROOT } from "../config.ts";
 import type { TopicGroup, TopicGroupKey } from "@aihot/contracts/site";
 import { PRODUCT_TOPICS, TOPIC_IDENTITIES } from "@aihot/industry/taxonomy";
-import { ENTITIES, entityIdentity, entityNames } from "../editorial/vocabulary.ts";
+import { ENTITIES, entityIdentity, entityNames, entitySubjects } from "../editorial/vocabulary.ts";
 
 interface TopicFile {
   groups: TopicGroup[];
@@ -97,9 +97,7 @@ export function projectTopicTags(row: TopicEvidence): string[] {
   const subject = factSubject?.trim();
   const ids = new Set<string>();
   if (subject) {
-    const exact = identify(subject);
-    const parts = exact ? [exact] : subject.split(/[、，,；;＋+&＆/]/).map(identify);
-    for (const id of parts) {
+    for (const id of entitySubjects(subject, identify)) {
       if (id) ids.add(id);
     }
     // One mistaken product tag used to override an unrelated named actor (e.g. Linear's buyback).

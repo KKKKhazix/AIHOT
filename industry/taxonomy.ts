@@ -197,6 +197,9 @@ export const IDENTITY_LEXICON: ReadonlyArray<{ id: string; name: string; pattern
   { id: "apple", name: "Apple AI", patterns: [/\bapple\s?(intelligence|silicon|ai)\b|苹果(智能|\s?AI)/i] },
   { id: "amazon", name: "Amazon / AWS", patterns: [/amazon|\baws\b|亚马逊/i] },
   { id: "baidu", name: "百度文心", patterns: [/百度|baidu|文心|\bernie\s?bot\b/i] },
+  { id: "world-labs", name: "World Labs", patterns: [/\bworld\s?labs\b/i] },
+  { id: "thinking-machines", name: "Thinking Machines Lab", patterns: [/\bthinking\s?machines(?:\s+lab)?\b/i] },
+  { id: "amd", name: "AMD", patterns: [/\bAMD\b|advanced\s+micro\s+devices/i] },
 ];
 
 /** 这些域名上的文章，发布方就是对应的公司（托管平台如 GitHub、arXiv 不算）。 */

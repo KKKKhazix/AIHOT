@@ -770,6 +770,7 @@ test("collection retention settles only expired windowed reads and preserves bil
     ["jina", "arbitrary_reader", "received", false], ["jina", "arbitrary_reader", "completed", true],
     ["jina", "source_listing", "received", true], ["jina", "source_detail", "received", true],
     ["jina", "body_fallback", "received", true], ["socialdata", "monitor.scan", "completed", true],
+    ["socialdata", "monitor.account", "received", true], ["socialdata", "monitor.account", "unknown", false],
     ["socialdata", "source_fetch", "received", true], ["socialdata", "x_rename_check", "received", true],
     ["socialdata", "monitor.lookback", "received", true], ["dajiala", "mp_history", "received", true],
     ["socialdata", "tweet_context", "completed", false], ["socialdata", "x_article", "received", false],
@@ -786,7 +787,7 @@ test("collection retention settles only expired windowed reads and preserves bil
   const ledger = () => sql`SELECT to_jsonb(r) - ARRAY['status','response','completed_at'] AS metadata
     FROM receipts r WHERE subject='archive-fixture' ORDER BY id`;
   const before = (await ledger()).map(r => r.metadata);
-  assert.equal(await pruneCompletedReceiptResponses(cutoff), 9);
+  assert.equal(await pruneCompletedReceiptResponses(cutoff), 10);
   assert.deepEqual((await ledger()).map(r => r.metadata), before);
   for (const row of await sql`SELECT status, response, completed_at, request, logical_key FROM receipts WHERE subject='archive-fixture'`) {
     assert.deepEqual(row.response, row.request.archive ? { _archived: true } : payload, row.logical_key);

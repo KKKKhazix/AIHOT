@@ -98,7 +98,7 @@ export function asyncProviderExports(file: string, source: string): string[] {
 
 export const PAID_CALLS = new Set([
   "chatJson", "ensureEmbeddings", "ensureInt8Embeddings", "embedTextsEphemeral",
-  "jinaRead", "getArticle", "getTweet", "searchTweets", "paidRequest",
+  "jinaRead", "getArticle", "getTweet", "getUser", "searchTweets", "paidRequest",
 ]);
 
 /** Track direct and namespace imports, including renamed bindings. Keep local lookalikes out. */

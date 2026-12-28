@@ -622,7 +622,7 @@ test("the English pages' share images: articles, posters, issues, events, topics
   const zhCard = await loadItemOgCard(site.a);
   assert.ok(HAN.test(zhCard!.title) && !("lang" in zhCard!), "its Chinese card is as it was");
   const pages = ["/site.png", "/pages/topics.png", ...Object.keys(ENGLISH!.cards).map((name) => `/pages/${name}.png`)];
-  for (const path of [`/items/${site.a}.png`, `/posters/${site.a}.png`, "/reports/daily/2099-01-02.png", "/reports/weekly/2099-W01.png", "/reports/monthly/2099-01.png", `/stories/${site.story}.png`, "/topics/model-releases.png", ...pages]) {
+  for (const path of [`/items/${site.a}.png`, `/posters/${site.a}.png`, "/reports/daily/2099-01-02.png", "/reports/weekly/2099-W01.png", "/reports/monthly/2099-01.png", `/stories/${site.story}.png`, `/stories/posters/${site.story}.png`, "/topics/model-releases.png", ...pages]) {
     const [en, zh] = [await get(`/og/en${path}`), await get(`/og${path}`)];
     assert.equal(en.statusCode, 200, path);
     assert.equal(en.headers["content-type"], "image/png", path);
@@ -639,6 +639,9 @@ test("the English pages' share images: articles, posters, issues, events, topics
   }
   const [merged] = await sql<{ public_id: string }[]>`
     INSERT INTO stories (public_id, title, merged_into) SELECT gen_random_uuid(), ${`并入的事件${T}`}, id FROM stories WHERE public_id = ${site.story}::uuid RETURNING public_id::text`;
+  const movedPoster = await get(`/og/en/stories/posters/${merged!.public_id}.png`);
+  assert.equal(movedPoster.statusCode, 308);
+  assert.equal(movedPoster.headers.location, `/og/en/stories/posters/${site.story}.png`);
   const moved = await get(`/og/en/stories/${merged!.public_id}.png`);
   assert.equal(moved.statusCode, 308);
   assert.equal(moved.headers.location, `/og/en/stories/${site.story}.png`, "a merged event's English card leads to the English one");

@@ -4,18 +4,18 @@
 // keep one copy of an image whatever its query.
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { ENGLISH, READER_LANGUAGES, WAITING_ENGLISH_SECONDS, needsEnglish } from "@aihot/contracts/english";
-import { isHistoricalDetail } from "@aihot/contracts/http-cache";
+import { isHistoricalDetail, storyCacheSeconds } from "@aihot/contracts/http-cache";
 import { namesEn, type Locale } from "@aihot/contracts/i18n";
 import { isReportKey, isReportKind, REPORT_NAMES, REPORT_NAMES_EN, reportDateLabel, reportDateLabelEn } from "@aihot/contracts/reports";
 import { topicDefinition, topicName } from "@aihot/contracts/taxonomy";
 import { TOPIC_GROUP_EN } from "@aihot/industry/english";
 import * as english from "@aihot/backend/publication/english";
-import { itemOgCard, itemPoster, loadItemShare } from "@aihot/backend/publication/og";
+import { itemOgCard, itemPoster, loadItemShare, storyPoster } from "@aihot/backend/publication/og";
 import { loadReport } from "@aihot/backend/publication/reports";
 import { findTopic, TOPIC_GROUPS, TOPICS } from "@aihot/backend/publication/topics";
 import { HEAT_WINDOW_HOURS, loadStoryShare, resolveStory } from "@aihot/backend/publication/stories";
 import { ensureOgFile, findOgFile, ogEtag, renderOg, type OgCard } from "@aihot/backend/media/og";
-import { ensurePosterFile, posterEtag, renderPoster } from "@aihot/backend/media/poster";
+import { ensurePosterFile, posterEtag, renderPoster, type Poster } from "@aihot/backend/media/poster";
 import { CARDS, REPORTS, SITE, subjectAfter, withSubject } from "@aihot/site";
 import { etagMatches } from "../http/respond.ts";
 import { canAccelRedirect } from "./media.ts";
@@ -140,6 +140,18 @@ async function send(req: FastifyRequest, reply: FastifyReply, card: OgCard, maxA
   });
 }
 
+function sendPoster(req: FastifyRequest, reply: FastifyReply, poster: Poster, cacheControl: string) {
+  const fileName = `poster-${posterEtag(poster)}`;
+  return sendPng(req, reply, {
+    tag: `"${fileName}"`,
+    fileName,
+    waiting: poster.lang === "en" && (needsEnglish(poster.title) || needsEnglish(poster.summary)),
+    cacheControl,
+    render: () => renderPoster(poster),
+    ensureFile: () => ensurePosterFile(poster),
+  });
+}
+
 function notFound(reply: FastifyReply) {
   return reply.code(404).header("Cache-Control", "public, max-age=300").type("text/plain; charset=utf-8").send("Not found");
 }
@@ -171,16 +183,7 @@ function registerIn(app: FastifyInstance, lang: Locale) {
       if (!item) return notFound(reply);
       const cacheControl = contentImageCache(item.timelineAt);
       if (kind === "items") return send(req, reply, itemOgCard(item, lang), 3600, cacheControl);
-      const poster = itemPoster(item, lang);
-      const fileName = `poster-${posterEtag(poster)}`;
-      return sendPng(req, reply, {
-        tag: `"${fileName}"`,
-        fileName,
-        waiting: en && (needsEnglish(poster.title) || needsEnglish(poster.summary)),
-        cacheControl,
-        render: () => renderPoster(poster),
-        ensureFile: () => ensurePosterFile(poster),
-      });
+      return sendPoster(req, reply, itemPoster(item, lang), cacheControl);
     });
   }
 
@@ -228,35 +231,41 @@ function registerIn(app: FastifyInstance, lang: Locale) {
     return send(req, reply, { kicker: `主题 · ${group?.name ?? ""}`, title: `${t.name} 最新动态`, subtitle: t.definition }, 86400);
   });
 
-  app.get(`${og}/stories/:file`, async (req, reply) => {
-    const file = (req.params as { file: string }).file;
-    if (!file.endsWith(".png")) return notFound(reply);
-    const found = await resolveStory(file.slice(0, -4));
-    if (found.kind === "merged") {
-      return reply.code(308).header("Location", `${og}/stories/${found.target}.png`).header("Cache-Control", CONTENT_IMAGE_CACHE).send();
-    }
-    if (found.kind !== "found") return notFound(reply);
-    const detail = await loadStoryShare(found.storyId);
-    if (!detail) return notFound(reply);
-    const s = en ? await english.inEnglish(detail, english.storyHeading) : detail;
-    const { rank } = s;
-    // Stories within the 48h hot ranking window (counting all linked signals/reports) can still enter Top 10 as earlier stories decay out.
-    const storyCache = contentImageCache(detail.signalLatestAt, !rank, STORY_HISTORICAL_AGE_MS);
-    return send(req, reply, en
-      ? {
-        kicker: rank ? `No. ${rank} on Trending · Story` : "Story",
-        title: s.title,
-        subtitle: s.latest ?? s.digest,
-        meta: `${s.sourceCount} ${s.sourceCount === 1 ? "source" : "sources"} · ${s.reportCount} ${s.reportCount === 1 ? "report" : "reports"}`,
-        accent: rank ? "hot" : "teal",
-        lang: "en",
+  // Both formats resolve mergers and check the public evidence before looking up cached bytes.
+  for (const folder of ["stories", "stories/posters"]) {
+    app.get(`${og}/${folder}/:file`, async (req, reply) => {
+      const file = (req.params as { file: string }).file;
+      if (!file.endsWith(".png")) return notFound(reply);
+      const found = await resolveStory(file.slice(0, -4));
+      if (found.kind === "merged") {
+        return reply.code(308).header("Location", `${og}/${folder}/${found.target}.png`).header("Cache-Control", CONTENT_IMAGE_CACHE).send();
       }
-      : {
-        kicker: rank ? `热点第 ${rank} 名 · 事件` : "事件",
-        title: s.title,
-        subtitle: s.latest ?? s.digest,
-        meta: `${s.sourceCount} 个来源 · ${s.reportCount} 篇报道`,
-        accent: rank ? "hot" : "teal",
-      }, 3600, storyCache);
-  });
+      if (found.kind !== "found") return notFound(reply);
+      const detail = await loadStoryShare(found.storyId);
+      if (!detail) return notFound(reply);
+      const s = en ? await english.inEnglish(detail, english.storyHeading) : detail;
+      if (folder === "stories/posters") {
+        return sendPoster(req, reply, storyPoster(s, lang), `public, max-age=300, s-maxage=${storyCacheSeconds(s.status)}, must-revalidate`);
+      }
+      const { rank } = s;
+      // Stories within the 48h hot ranking window (counting all linked signals/reports) can still enter Top 10 as earlier stories decay out.
+      const storyCache = contentImageCache(detail.signalLatestAt, !rank, STORY_HISTORICAL_AGE_MS);
+      return send(req, reply, en
+        ? {
+          kicker: rank ? `No. ${rank} on Trending · Story` : "Story",
+          title: s.title,
+          subtitle: s.latest ?? s.digest,
+          meta: `${s.sourceCount} ${s.sourceCount === 1 ? "source" : "sources"} · ${s.reportCount} ${s.reportCount === 1 ? "report" : "reports"}`,
+          accent: rank ? "hot" : "teal",
+          lang: "en",
+        }
+        : {
+          kicker: rank ? `热点第 ${rank} 名 · 事件` : "事件",
+          title: s.title,
+          subtitle: s.latest ?? s.digest,
+          meta: `${s.sourceCount} 个来源 · ${s.reportCount} 篇报道`,
+          accent: rank ? "hot" : "teal",
+        }, 3600, storyCache);
+    });
+  }
 }

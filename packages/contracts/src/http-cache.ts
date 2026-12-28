@@ -1,7 +1,13 @@
 // Pure HTTP origin-cache helpers shared by apps/api and apps/web: Accept-Encoding selection,
 // remaining-TTL rewriting (so origin caching never restarts an edge or browser lifetime), and
 // scope-based invalidation matching.
+import type { StoryDetail } from "./site.ts";
 import { PUBLIC_API_CATEGORY_KEYS } from "./taxonomy.ts";
+
+/** A story page and its share poster carry the same evolving overview and coverage counts. */
+export function storyCacheSeconds(status: StoryDetail["status"]): number {
+  return status === "settled" ? 21_600 : status === "watching" ? 1_800 : 300;
+}
 
 /** Web, site API and share images switch to historical lifetimes together. Stories use the longer heat window. */
 export function isHistoricalDetail(timestamp: string | null | undefined, now = Date.now(), minAgeMs = 86_400_000): boolean {

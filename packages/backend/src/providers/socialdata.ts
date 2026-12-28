@@ -287,13 +287,15 @@ export async function getTweet(id: string, opts: { purpose: string; subject: str
   return (receipt.response as SdTweet | null) ?? null;
 }
 
+type CheckedUser = Pick<SdUser, "screen_name" | "id_str"> & { checkedAt: number };
+
 /**
  * One X account by immutable numeric user id (resolves current screen_name after handle renames).
  * Paid; the receipt makes retries in the same window free.
  */
-export async function getUser(userId: string, opts: { purpose: string; subject: string; window: string }): Promise<Pick<SdUser, "screen_name" | "id_str"> | null> {
+export async function getUser(userId: string, opts: { purpose: string; subject: string; window: string }): Promise<CheckedUser | null> {
   const receipt = await get<SdUser>(`/twitter/user/${encodeURIComponent(userId)}`,
     { purpose: opts.purpose, subject: opts.subject, identity: { user: userId, window: opts.window }, requestSummary: { user: userId } },
-    { ...LOOKUP, missing: { users: 0 }, settle: (json) => ({ response: { id_str: json?.id_str, screen_name: json?.screen_name }, usage: { users: 1 }, cost: objectsCost(1) }) });
-  return (receipt.response as SdUser | null) ?? null;
+    { ...LOOKUP, missing: { users: 0 }, settle: (json) => ({ response: { id_str: json?.id_str, screen_name: json?.screen_name, checkedAt: Date.now() }, usage: { users: 1 }, cost: objectsCost(1) }) });
+  return (receipt.response as CheckedUser | null) ?? null;
 }

@@ -3,6 +3,11 @@ import { copyText } from "./clipboard.ts";
 import { localizePath, translator, type Locale } from "./i18n.ts";
 import { siteUrl } from "./seo.ts";
 
+/** WeChat's in-app browser cannot save downloads: there the article's Markdown is copied and the poster long-pressed instead. */
+export function inWeChat(): boolean {
+  return typeof navigator !== "undefined" && /MicroMessenger/i.test(navigator.userAgent);
+}
+
 /** Touch screens with a system share sheet share through it; elsewhere sharing is copying the link. */
 export function sharesBySheet(): boolean {
   return typeof navigator !== "undefined" && !!navigator.share && matchMedia("(pointer: coarse)").matches;

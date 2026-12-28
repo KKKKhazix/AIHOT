@@ -1,5 +1,5 @@
 import { TopicLinks } from "../components/ui/TopicLinks";
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { Suspense, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Await, useLoaderData, type ClientLoaderFunctionArgs } from "react-router";
 import type { Route } from "./+types/item";
 import { REPORT_NAMES, reportDateLabel } from "@aihot/contracts/reports";
@@ -16,7 +16,8 @@ import { useHydrated } from "../lib/hydration";
 import { fullDateTime, timeAgo } from "../lib/format";
 import { markRead } from "../lib/local-state";
 import { copyText } from "../lib/clipboard";
-import { shareOrCopy, sharesBySheet } from "../lib/share";
+import { usePoster } from "../components/ui/usePoster";
+import { inWeChat, shareOrCopy, sharesBySheet } from "../lib/share";
 import { SameEventBadge, SelectedBadge } from "../components/ui/Badge";
 import { ScoreLabel, shownScore } from "../components/ui/Score";
 import { PillTabs } from "../components/ui/Tabs";
@@ -31,7 +32,7 @@ import { QuotedPost } from "../features/item/QuotedPost";
 import { ArticleBody } from "../features/item/ArticleBody";
 import { resolveArticleBody } from "../features/item/ssr-body";
 import { MentionText } from "../components/ui/MentionText";
-import { ActionsSheet, inWeChat, ReaderToolbar, type ActionRow } from "../features/item/ReaderTools";
+import { ActionsSheet, ReaderToolbar, type ActionRow } from "../features/item/ReaderTools";
 import { ItemGone, ItemPreview, ReadingProgress } from "../features/item/ItemChrome";
 import { OutlineSheet } from "../components/ui/OutlineSheet";
 import { jumpTo, useSwapped } from "../lib/motion";
@@ -45,8 +46,6 @@ import { L, localeOf, localizePath, translator, useLocale, useT, type Locale } f
 
 export const handle: Screen = { home: "featured", toolbar: true };
 export { pageHeaders as headers } from "../lib/api.server";
-
-const PosterSheet = lazy(() => import("../features/item/PosterSheet"));
 
 export function loader({ params, request, pattern }: Route.LoaderArgs) {
   return loadItemPage(request, params.id, pattern.endsWith("/original") ? "original" : "default");
@@ -213,8 +212,7 @@ function ItemView({ item, followups, arrived = false }: Loaded & { arrived?: boo
   const locale = useLocale();
   const hasTranslation = item.hasTranslation;
   const lang = item.bodyLanguage;
-  const [posterRequested, setPosterRequested] = useState(false);
-  const [posterOpen, setPosterOpen] = useState(false);
+  const { openPoster, poster } = usePoster("item", item.id, item.title);
   const [outlineOpen, setOutlineOpen] = useState(false);
   const [actionsOpen, setActionsOpen] = useState(false);
   const [toast, setToast] = useToast();
@@ -222,11 +220,6 @@ function ItemView({ item, followups, arrived = false }: Loaded & { arrived?: boo
   // Switched between 中文 and 原文, the new text fades in where the old one was while the bars, the toolbar and the
   // place on the page stay; arriving at the article, it is just there.
   const switched = useSwapped(lang);
-  const closePoster = useCallback(() => setPosterOpen(false), []);
-  const openPoster = () => {
-    setPosterRequested(true);
-    setPosterOpen(true);
-  };
   const share = () => void shareOrCopy({ title: item.title, path: `/items/${item.id}` }, locale, setToast);
   const copyLink = async () => {
     try {
@@ -581,11 +574,7 @@ function ItemView({ item, followups, arrived = false }: Loaded & { arrived?: boo
       {showOutline && <OutlineSheet open={outlineOpen} onClose={() => setOutlineOpen(false)} outline={item.outline} />}
       <ActionsSheet open={actionsOpen} onClose={() => setActionsOpen(false)} rows={phoneActions} />
 
-      {posterRequested && (
-        <Suspense fallback={null}>
-          <PosterSheet id={item.id} title={item.title} open={posterOpen} onClose={closePoster} />
-        </Suspense>
-      )}
+      {poster}
       <Toast text={toast} />
     </div>
   );

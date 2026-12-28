@@ -1,15 +1,14 @@
-// Share poster: the server-rendered poster (with a QR code to the article), to save or hand to the
-// system share sheet. Loaded on demand from the article page; a bottom sheet on phones, centred above.
+// Share poster: the server-rendered poster (with a QR code to the page), to save or hand to the
+// system share sheet. Loaded on demand on articles and stories; a bottom sheet on phones, centred above.
 import { useEffect, useState } from "react";
 import { SITE } from "@aihot/site";
-import { Sheet } from "../../components/ui/Sheet";
-import { IconDownload, IconShare } from "../../components/icons";
-import { ogPath, useLocale, useT } from "../../lib/i18n";
-import { inWeChat } from "./ReaderTools";
+import { Sheet } from "./Sheet";
+import { IconDownload, IconShare } from "../icons";
+import { useT } from "../../lib/i18n";
+import { inWeChat } from "../../lib/share";
 
-export default function PosterSheet({ id, title, open, onClose }: { id: string; title: string; open: boolean; onClose: () => void }) {
+export default function PosterSheet({ src, id, title, open, onClose }: { src: string; id: string; title: string; open: boolean; onClose: () => void }) {
   const t = useT();
-  const src = ogPath(`/og/posters/${id}.png`, useLocale());
   const [loaded, setLoaded] = useState(false);
   const [failed, setFailed] = useState(false);
   const [canShareFile, setCanShareFile] = useState(false);
@@ -37,7 +36,9 @@ export default function PosterSheet({ id, title, open, onClose }: { id: string; 
 
   async function share() {
     try {
-      const blob = await (await fetch(src)).blob();
+      const response = await fetch(src);
+      if (!response.ok) return;
+      const blob = await response.blob();
       await navigator.share({ files: [new File([blob], `${SITE.mcpPrefix}-${id}.png`, { type: "image/png" })], title });
     } catch {
       // cancelled or unsupported: saving stays available

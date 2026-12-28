@@ -23,7 +23,9 @@ import { loadPool } from "@aihot/backend/publication/pool";
 import { digestReports } from "@aihot/backend/publication/story-evidence";
 import { v1Items } from "@aihot/backend/publication/v1";
 import { SELECTION } from "@aihot/industry/selection";
-import { loadItemShare } from "@aihot/backend/publication/og";
+import { loadItemShare, storyPoster } from "@aihot/backend/publication/og";
+import { loadStoryShare, resolveStory } from "@aihot/backend/publication/stories";
+import { posterText } from "@aihot/backend/media/poster";
 import { buildApp } from "../apps/api/src/app.ts";
 
 const T = tag();
@@ -270,6 +272,38 @@ test("a withdrawn item leaves every report exit", async () => {
   assert.ok(!list.body.includes(`LEAD-${T}`), "/api/v1/dailies headlines the withdrawn title");
 });
 
+test("story posters link to the complete story and label the public overview they actually show", async () => {
+  const id = await article();
+  await publishArticle(id, released());
+  const publicId = await storyFor(id);
+  const resolved = await resolveStory(publicId);
+  assert.ok(resolved.kind === "found");
+  const story = await loadStoryShare(resolved.storyId);
+  assert.ok(story);
+  const digest = "多家媒体确认了这件事。".repeat(13);
+  const data = { ...story, digest, summary: "事件摘要内容", excerpt: { text: "报道摘录内容", itemId: id, sourceId: SOURCE, sourceName: "Test" } };
+  const poster = storyPoster(data);
+  assert.equal(poster.url, `${config.siteUrl}/story/${publicId}`);
+  const text = posterText(poster);
+  assert.match(text.kicker, /AI 综述/);
+  assert.equal(text.summary, digest);
+  assert.equal(posterText({ ...poster, summary: digest + "未完的长句".repeat(16) }).summary, digest);
+  assert.equal(text.source, "1 篇报道 · 1 个来源");
+  assert.equal(text.score, null);
+  assert.match(text.read, /时间线/);
+  assert.equal(storyPoster({ ...data, digest: null }).summary, data.summary);
+  const excerpt = storyPoster({ ...data, digest: null, summary: null });
+  assert.match(excerpt.kicker, /报道摘录/);
+  assert.equal(excerpt.summary, data.excerpt.text);
+  const empty = storyPoster({ ...data, digest: null, summary: null, excerpt: null });
+  assert.doesNotMatch(empty.kicker, /综述|摘要|摘录/);
+  assert.equal(empty.summary, null);
+  const english = storyPoster({ ...story, title: "News", digest: "The latest news." }, "en");
+  assert.equal(english.url, `${config.siteUrl}/en/story/${publicId}`);
+  assert.equal(posterText(english).source, "1 report · 1 source");
+  assert.equal(posterText(english).english, true);
+});
+
 test("story changes refresh share images and a withdrawal takes down only the stories citing it", async () => {
   const id = await article();
   await publishArticle(id, released());
@@ -277,6 +311,15 @@ test("story changes refresh share images and a withdrawal takes down only the st
   const other = await article();
   await publishArticle(other, released());
   const unrelated = await storyFor(other);
+  const posterUrl = `/og/stories/posters/${stories[0]}.png`;
+  const poster = await app.inject(posterUrl);
+  assert.equal(poster.statusCode, 200);
+  assert.equal(poster.headers["content-type"], "image/png");
+  assert.match(String(poster.headers["cache-control"]), /s-maxage=300,/);
+  assert.deepEqual([poster.rawPayload.readUInt32BE(16), poster.rawPayload.readUInt32BE(20)], [1080, 1440]);
+  const revalidate = () => app.inject({ url: posterUrl, headers: { "if-none-match": String(poster.headers.etag) } });
+  assert.equal((await revalidate()).statusCode, 304);
+  assert.equal((await app.inject(`/og/stories/posters/${stories[1]}.png`)).statusCode, 404, "a mention alone never makes a public poster");
   const imageUrl = `/og/stories/${stories[0]}.png`;
   const image = await app.inject({ method: "GET", url: imageUrl });
   assert.equal(image.statusCode, 200);
@@ -291,6 +334,9 @@ test("story changes refresh share images and a withdrawal takes down only the st
   assert.equal(corrected.statusCode, 200);
   assert.notEqual(corrected.headers.etag, image.headers.etag, "the earlier image validator cannot retain a corrected title");
   assert.notDeepEqual(corrected.rawPayload, image.rawPayload);
+  const changed = await revalidate();
+  assert.equal(changed.statusCode, 200);
+  assert.notEqual(changed.headers.etag, poster.headers.etag);
   for (const [index, story] of stories.entries()) {
     for (const prefix of ["/api/site/stories/", "/api/v1/stories/", "/api/v1/agent/stories/"]) {
       const response = await get(`${prefix}${story}`);
@@ -300,6 +346,7 @@ test("story changes refresh share images and a withdrawal takes down only the st
   }
 
   await setVisibility(id, { visibility: "withdrawn", reason: "test", version: 0 }, "test");
+  assert.equal((await revalidate()).statusCode, 404, "withdrawn evidence invalidates a cached poster");
   assert.equal((await get(imageUrl, { "if-none-match": String(corrected.headers.etag) })).status, 404, "the old image validator cannot bypass withdrawal");
   for (const story of stories) {
     assert.equal((await get(`/api/site/stories/${story}`)).status, 404);

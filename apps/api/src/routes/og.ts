@@ -15,7 +15,7 @@ import { loadReport } from "@aihot/backend/publication/reports";
 import { findTopic, TOPIC_GROUPS, TOPICS } from "@aihot/backend/publication/topics";
 import { HEAT_WINDOW_HOURS, loadStoryShare, resolveStory } from "@aihot/backend/publication/stories";
 import { ensureOgFile, findOgFile, ogEtag, renderOg, type OgCard } from "@aihot/backend/media/og";
-import { ensurePosterFile, posterEtag, renderPoster, type Poster } from "@aihot/backend/media/poster";
+import { ensurePosterFile, posterEtag, posterWaiting, renderPoster, type Poster } from "@aihot/backend/media/poster";
 import { CARDS, REPORTS, SITE, subjectAfter, withSubject } from "@aihot/site";
 import { etagMatches } from "../http/respond.ts";
 import { canAccelRedirect } from "./media.ts";
@@ -145,7 +145,7 @@ function sendPoster(req: FastifyRequest, reply: FastifyReply, poster: Poster, ca
   return sendPng(req, reply, {
     tag: `"${fileName}"`,
     fileName,
-    waiting: poster.lang === "en" && (needsEnglish(poster.title) || needsEnglish(poster.summary)),
+    waiting: posterWaiting(poster),
     cacheControl,
     render: () => renderPoster(poster),
     ensureFile: () => ensurePosterFile(poster),
@@ -243,10 +243,13 @@ function registerIn(app: FastifyInstance, lang: Locale) {
       if (found.kind !== "found") return notFound(reply);
       const detail = await loadStoryShare(found.storyId);
       if (!detail) return notFound(reply);
-      const s = en ? await english.inEnglish(detail, english.storyHeading) : detail;
       if (folder === "stories/posters") {
+        const s = en ? await english.inEnglish(detail, (d, c) => ({
+          ...english.storyHeading(d, c), timeline: d.timeline.map((r) => english.storyReport(r, c)),
+        })) : detail;
         return sendPoster(req, reply, storyPoster(s, lang), `public, max-age=300, s-maxage=${storyCacheSeconds(s.status)}, must-revalidate`);
       }
+      const s = en ? await english.inEnglish(detail, english.storyHeading) : detail;
       const { rank } = s;
       // Stories within the 48h hot ranking window (counting all linked signals/reports) can still enter Top 10 as earlier stories decay out.
       const storyCache = contentImageCache(detail.signalLatestAt, !rank, STORY_HISTORICAL_AGE_MS);

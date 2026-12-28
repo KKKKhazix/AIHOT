@@ -304,6 +304,38 @@ test("story posters link to the complete story and label the public overview the
   assert.equal(posterText(english).english, true);
 });
 
+test("the story poster samples direct reports in time order, excluding mentions and withdrawn updates", async () => {
+  const ids = [];
+  for (const title of ["启动内测", "首批数据公开", "正式上线", "行业简讯提及"]) {
+    const id = await article();
+    await sql`UPDATE analyses SET title_zh = ${title} WHERE article_id = ${id}`;
+    await publishArticle(id, released());
+    await sql`UPDATE publications SET published_at = now() - ${4 - ids.length} * interval '1 hour' WHERE article_id = ${id}`;
+    ids.push(id);
+  }
+  const publicId = await storyFor(ids[0]!);
+  const resolved = await resolveStory(publicId);
+  assert.ok(resolved.kind === "found");
+  for (const id of ids.slice(1)) {
+    const [fact] = await sql`INSERT INTO facts (public_id, story_id, title)
+      VALUES (${randomUUID()}, ${resolved.storyId}, ${id}) RETURNING id`;
+    await sql`INSERT INTO fact_articles (fact_id, article_id, role)
+      VALUES (${fact!.id}, ${id}, ${id === ids[3] ? "mention" : "report"})`;
+  }
+  const load = async () => (await loadStoryShare(resolved.storyId))!;
+  const share = await load();
+  assert.deepEqual(share.timeline.map(r => r.id), ids.slice(0, 3));
+  assert.deepEqual(posterText(storyPoster(share)).timeline!.points.map(r => r.text), ["启动内测", "首批数据公开", "正式上线"]);
+  const url = `/og/stories/posters/${publicId}.png`;
+  const initial = await get(url);
+  assert.equal(initial.status, 200);
+  await setVisibility(ids[1]!, { visibility: "withdrawn", reason: "test", version: 0 }, "test");
+  assert.deepEqual((await load()).timeline.map(r => r.id), [ids[0], ids[2]]);
+  const after = await get(url, { "if-none-match": initial.etag! });
+  assert.equal(after.status, 200);
+  assert.notEqual(after.etag, initial.etag);
+});
+
 test("story changes refresh share images and a withdrawal takes down only the stories citing it", async () => {
   const id = await article();
   await publishArticle(id, released());

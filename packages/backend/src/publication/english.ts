@@ -318,7 +318,7 @@ const hotEntry = (e: HotEntryView, c: Copy): HotEntryView => {
 /** Over the hot ranking with its texts whole (loadHot without clipping): the clip comes after, in the shown language. */
 export const hot: Overlay<HotResponse> = (r, c) => ({ ...r, entries: r.entries.map((e) => hotEntry(e, c)) });
 
-const storyReport = (r: StoryReportView, c: Copy): StoryReportView => {
+export const storyReport = (r: StoryReportView, c: Copy): StoryReportView => {
   const [title, summary] = c.all([["headline", r.title], ["text", r.summary]], r.id);
   return { ...r, title, summary, source: source(r.source, c) };
 };

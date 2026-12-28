@@ -96,14 +96,26 @@ export function createHttpServer(svc: "api" | "media", isInternal?: (req: Fastif
     }
   });
 
-  app.get("/api/health", async (_req, reply) => {
+  app.get("/api/health", async (req, reply) => {
     const started = performance.now();
     await sql`SELECT 1`;
+    const ms = Math.round(performance.now() - started);
+    // Piggyback public schedules only on the duty probe. They confer no privileges
+    // and an unavailable module must not turn a healthy service into an outage.
+    const watchdog: Record<string, unknown> = {};
+    if (api && req.headers["user-agent"] === "aihot-watchdog-probe/1.0") {
+      for (const m of serverModules()) {
+        if (!m.watchdog) continue;
+        try { watchdog[m.name] = await m.watchdog(Date.now()); }
+        catch (err) { req.log.warn({ module: m.name, err }, "watchdog schedule unavailable"); }
+      }
+    }
     return reply.header("Cache-Control", "no-store").send({
       ok: true,
       ...(!api && { role: svc }),
       db: "ok",
-      ms: Math.round(performance.now() - started),
+      ms,
+      ...(Object.keys(watchdog).length ? { watchdog } : {}),
       release: process.env.AIHOT_RELEASE ?? "dev",
     });
   });

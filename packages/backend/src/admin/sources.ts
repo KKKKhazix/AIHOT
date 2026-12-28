@@ -175,10 +175,14 @@ async function saveSource(id: string, patch: z.infer<typeof EDITABLE>, input: { 
       assertSupportedConfig(nextKind, patch.config);
       // A changed address must not be one another source already collects from. (Sources that share a
       // feed on purpose, with different filters, keep editing their other settings.)
-      const moved = kindChanged || sourceIdentity(nextKind, patch.config) !== sourceIdentity(String(before.kind), before.config as Record<string, unknown>);
+      const previous = before.config as Record<string, unknown>;
+      const moved = kindChanged || (nextKind === "mp_account"
+        ? ["biz", "ghid", "wxid"].some(key => patch.config![key] !== previous[key])
+        : sourceIdentity(nextKind, patch.config) !== sourceIdentity(String(before.kind), previous));
       const dup = moved ? await findDuplicateSource(nextKind, patch.config, id, tx) : null;
       if (dup) throw new Conflict(`与已有信源重复：${dup.name}（${dup.id}）`);
     }
+    if (patch.config) for (const hook of kindHooks(String(before.kind))) await hook.beforeConfigChange?.(id, patch.config, tx);
     const nextConfig = (patch.config ?? before.config) as Record<string, unknown>;
     if (String(nextConfig?.url ?? "").startsWith(JINA_PREFIX)) {
       const currentFloor = patch.interval_minutes ?? Number(before.interval_minutes);
@@ -265,7 +269,7 @@ export function sourceIdentity(kind: string, config: Record<string, unknown>): s
   // A WeChat account is one account whichever id names it.
   if (kind === "mp_account") {
     const id = String(config.ghid ?? config.wxid ?? "").trim().toLowerCase();
-    return id ? `mp:${id}` : null;
+    return id ? `mp:${id}` : config.biz ? `mp-biz:${config.biz}` : null;
   }
   if (!raw) return null;
   return normalizeUrl(stripJinaPrefix(String(raw))) ?? String(raw);
@@ -275,6 +279,12 @@ export async function findDuplicateSource(kind: string, config: Record<string, u
   const identity = sourceIdentity(kind, config);
   if (!identity) return null;
   const rows = await db<{ id: string; kind: string; config: Record<string, unknown>; name: string }[]>`SELECT id, kind, config, name FROM sources WHERE kind = ${kind}`;
+  if (kind === "mp_account") {
+    const names = (c: Record<string, unknown>) => [c.ghid, c.wxid].map(v => String(v ?? "").trim().toLowerCase()).filter(Boolean);
+    const wanted = names(config);
+    return rows.find(r => r.id !== exceptId && ((config.biz && config.biz === r.config.biz)
+      || names(r.config).some(name => wanted.includes(name)))) ?? null;
+  }
   return rows.find((r) => r.id !== exceptId && sourceIdentity(r.kind, r.config) === identity) ?? null;
 }
 

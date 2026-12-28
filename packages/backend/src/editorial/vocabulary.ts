@@ -47,3 +47,13 @@ export function entityIdentity(value: string | null | undefined): string | null 
   if (!value?.trim()) return null;
   return identities.get(key(value)) ?? null;
 }
+
+const SUBJECT_SEPARATOR = /[,，]\s+and\s+|[,，、;；+＋&＆/]|\s*(?:以及|与|和|及)\s*|\s+and\s+/iu;
+
+/** Splits a fact's subject list (punctuation or conjunctions) into canonical entity ids (null for unknown parts). */
+export function entitySubjects(value: string | null | undefined, identify: (name: string) => string | null | undefined = entityIdentity): Array<string | null> {
+  if (!value?.trim()) return [];
+  const exact = identify(value);
+  if (exact) return [exact];
+  return value.split(SUBJECT_SEPARATOR).map((part) => identify(part) ?? null);
+}

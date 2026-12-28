@@ -94,6 +94,10 @@ test("source tier and event ownership are separate; mentions of an entity do not
   }
   assert.equal(representativePriority({ ...org, fact_subject: "ChatGPT" }), 1, "exact configured product alias");
   assert.equal(representativePriority({ ...org, fact_subject: "OpenAI / Anthropic" }), 1, "explicit co-subject list");
+  assert.equal(representativePriority({ ...org, fact_subject: "OpenAI 与 Anthropic" }), 1, "Chinese co-subject conjunction");
+  assert.equal(representativePriority({ ...org, fact_subject: "OpenAI 以及 Anthropic" }), 1, "Chinese co-subject conjunction (以及)");
+  assert.equal(representativePriority({ ...org, owner_entity_id: "world-labs", fact_subject: "AMD 和 World Labs" }), 1, "Chinese co-subject conjunction");
+  assert.equal(representativePriority({ ...org, fact_subject: "OpenAI 与 unregistered-org" }), 3, "unrecognized co-subject after conjunction is still refused");
   assert.equal(representativePriority({ ...org, owner_entity_id: "qwen", fact_subject: "Qwen Team" }), 1, "the company under another of its own names");
   assert.equal(representativePriority({ ...org, owner_entity_id: "qwen", fact_subject: "千问创作" }), 1, "Alibaba Qwen's creation sub-brand");
   assert.equal(representativePriority({ ...org, owner_entity_id: "qwen", fact_subject: "HappyWan" }), 1, "Alibaba's video generation brand");

@@ -22,7 +22,7 @@ const KEYS: Record<SourceRow["kind"], string[]> = {
   ],
   // X accounts are mostly read in shards, which apply only these.
   x_search: [...PUBLISHER, "_aihot", "ingestNoiseFilter", "itemUrlPrefixRewrite", "query", "searchType", "xUserId"],
-  mp_account: [...PUBLISHER, "wxid", "ghid", "nickname"],
+  mp_account: [...PUBLISHER, "wxid", "ghid", "biz", "nickname"],
   external: [...PUBLISHER],
 };
 
@@ -73,6 +73,8 @@ export function unsupportedConfig(kind: SourceRow["kind"], config: Record<string
     }
   }
   const out: string[] = [];
+  if (kind === "mp_account" && config.biz !== undefined &&
+      (typeof config.biz !== "string" || !/^[A-Za-z0-9_+/=-]{1,100}$/.test(config.biz))) out.push("biz");
   for (const [key, value] of Object.entries(config ?? {})) {
     const moduleValidator = moduleKeys.get(key);
     if (moduleValidator) {

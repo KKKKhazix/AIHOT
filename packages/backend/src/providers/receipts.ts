@@ -625,7 +625,7 @@ export async function pruneCompletedReceiptResponses(
         OR (status = 'received' AND coalesce(received_at, updated_at) < ${collectionBefore}
           AND (service <> 'jina' OR purpose IN ('source_listing', 'source_detail', 'body_fallback')))
       ) AND (service = 'jina'
-        OR (service = 'socialdata' AND purpose IN ('source_fetch', 'x_rename_check', 'monitor.scan', 'monitor.lookback'))
+        OR (service = 'socialdata' AND purpose IN ('source_fetch', 'x_rename_check', 'monitor.scan', 'monitor.lookback', 'monitor.account'))
         OR (service = 'dajiala' AND purpose = 'mp_history'))
         AND NOT starts_with(purpose, 'eval_')
         AND response IS NOT NULL AND NOT (response @> '{"_archived":true}'::jsonb)

@@ -53,7 +53,7 @@ function accuracyTests() {
     try {
       for (const term of ["芯", "芯片"]) assert.deepEqual(await c.pool({ ...browse, terms: [term] }), { ids: ["a"], total: 1 });
       for (const term of ["g", "gp", "gpu"]) assert.deepEqual(await c.pool({ ...browse, terms: [term] }), { ids: ["b", "a"], total: 2 });
-      assert.deepEqual((await c.pool({ ...browse, tab: "relevance", terms: ["gpu"] })).ids, ["a", "b", "d", "c"]);
+      assert.deepEqual((await c.pool({ ...browse, tab: "relevance", terms: ["gpu"] })).ids, ["a", "b", "d"]);
       assert.deepEqual(await c.v1({ ...api, terms: ["gpu"] }), ["d", "b", "a"]);
       assert.deepEqual(await c.v1({ ...api, terms: ["gpu", "accel"] }), ["d"]);
       assert.deepEqual((await c.pool({ ...browse, terms: ["absent"], entityTag: "entity:chip" })).ids, ["g"]);
@@ -65,6 +65,41 @@ function accuracyTests() {
       assert.deepEqual(await differing.pool({ ...browse, terms: ["gpu"] }), { ids: ["a"], total: 0 });
     } finally {
       differing.close();
+    }
+  });
+
+  test("a Latin or digit term must start a word in every field; names keep their capitalised parts, other terms match anywhere", async () => {
+    const lower = (r: ReturnType<typeof pub>) => ({ ...r, search_text: r.search_text.toLowerCase() });
+    const rows = [
+      lower(pub("anthropic", "Anthropic 发布 Chrome 插件", "35 three threads")), lower(pub("hr", "企业HR工具", "HRM 选型")),
+      lower(pub("chatgpt", "新功能", "ChatGPT 上线语音")), lower(pub("handle", "chatgpt-5.5 lands")),
+      { ...pub("original", "原题"), original_title: "ChatGPT launches", search_text: "原题 chatgpt launches" },
+      lower(pub("qwen", "Qwen4 与 GPT4o 对比")), lower(pub("english", "译文")), lower(pub("body", "正文")),
+    ];
+    const bodies: Record<string, string> = { anthropic: "through chromehr", body: "ask hr, not three" };
+    const pool = rows.map(r => ({ article_id: r.article_id, direct: r.search_text, body: bodies[r.article_id] ?? "", row_sig: "1" }));
+    pool.find(r => r.article_id === "original")!.direct += " 历史关键词";
+    const copies = [{ zh_hash: sha256("译文"), en: "OpenClaw ships", original_of: null, updated_at: at, row_sig: "1" }];
+    const c = await createCorpusFromRowsForTest(rows.length, rows, pool, copies);
+    try {
+      for (const [q, listed, inBodyOnly] of [
+        ["hr", "hr", "body"], ["hrm", "hr", ""], ["h", "hr", "body"], ["thro", "", "anthropic"], ["anthr", "anthropic", ""], ["工具", "hr", ""],
+        ["gpt", "chatgpt,original,qwen", ""], ["gpt 语音", "chatgpt", ""], ["chatgpt", "chatgpt,handle,original", ""], ["gpt-5.5", "handle", ""], ["t-5", "handle", ""],
+        ["4", "qwen", ""], ["qwen 4", "qwen", ""], ["4o", "qwen", ""], ["5", "handle", ""], ["35", "anthropic", ""],
+        ...(ENGLISH ? [["claw", "english", ""], ["law", "", ""]] : []),
+      ] as const) {
+        const terms = q!.split(" ");
+        const direct = listed!.split(",").filter(Boolean);
+        const all = [...direct, ...inBodyOnly!.split(",").filter(Boolean)].sort();
+        const time = await c.pool({ ...browse, terms });
+        const relevance = await c.pool({ ...browse, tab: "relevance", terms });
+        assert.deepEqual([time.ids.sort(), time.total], [direct, direct.length], q);
+        assert.deepEqual([relevance.ids.sort(), relevance.total], [all, all.length], q);
+        assert.deepEqual((await c.v1({ ...api, terms })).sort(), all, q);
+      }
+      assert.deepEqual((await c.pool({ ...browse, tab: "relevance", terms: ["gpt", "历史关键词"] })).ids, ["original"]);
+    } finally {
+      c.close();
     }
   });
 
@@ -376,11 +411,11 @@ function accuracyTests() {
     const batchSize = 300;
     let round = 0, fullPubScans = 0;
     const makePubs = (r: number) => Array.from({ length: batchSize }, (_, i) => ({
-      ...pub(`dup-${i}`, `固定中文标题${i}`, `摘要版本 round${r}`),
+      ...pub(`dup-${i}`, `固定中文标题${i}`, `摘要版本 DeltaRound${r}`),
       updated_at: new Date(+at + r * 1000), row_sig: String((r + 1) * 1000 + i),
     }));
     const makeEn = (r: number) => Array.from({ length: batchSize }, (_, i) => ({
-      zh_hash: sha256(`固定中文标题${i}`), en: `repeat translation ${i} enround${r}`,
+      zh_hash: sha256(`固定中文标题${i}`), en: `repeat translation ${i} CopyTurn${r}`,
       original_of: null, updated_at: new Date(+at + r * 1000), row_sig: String((r + 1) * 10000 + i),
     }));
     const xorOf = (list: ReadonlyArray<{ row_sig: string }>) => list.reduce((acc, r) => acc ^ BigInt(r.row_sig), 0n).toString();
@@ -415,6 +450,7 @@ function accuracyTests() {
       return [];
     });
     t.mock.method(sql, "begin", (_isolation: string, body: (db: Db) => Promise<unknown>) => body(db));
+    // "DeltaRound1" is found by its part "round1" both on disk and before the next build.
     // Initial build (round 0), then update the same 300 publications twice (round 1 -> 300 in deltaPubs, round 2 -> 300+300 would overflow if double-counted).
     assert.equal((await searchPoolIds(sql, { ...browse, terms: ["round0"], limit: 5 })).total, batchSize);
     assert.equal(fullPubScans, 1);
@@ -423,7 +459,7 @@ function accuracyTests() {
     assert.equal(fullPubScans, 1);
     round = 2; dispatchLocalCacheInvalidation("lists");
     assert.equal((await searchPoolIds(sql, { ...browse, terms: ["round2"], limit: 5 })).total, batchSize);
-    if (ENGLISH) assert.equal((await searchPoolIds(sql, { ...browse, terms: ["enround2"], limit: 5 })).total, batchSize);
+    if (ENGLISH) assert.equal((await searchPoolIds(sql, { ...browse, terms: ["turn2"], limit: 5 })).total, batchSize);
     assert.equal(fullPubScans, 1, "re-updating the same 300 delta keys must not double-count and trigger a full rebuild");
   });
 

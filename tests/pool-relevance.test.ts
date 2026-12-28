@@ -169,13 +169,30 @@ test("search terms split where Han meets a Latin word, not before digits", () =>
   assert.deepEqual(searchTerms("10月"), ["10月"]);
 });
 
-test("public search needs a plain Latin term to start a word in the body", async () => {
+test("site and API search need a plain Latin term to start a word in the direct text and the body", async () => {
   await add("kv-word", "", "a kv pipeline");
   await add("kv-han", "", "多模态kv系统");
   await add("kv-inside", "", "an mkv file");
-  await add("kv-direct", "mkv", "");
-  const result = await v1Items({ mode: "all", window: "24h", by: "timeline", category: null, q: "kv", limit: 40, cursor: null }, now);
-  assert.deepEqual(result.items.map(item => item.id).sort(), ["kv-direct", "kv-han", "kv-word"].map(id).sort());
+  await add("kv-direct", "a kv store", "");
+  await add("kv-direct-inside", "an mkv player", "");
+  const api = await v1Items({ mode: "all", window: "24h", by: "timeline", category: null, q: "kv", limit: 40, cursor: null }, now);
+  assert.deepEqual(api.items.map(item => item.id).sort(), ["kv-direct", "kv-han", "kv-word"].map(id).sort());
+  const relevance = await loadPool(query("KV"));
+  assert.deepEqual(relevance.items.map(item => item.id).sort(), ["kv-direct", "kv-han", "kv-word"].map(id).sort());
+  const time = await loadPool({ ...query("KV"), tab: "time" });
+  assert.deepEqual([time.items.map(item => item.id), time.total], [[id("kv-direct")], 1]);
+});
+
+test("updated pool keywords keep only the product names that are still present as words", async () => {
+  await add("product", "chatgpt openclaw", "", { title: "ChatGPT OpenClaw" });
+  assert.equal((await loadPool(query("claw"))).total, 1);
+  await sql`UPDATE pool_search SET direct = 'chatgpt preopenclaw 历史关键词' WHERE article_id = ${id("product")}`;
+  for (const tab of ["time", "relevance"] as const) {
+    const result = await loadPool({ ...query("GPT"), tab });
+    assert.deepEqual([result.items.map(item => item.id), result.total], [[id("product")], 1]);
+  }
+  assert.equal((await loadPool(query("claw"))).total, 0);
+  assert.equal((await loadPool(query("GPT 历史关键词"))).total, 1);
 });
 
 test("equal relevance ranks a seated selected item, then the higher score, then the newest", async () => {

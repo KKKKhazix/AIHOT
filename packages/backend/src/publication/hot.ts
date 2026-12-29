@@ -20,6 +20,15 @@ export function latestHotRanking(): Promise<HotRanking | null> {
   return ranking.get();
 }
 
+/** A chart remains current only until its next scheduled observation. While the new
+ * tick is committing, a response with the preceding reading is already expired.
+ * Once a full tick is missing, let the normal historical lifetime apply again. */
+export function nextHeatDeadline(point: HeatPoint | undefined, now = Date.now()): number | null {
+  if (!point?.sampled) return null;
+  const due = Date.parse(point.hour) + HEAT_SAMPLE_MS;
+  return due > now - HEAT_SAMPLE_MS ? Math.floor(due / 1000) : null;
+}
+
 /** Search links follow the same current public evidence as every hot-ranking surface. */
 export async function hotSearchLinks() {
   const ranking = await latestHotRanking();

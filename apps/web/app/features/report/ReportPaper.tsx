@@ -21,6 +21,7 @@ import { SourceAvatar } from "../../components/ui/SourceAvatar";
 import { Halftone } from "./Halftone";
 import { Nameplate } from "./Nameplate";
 import { IssueDots } from "./IssueDots";
+import { ReportShare } from "./ReportShare";
 import { Picture } from "../../components/ui/Picture";
 import { formatCount, monthDay } from "../../lib/format.ts";
 import { EDITION, MOTTO, dailyWindowLabel, dateLine, dateMark, headline, kindName, metricItems, neighbourLabel, reportPath, shortDay } from "./format";
@@ -46,7 +47,10 @@ function Masthead({ report, index, quiet, issueTitle }: { report: ReportDetail; 
       <div className="flex items-center justify-between gap-4 text-ui-caption text-ink-4">
         <span className="num">{dateLine(report.kind, report.key, locale)}</span>
         <span className={`hidden ${t("tracking-[0.3em]", "uppercase tracking-[0.08em]")} @[640px]:inline`}>{t(MOTTO[report.kind])}</span>
-        <span>{t(EDITION[report.kind])}</span>
+        <div className="flex items-center gap-3">
+          <span>{t(EDITION[report.kind])}</span>
+          <div className="hidden lg:block"><ReportShare report={report} /></div>
+        </div>
       </div>
 
       <div className="flex items-stretch justify-between gap-5 py-6 @[880px]:gap-10 @[880px]:py-8">

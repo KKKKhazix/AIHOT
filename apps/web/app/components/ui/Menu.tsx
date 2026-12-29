@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Presence } from "./Presence";
 
 /** A small dropdown anchored to a trigger; closes on outside click, Escape or choosing an entry. */
-export function Menu({ trigger, label, children }: { trigger: ReactNode; label: string; children: (close: () => void) => ReactNode }) {
+export function Menu({ trigger, label, children, triggerClassName }: { triggerClassName: string; trigger: ReactNode; label: string; children: (close: () => void) => ReactNode }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -34,7 +34,7 @@ export function Menu({ trigger, label, children }: { trigger: ReactNode; label: 
     };
   }, [open]);
   return (
-    <div ref={ref} className="relative">
+    <div ref={ref} className="relative inline-flex shrink-0">
       <button
         ref={triggerRef}
         type="button"
@@ -53,7 +53,7 @@ export function Menu({ trigger, label, children }: { trigger: ReactNode; label: 
             (e.key === "ArrowUp" ? items?.[items.length - 1] : items?.[0])?.focus();
           }
         }}
-        className={`inline-flex size-8 items-center justify-center rounded-control transition-colors touch:size-11 ${open ? "bg-bg-sunk text-ink" : "text-ink-3 hover:bg-bg-sunk hover:text-ink"}`}
+        className={triggerClassName}
       >
         {trigger}
       </button>
@@ -73,7 +73,7 @@ export function Menu({ trigger, label, children }: { trigger: ReactNode; label: 
                 : (current + (e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
               items[next]?.focus();
             }}
-            className="absolute top-[calc(100%+8px)] z-50 min-w-[168px] overflow-hidden rounded-tile border border-line bg-raised py-1 shadow-[var(--shadow-pop)] right-0 origin-top-right"
+            className="absolute top-[calc(100%+8px)] z-50 w-max min-w-[176px] max-w-[248px] overflow-hidden rounded-tile border border-line bg-raised py-1 shadow-[var(--shadow-pop)] right-0 origin-top-right"
           >
             {children(close)}
           </div>
@@ -84,7 +84,7 @@ export function Menu({ trigger, label, children }: { trigger: ReactNode; label: 
 }
 
 /** One entry of a Menu (a button or a link). */
-export function MenuItem({ icon, children, onSelect, href, download }: { icon?: ReactNode; children: ReactNode; onSelect?: () => void; href?: string; download?: boolean }) {
+export function MenuItem({ icon, children, onSelect, href, download, label, describedBy }: { label: string; describedBy?: string; icon?: ReactNode; children: ReactNode; onSelect?: () => void; href?: string; download?: boolean }) {
   const cls = "flex w-full items-center gap-2.5 px-3 py-2 text-left text-ui-label text-ink-2 transition-colors hover:bg-bg-sunk hover:text-ink focus-visible:bg-bg-sunk focus-visible:text-ink touch:min-h-11";
   const inner = (
     <>
@@ -100,7 +100,7 @@ export function MenuItem({ icon, children, onSelect, href, download }: { icon?: 
     );
   }
   return (
-    <button role="menuitem" tabIndex={-1} type="button" onClick={onSelect} className={cls}>
+    <button aria-label={label} aria-describedby={describedBy} role="menuitem" tabIndex={-1} type="button" onClick={onSelect} className={cls}>
       {inner}
     </button>
   );

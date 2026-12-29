@@ -12,6 +12,7 @@ import { pageReuse } from "../lib/page-reuse";
 import { breadcrumbLd, listPath, pageMeta, siteUrl, titled } from "../lib/seo";
 import { IconArrowRight, IconSearch } from "../components/icons";
 import { IntentLink } from "../components/ui/IntentLink";
+import { ShareButton } from "../components/ui/ShareButton";
 import { BrandMark } from "../components/BrandMark";
 import { PhoneBar } from "../components/shell/PhoneBar";
 import { navUp } from "../components/shell/nav";
@@ -124,6 +125,7 @@ export default function TopicsPage() {
   const indexed = subjects.filter(topic => topic.history || topic.indexable);
   const visible = indexed.length ? indexed : subjects;
   const history = visible.some(topic => topic.history);
+  const share = { path: "/topics", title: t(withSubject("主题"), `${SITE.subject} Topics`) };
   const matches = visible.filter(topic => {
     const type = topic.history?.type ?? topic.group;
     if (filter !== "all" && filter !== type && !(filter === "field" && type === "protocol")) return false;
@@ -133,7 +135,7 @@ export default function TopicsPage() {
   const available = categories.filter(([key]) => key === "all" || visible.some(v => (v.history?.type ?? v.group) === key || (key === "field" && v.history?.type === "protocol")));
   return (
     <div className="pb-10">
-      <PhoneBar back={BACK} title={t("主题", "Topics")} />
+      <PhoneBar back={BACK} title={t("主题", "Topics")} actions={!needle && <ShareButton {...share} iconOnly />} />
       <header className="mx-auto max-w-2xl pb-6 pt-7 text-center lg:pb-10 lg:pt-10">
         <h1 data-page-title="" className="text-ui-title-1 font-bold leading-tight tracking-tight text-ink lg:text-ui-title-6">{history ? t("你想了解什么的历史？", "What would you like to explore?") : t("浏览主题", "Browse topics")}</h1>
         {history && <p className="mt-2.5 text-ui-body-sm leading-relaxed text-ink-3 lg:text-ui-body-lg">{t("从最初的想法，到今天的样子。", "Follow an idea from its origins to the latest developments.")}</p>}
@@ -157,9 +159,12 @@ export default function TopicsPage() {
               className={`rounded-full px-2.5 py-2 text-ui-label font-medium transition-colors sm:px-4 sm:text-ui-body-sm ${filter === key ? "bg-ink text-surface" : "text-ink-2 hover:bg-bg-sunk"}`}>{t(label)}</button>
           ))}
         </div>
-        <span className="sr-only shrink-0 text-ui-label text-ink-4 sm:not-sr-only" role="status">
-          {t(`${matches.length} 个主题`, matches.length === 1 ? "1 topic" : `${matches.length} topics`)}
-        </span>
+        <div className="flex shrink-0 items-center gap-2">
+          <span className="sr-only text-ui-label text-ink-4 sm:not-sr-only" role="status">
+            {t(`${matches.length} 个主题`, matches.length === 1 ? "1 topic" : `${matches.length} topics`)}
+          </span>
+          {!needle && <ShareButton {...share} className="hidden lg:block" />}
+        </div>
       </div>
       <ul className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:gap-4">
         {matches.map(topic => <li key={topic.slug} className="min-w-0"><TopicCard topic={topic} needle={needle} /></li>)}

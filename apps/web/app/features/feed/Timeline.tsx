@@ -47,7 +47,7 @@ function fromResponse(r: TimelineResponse): ListState {
  * ends the row; on phones it sits beside the count unless `asideOnPhone` is false (a control: there the
  * whole bar is the fold button).
  */
-export function DayHeader({ day, today, count, collapsed, onToggle, aside, asideOnPhone = true }: { day: string; today: string; count: number | null; collapsed?: boolean; onToggle?: () => void; aside?: React.ReactNode; asideOnPhone?: boolean }) {
+export function DayHeader({ day, today, count, collapsed, onToggle, aside, asideOnPhone = true, phoneShare }: { day: string; today: string; count: number | null; collapsed?: boolean; onToggle?: () => void; aside?: React.ReactNode; asideOnPhone?: boolean; phoneShare?: React.ReactNode }) {
   const t = useT();
   const locale = useLocale();
   const date = t(monthDay(day, today), monthDayEn(day, today));
@@ -65,7 +65,7 @@ export function DayHeader({ day, today, count, collapsed, onToggle, aside, aside
   );
   return (
     <div className="bleed sticky top-[var(--bar-h)] z-20 bg-daybar lg:mx-0 lg:bg-bg lg:px-0">
-      <div className={`relative flex items-center gap-2 lg:h-11 lg:gap-3 ${onToggle ? "h-11" : "h-9"}`}>
+      <div className={`relative flex items-center gap-2 lg:h-11 lg:gap-3 ${onToggle || phoneShare ? "h-11" : "h-9"}`}>
         {onToggle && (
           <button type="button" onClick={onToggle} aria-expanded={!collapsed} aria-label={fold} className="absolute inset-0 lg:hidden" />
         )}
@@ -105,6 +105,7 @@ export function DayHeader({ day, today, count, collapsed, onToggle, aside, aside
           {onToggle && <IconChevronDown size={15} className={`turn ${collapsed ? "-rotate-90" : ""}`} />}
         </span>
         {aside && <span className="ml-auto hidden text-ui-caption text-ink-4 lg:inline">{aside}</span>}
+        {phoneShare}
       </div>
     </div>
   );
@@ -136,7 +137,7 @@ export function TimelineSlot({ at, children, fresh = false, delay = 0, dataKey }
   );
 }
 
-export function Timeline({ initial, filters }: { initial: TimelineResponse; filters: TimelineFilters }) {
+export function Timeline({ initial, filters, phoneShare }: { initial: TimelineResponse; filters: TimelineFilters; phoneShare?: React.ReactNode }) {
   const t = useT();
   const api = apiIn("/timeline", useLocale());
   const location = useLocation();
@@ -362,7 +363,7 @@ export function Timeline({ initial, filters }: { initial: TimelineResponse; filt
   return (
     <div className={`relative transition-opacity ${switching ? "opacity-55 delay-150" : ""}`}>
       {/* Desktop puts it on the first date row; phones, and a list the filter left empty, keep its own row. */}
-      <div className={`mb-2 flex justify-end ${days.length ? "lg:hidden" : ""}`}>{unreadToggle}</div>
+      <div className={`mb-2 flex items-center justify-end ${days.length ? "lg:hidden" : ""}`}>{phoneShare}{unreadToggle}</div>
 
       {days.length === 0 && !loadingMore && (
         <div className="lg:card">

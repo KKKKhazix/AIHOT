@@ -12,6 +12,7 @@ import { archiveLd, breadcrumbLd, pageMeta } from "../lib/seo";
 import { formatCount, monthDay, monthDayTime } from "../lib/format";
 import { Badge } from "../components/ui/Badge";
 import { EmptyState } from "../components/ui/Page";
+import { ShareButton } from "../components/ui/ShareButton";
 import { IconChevronDown, IconInfo } from "../components/icons";
 import { hotLinkState } from "../features/hot/ranking";
 import { Sparkline } from "../features/hot/Sparkline";
@@ -297,18 +298,29 @@ function showMethod() {
 
 export default function HotPage() {
   const t = useT();
+  const locale = useLocale();
   const { hot } = useLoaderData<typeof loader>();
   const [lead, ...rest] = hot.entries;
   const runners = rest.slice(0, 2);
   const others = rest.slice(2);
+  const title = t(withSubject("热点榜"), `Trending in ${SITE.subject}`);
+  const share = {
+    title, path: "/hot",
+    linkHint: t("打开最新榜单", "Opens the live ranking"),
+    posterHint: t("保存当前排名和更新时间", "Current ranking and update time"),
+    poster: hot.computedAt ? async () => (await import("../features/hot/poster")).hotPoster(hot, locale, title) : undefined,
+  };
   return (
     <div className="pb-10">
       <PhoneBar
         title={t("热点", "Trending")}
         actions={
-          <button type="button" onClick={showMethod} className="flex h-11 items-center gap-1 px-3 text-ui-body-sm text-accent active:opacity-50">
-            <IconInfo size={17} />{t(" 怎么算", " How it works")}
-          </button>
+          <>
+            <button type="button" onClick={showMethod} className="flex h-11 min-w-11 items-center justify-center gap-1 whitespace-nowrap px-2 text-ui-body-sm text-accent active:opacity-50">
+              <IconInfo size={17} /><span className={t("", "max-[439px]:sr-only")}>{t("怎么算", "How it works")}</span>
+            </button>
+            {lead && <ShareButton {...share} iconOnly />}
+          </>
         }
       />
       <header className="pb-3 pt-0.5 lg:flex lg:flex-wrap lg:items-end lg:justify-between lg:gap-x-6 lg:gap-y-2 lg:pb-5 lg:pt-1">
@@ -317,7 +329,7 @@ export default function HotPage() {
             <span className="live-dot" aria-hidden="true" />
             {t("实时热度", "Live")}
           </div>
-          <h1 data-page-title="" className="text-ui-title-5 font-bold leading-[1.25] tracking-[-0.01em] text-ink lg:mt-1.5 lg:text-ui-title-2 lg:leading-[1.3]">{t(withSubject("热点榜"), `Trending in ${SITE.subject}`)}</h1>
+          <h1 data-page-title="" className="text-ui-title-5 font-bold leading-[1.25] tracking-[-0.01em] text-ink lg:mt-1.5 lg:text-ui-title-2 lg:leading-[1.3]">{title}</h1>
           <p className="mt-1 text-ui-caption-lg leading-relaxed text-ink-4 lg:mt-1.5 lg:text-ui-label-lg lg:text-ink-3">
             {t(
               <>过去 {hot.windowHours}{` 小时，${withSubject("圈")}讨论最多的 `}{hot.entries.length || 10} 件事</>,
@@ -331,11 +343,12 @@ export default function HotPage() {
             )}
           </p>
         </div>
-        {hot.computedAt && (
-          <p className="hidden text-ui-caption text-ink-4 lg:block">
+        <div className="hidden flex-col items-end gap-2 lg:flex">
+          {lead && <ShareButton {...share} />}
+          {hot.computedAt && <p className="text-ui-caption text-ink-4">
             {t(<><span className="num">{monthDayTime(hot.computedAt)}</span> 更新 · 按讨论热度排序</>, <>Updated <span className="num">{monthDayTime(hot.computedAt, "en")}</span> GMT+8 · Ranked by heat</>)}
-          </p>
-        )}
+          </p>}
+        </div>
       </header>
 
       {!lead ? (

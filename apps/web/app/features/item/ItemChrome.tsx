@@ -11,9 +11,7 @@ import { BarButton, PhoneBar } from "../../components/shell/PhoneBar";
 import { SameEventBadge, SelectedBadge } from "../../components/ui/Badge";
 import { MentionText } from "../../components/ui/MentionText";
 import { ScoreLabel, shownScore } from "../../components/ui/Score";
-import { Toast, useToast } from "../../components/ui/Toast";
-import { useLocale, useT } from "../../lib/i18n";
-import { shareOrCopy } from "../../lib/share";
+import { ogPath, useLocale, useT } from "../../lib/i18n";
 import { ReaderToolbar } from "./ReaderTools";
 
 /** A 2px accent line across the top that follows long bodies. */
@@ -46,7 +44,6 @@ export function ReadingProgress() {
 export function ItemPreview({ preview }: { preview: FeedItemSummary }) {
   const t = useT();
   const locale = useLocale();
-  const [toast, setToast] = useToast();
   const isX = preview.channel === "x" && !!preview.x;
   // A post reads under its author; one that publishes a long X Article reads like an article, under its headline.
   const isPost = isX && !preview.x!.article;
@@ -95,9 +92,8 @@ export function ItemPreview({ preview }: { preview: FeedItemSummary }) {
       <ReaderToolbar
         item={preview}
         originalLabel={isX ? t("原推", "View on X") : t("原文", "Original")}
-        onShare={() => void shareOrCopy({ title: preview.title, path: `/items/${preview.id}` }, locale, setToast)}
+        share={{ title: preview.title, path: `/items/${preview.id}`, poster: ogPath(`/og/posters/${preview.id}.png`, locale) }}
       />
-      <Toast text={toast} />
     </div>
   );
 }

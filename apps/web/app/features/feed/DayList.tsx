@@ -11,12 +11,13 @@ import { DayHeader, TimelineSlot } from "./Timeline";
 import { FeedItem } from "./FeedItem";
 import { useT } from "../../lib/i18n";
 
-export function DayList({ items, rows, todayCount = null, headerAside, tagTopics, currentTopicSlug, fields }: {
+export function DayList({ items, rows, todayCount = null, headerAside, phoneShare, tagTopics, currentTopicSlug, fields }: {
   items: FeedItemSummary[];
   /** Each item's row, as home folds it (topic pages): placed by the row's time, with its counts and developments. */
   rows?: TopicPageRow[];
   todayCount?: number | null;
   headerAside?: React.ReactNode;
+  phoneShare?: React.ReactNode;
   tagTopics?: Record<string, string>;
   currentTopicSlug?: string;
   fields?: string[];
@@ -32,7 +33,7 @@ export function DayList({ items, rows, todayCount = null, headerAside, tagTopics
       {days.map(({ day, entries: list }, i) => (
         // Relevance can split a day into several runs. Keep the key stable when a new report tops the day.
         <section key={`${day}:${i}`} aria-label={day}>
-          <DayHeader day={day} today={today} count={day === today ? todayCount : null} aside={i === 0 ? headerAside : undefined} />
+          <DayHeader day={day} today={today} count={day === today ? todayCount : null} aside={i === 0 ? headerAside : undefined} phoneShare={i === 0 ? phoneShare : undefined} />
           <ol className="lg:pt-1">
             {list.map(({ it, row, at }) => (
               <TimelineSlot key={it.id} at={at}>

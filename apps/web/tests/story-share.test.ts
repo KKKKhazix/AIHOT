@@ -42,7 +42,7 @@ before(async () => {
 });
 after(async () => { await browser?.close(); await web?.stop(); });
 
-test("desktop copies the story title and link, then loads and saves the poster only on request", async (t) => {
+test("desktop copies the clean story link, then loads and saves the poster only on request", async (t) => {
   const page = await browser.newPage({ viewport: { width: 1366, height: 900 } });
   t.after(() => page.close());
   await page.addInitScript(() => {
@@ -51,12 +51,14 @@ test("desktop copies the story title and link, then loads and saves the poster o
   const requests: string[] = [];
   page.on("request", (req) => { if (req.url().includes("/posters/")) requests.push(req.url()); });
   await visit(page, web.origin + path + "?ref=hot#event-reports");
-  await page.getByRole("button", { name: "分享", exact: true }).click();
+  const trigger = page.getByRole("button", { name: "分享", exact: true });
+  await trigger.click();
+  await page.getByRole("menuitem", { name: "复制链接" }).click();
   await expect(page.getByRole("status")).toHaveText("链接已复制");
-  assert.equal(await page.evaluate(() => document.body.dataset.copied), `${story.title}\n${web.origin}${path}`);
+  assert.equal(await page.evaluate(() => document.body.dataset.copied), `${web.origin}${path}`);
   assert.deepEqual(requests, []);
-  const trigger = page.getByRole("button", { name: "生成分享海报" });
   await trigger.press("Enter");
+  await page.getByRole("menuitem", { name: "生成分享海报" }).press("Enter");
   const dialog = page.getByRole("dialog", { name: "分享海报" });
   const save = dialog.getByRole("link", { name: "保存图片" });
   await expect(save).toHaveAttribute("href", `/og${image}`);
@@ -65,6 +67,7 @@ test("desktop copies the story title and link, then loads and saves the poster o
   await save.click();
   assert.deepEqual(await readFile(await (await download).path()), png);
   await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
   await expect(trigger).toBeFocused();
 });
 
@@ -80,8 +83,11 @@ test("phone shares the English story and its image through the system sheet", { 
     });
   });
   await visit(page, web.origin + "/en" + path);
-  await page.getByRole("button", { name: "Share", exact: true }).tap();
+  const trigger = page.getByRole("button", { name: "Share", exact: true });
+  await trigger.tap();
+  await page.getByRole("button", { name: "Share link", exact: true }).tap();
   await expect(page.locator("body")).toHaveAttribute("data-share", JSON.stringify({ title: "Story title", url: web.origin + "/en" + path }));
+  await trigger.tap();
   await page.getByRole("button", { name: "Share as image" }).tap();
   const dialog = page.getByRole("dialog", { name: "Share as image" });
   await expect(dialog.getByRole("img")).toHaveAttribute("src", `/og/en${image}`);
@@ -106,4 +112,57 @@ test("hot links keep the clicked ranking across a mismatched story cache without
       await expect(stat).toContainText("10:15");
     }
   }
+});
+
+test("dismissing system share is silent, other failures fall back to the clean link", async t => {
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  t.after(() => page.close());
+  await page.addInitScript(() => {
+    Object.defineProperties(navigator, {
+      clipboard: { value: { writeText: async (text: string) => { document.body.dataset.copied = text; } } },
+      share: { value: async () => { throw new DOMException("Canceled", document.body.dataset.error || "AbortError"); } },
+    });
+  });
+  await visit(page, web.origin + path + "?ref=hot");
+  const press = async () => {
+    const trigger = page.getByRole("button", { name: "分享", exact: true });
+    await expect(trigger).toHaveAttribute("aria-haspopup", "dialog");
+    await trigger.tap();
+    await page.getByRole("button", { name: "分享链接", exact: true }).tap();
+    await expect(page.getByRole("dialog", { name: "分享", exact: true })).toHaveCount(0);
+  };
+  await press();
+  await expect(page.getByRole("status")).toHaveCount(0);
+  assert.equal(await page.locator("body").getAttribute("data-copied"), null);
+  await page.evaluate(() => { document.body.dataset.error = "NotAllowedError"; });
+  await press();
+  await expect(page.locator("body")).toHaveAttribute("data-copied", web.origin + path);
+});
+
+test("WeChat offers long-press sharing instead of a broken image download", async t => {
+  const page = await browser.newPage({ viewport: { width: 375, height: 812 }, isMobile: true, hasTouch: true, userAgent: "Mobile MicroMessenger/8.0" });
+  t.after(() => page.close());
+  await visit(page, web.origin + path);
+  await page.getByRole("button", { name: "分享", exact: true }).tap();
+  await page.getByRole("button", { name: "生成分享海报" }).tap();
+  const preview = page.getByRole("dialog", { name: "分享海报" });
+  await expect(preview.getByRole("img")).toHaveAttribute("src", "/og" + image);
+  await expect(preview).toContainText("长按图片保存或分享");
+  await expect(preview.locator("[download]")).toHaveCount(0);
+});
+
+test("a browser blocking both clipboard methods still offers a selectable link", async t => {
+  const page = await browser.newPage({ viewport: { width: 1366, height: 900 } });
+  t.after(() => page.close());
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "clipboard", { value: undefined });
+    document.execCommand = () => false;
+  });
+  await visit(page, web.origin + path + "?ref=hot");
+  await page.getByRole("button", { name: "分享", exact: true }).click();
+  await page.getByRole("menuitem", { name: "复制链接" }).click();
+  const input = page.getByRole("dialog", { name: "复制链接" }).getByRole("textbox");
+  await expect(input).toHaveValue(web.origin + path);
+  await input.click();
+  assert.equal(await input.evaluate(el => (el as HTMLInputElement).selectionEnd), (web.origin + path).length);
 });

@@ -2,7 +2,7 @@ import { REPORTS, SEO_TITLES, SITE } from "@aihot/site";
 import { ENGLISH, needsEnglish } from "@aihot/contracts/english";
 import { TOPIC_GROUP_EN } from "@aihot/industry/english";
 import { topicDefinition, topicName } from "@aihot/contracts/taxonomy";
-import { data, redirect, useLoaderData, useNavigation } from "react-router";
+import { data, redirect, useLoaderData, useLocation, useNavigation } from "react-router";
 import type { Route } from "./+types/topic";
 import type { TopicPage } from "@aihot/contracts/site";
 import { cachedPage, loadOr404, pagePathname } from "../lib/api.server";
@@ -15,6 +15,7 @@ import { badge, onShortTimeline, typeLabel } from "../features/topics/identity";
 import { DayList, Pagination } from "../features/feed/DayList";
 import { BrandMark } from "../components/BrandMark";
 import { EmptyState } from "../components/ui/Page";
+import { ShareButton } from "../components/ui/ShareButton";
 import { beijingDate } from "@aihot/contracts/time";
 import { monthDay, monthDayTime } from "../lib/format";
 import { BackLink } from "../components/shell/BackLink";
@@ -141,6 +142,18 @@ export default function TopicRoute() {
   const selectedEn = ENGLISH?.reports.metricUnits.selectedCount;
   const parts = partsOf(data);
   const href = (p: number) => (p <= 1 ? `/topics/${topic.slug}${topic.history ? "#archive" : ""}` : `/topics/${topic.slug}/page/${p}`);
+  // Only published views travel with a link. Search text and the reader's other filters stay local.
+  const { hash } = useLocation();
+  const view = data.history && ["#latest", "#activity", "#archive"].includes(hash) ? hash : "";
+  const path = page > 1 ? href(page) : `/topics/${topic.slug}${view}`;
+  const timeline = data.history && view !== "#archive";
+  const share = {
+    title: view === "#activity" ? t(`${name} 相关动态`, `${name} updates`)
+      : timeline ? t(`${name} 发展历程`, `${name} timeline`) : t(`${name} 精选`, `${name} top picks`),
+    path,
+    posterHint: timeline ? t("主题发展历程", "Topic timeline") : undefined,
+    poster: timeline || items.length ? async () => (await import("../features/topics/poster")).topicPoster(data, locale, name, path) : undefined,
+  };
   const first = (page - 1) * pageSize + 1;
   const last = first + items.length - 1;
   // Another page of this topic on its way: the list it replaces dims, if the wait is long enough to notice.
@@ -171,8 +184,11 @@ export default function TopicRoute() {
   );
   return (
     <div className="pb-6">
-      <PhoneBar back={{ to: UP.to, label: UP.back }} title={name} />
-      <BackLink to={UP.to} label={t(`返回${t(UP.back)}`, `Back to ${t(UP.name)}`)} showPrevious={false} />
+      <PhoneBar back={{ to: UP.to, label: UP.back }} title={name} actions={<ShareButton {...share} iconOnly />} />
+      <div className="hidden items-center justify-between lg:flex">
+        <BackLink to={UP.to} label={t(`返回${t(UP.back)}`, `Back to ${t(UP.name)}`)} showPrevious={false} />
+        <ShareButton {...share} />
+      </div>
       {page > 1 && topic.history ? (
         <>
           <header className="pb-4 pt-3 lg:pt-1">

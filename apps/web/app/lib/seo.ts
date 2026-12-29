@@ -148,6 +148,7 @@ export function pageMeta(input: PageMetaInput): MetaDescriptor[] {
     { property: "og:description", content: description },
     { property: "og:url", content: url },
     { property: "og:image", content: image },
+    { property: "og:image:alt", content: input.title ?? home },
     { property: "og:image:width", content: "1200" },
     { property: "og:image:height", content: "630" },
     { property: "og:locale", content: input.locale === "en" ? "en_US" : SITE.locale.replace("-", "_") },
@@ -155,6 +156,7 @@ export function pageMeta(input: PageMetaInput): MetaDescriptor[] {
     { name: "twitter:title", content: input.title ?? home },
     { name: "twitter:description", content: description },
     { name: "twitter:image", content: image },
+    { name: "twitter:image:alt", content: input.title ?? home },
   ];
   const markdownHref = input.locale === "en" ? input.markdownEn : input.markdown;
   if (markdownHref) tags.push({ tagName: "link", rel: "alternate", type: "text/markdown", href: `${base}${markdownHref}` });

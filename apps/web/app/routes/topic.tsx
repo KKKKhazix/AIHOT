@@ -126,7 +126,7 @@ export function meta({ loaderData, location }: Route.MetaArgs) {
             name: data.history ? name : t(`${topic.name} 最新动态`, `${name}: Latest News`),
             description: text,
             dateModified: topic.latest?.at ?? null,
-            lists: data.history ? [{ name: t("发展历程", "Timeline"), entries: data.history.events.filter(onShortTimeline).map(e => ({ title: e.title, href: null })) }] : parts.map((p) => ({ name: t(p.name), entries: p.entries(p.data) })),
+            lists: data.history ? [{ name: t("发展历程", "Timeline"), entries: data.history.events.filter(onShortTimeline).reverse().map(e => ({ title: e.title, href: null })) }] : parts.map((p) => ({ name: t(p.name), entries: p.entries(p.data) })),
           }),
           crumbs,
         ],

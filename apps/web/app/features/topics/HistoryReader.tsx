@@ -97,7 +97,7 @@ function Reading({ history, recent, slug, latest }: { history: TopicHistory; rec
   const saved = snapshot?.data;
   const [query, setQuery] = useState(saved?.query ?? "");
   const [major, setMajor] = useState(saved?.major ?? !latest);
-  const [desc, setDesc] = useState(saved?.desc ?? (recent || latest));
+  const [desc, setDesc] = useState(saved?.desc ?? true);
   const [year, setYear] = useState(saved?.year ?? "");
   const [dates, setDates] = useState(saved?.dates ?? false);
   const [from, setFrom] = useState(saved?.from ?? "");
@@ -149,7 +149,10 @@ function Reading({ history, recent, slug, latest }: { history: TopicHistory; rec
   const stages = [...new Set(events.map(e => e.stage))];
   const filtered = events.filter((e, i) => (narrowed || !major || onShortTimeline(e, i, events)) && matches(e.date, [e.stage, e.title, e.change, e.source, e.date, ...e.links.map(r => r.title)]));
   // History already has a canonical order, including changes on the same day.
-  if (desc) filtered.reverse();
+  if (desc) {
+    filtered.reverse();
+    years.reverse();
+  }
   const chapters = [...new Set(filtered.map(e => e.stage))];
   const news = (activity?.events ?? []).flatMap(event => {
     if (kind && event.kind !== kind) return [];
@@ -160,7 +163,7 @@ function Reading({ history, recent, slug, latest }: { history: TopicHistory; rec
     const lead = event.more.find(hit);
     return lead ? [{ ...lead, kind: event.kind, more: [event, ...event.more.filter(r => r !== lead)] }] : [];
   }).sort((a, b) => compare(a, b, desc));
-  const withRelease = major && !narrowed && events.at(-1)?.automatic;
+  const withLatest = major && !narrowed && !events.at(-1)?.major;
   const count = recent ? news.length : filtered.length;
   function clearDates() { setFrom(""); setUntil(""); setYear(""); setDates(false); }
   function reset() { clearDates(); setQuery(""); setKind(""); setLimit(UPDATES_PER_PAGE); }
@@ -181,16 +184,19 @@ function Reading({ history, recent, slug, latest }: { history: TopicHistory; rec
           </select>
         ) : !narrowed && (
           <button type="button" onClick={() => setMajor(!major)} className={`${chip} h-10 ${major ? active : ""}`}>
-            {major ? t("展开全部历程", "Full timeline") : t("只看关键变化", "Highlights only")}
+            {major ? t("展开全部历程", "Full timeline") : t("收起历程", "Show less")}
           </button>
         )}
         <button type="button" aria-expanded={dates} className={`${chip} h-10 gap-1.5 ${dates ? active : ""}`}
           onClick={() => { if (dates) clearDates(); else { setYear(""); setDates(true); } }}>
           <IconCalendar size={15} className="hidden sm:block" />{t("日期范围", "Dates")}
         </button>
-        <button type="button" className={`${chip} ml-auto h-10`} onClick={() => setDesc(!desc)}>
-          {desc ? t("最新在前", "Newest first") : t("最早在前", "Oldest first")}
-        </button>
+        <select className={`${dateInput} ml-auto cursor-pointer hover:border-accent`} value={desc ? "desc" : "asc"}
+          aria-label={recent ? t("动态排序", "Sort updates") : t("历程排序", "Sort timeline")}
+          onChange={e => setDesc(e.target.value === "desc")}>
+          <option value="desc">{t("最新在前", "Newest first")}</option>
+          <option value="asc">{t("最早在前", "Oldest first")}</option>
+        </select>
       </div>
       {dates && <div className="mt-3 flex flex-wrap gap-2 text-ui-label text-ink-3">
         <label className="flex items-center gap-1">{t("从", "From")}<input type="date" value={from} min={activity?.since} max={activity?.through} className={dateInput} onChange={e => setFrom(e.target.value)} /></label>
@@ -199,7 +205,7 @@ function Reading({ history, recent, slug, latest }: { history: TopicHistory; rec
       <div className="my-4 flex flex-wrap items-center justify-between gap-x-3 gap-y-2 text-ui-label text-ink-3">
         <span role="status" className="num">
           {recent ? activity && t(`近 30 天 · ${count} 条动态`, `Last 30 days · ${count} updates`)
-            : withRelease ? t(`${count - 1} 个关键变化和最新进展`, `${count - 1} highlights and the latest release`)
+            : withLatest ? t(`${count - 1} 个关键变化和最新进展`, `${count - 1} ${count === 2 ? "highlight" : "highlights"} and the latest update`)
             : major && !narrowed ? t(`${count} 个关键变化`, `${count} highlights`) : t(`${count} 个节点`, `${count} milestones`)}
           {recent && count > UPDATES_PER_PAGE && <span className="sr-only">{t(`，已显示 ${Math.min(count, limit)} 条`, `, showing ${Math.min(count, limit)}`)}</span>}
           {narrowed && <button type="button" className="ml-3 text-accent hover:underline" onClick={reset}>{t("清除筛选", "Clear filters")}</button>}

@@ -1,9 +1,10 @@
 import { useState, type ReactNode } from "react";
-import type { ReportKind } from "@aihot/contracts/reports";
+import type { ReportDetail, ReportKind } from "@aihot/contracts/reports";
 import { BarButton, PhoneBar, type BackTarget } from "../../components/shell/PhoneBar";
 import { OutlineSheet, type OutlineEntry } from "../../components/ui/OutlineSheet";
 import { IconList } from "../../components/icons";
 import { KindSwitch, ReportArchive, ReportPhoneNav } from "./ReportNav";
+import { ReportShare } from "./ReportShare";
 import type { ArchiveGroup } from "./format";
 import { useT } from "../../lib/i18n";
 
@@ -14,36 +15,41 @@ import { useT } from "../../lib/i18n";
  * leading back instead. The paper is centred beside the archive, on a faintly toned paper in the light
  * theme, up to 1160px.
  */
-export function ReportLayout({ kind, groups, current, today, outline = [], back, title, children }: {
+export function ReportLayout({ kind, groups, report, today, outline = [], back, title, phoneActions, children }: {
   kind: ReportKind;
   groups: ArchiveGroup[];
-  current: string | null;
+  report: ReportDetail | null;
   today: string;
   /** The issue's pages (reportOutline). */
   outline?: OutlineEntry[];
   /** Below the reports: where the phone bar leads back, and the page's name. */
   back?: BackTarget;
   title?: string;
+  phoneActions?: ReactNode;
   children: ReactNode;
 }) {
   const t = useT();
+  const current = report?.key ?? null;
   const [outlineOpen, setOutlineOpen] = useState(false);
   return (
     <div className="report-shell lg:-mx-5 lg:-mb-[72px] lg:-mt-6 lg:flex lg:min-h-dvh wide:-mx-7">
       <ReportArchive kind={kind} groups={groups} current={current} />
       <div className="min-w-0 flex-1 pb-6 lg:flex lg:flex-col lg:items-center lg:px-10 lg:pb-16 lg:pt-9">
         {back ? (
-          <PhoneBar back={back} title={title} />
+          <PhoneBar back={back} title={title} actions={phoneActions} />
         ) : (
           <>
             <PhoneBar
               center={<KindSwitch kind={kind} phone />}
               actions={
-                outline.length > 0 && (
-                  <BarButton label={t("本期目录", "In this issue")} onClick={() => setOutlineOpen(true)}>
-                    <IconList size={21} />
-                  </BarButton>
-                )
+                <>
+                  {outline.length > 0 && (
+                    <BarButton label={t("本期目录", "In this issue")} onClick={() => setOutlineOpen(true)}>
+                      <IconList size={21} />
+                    </BarButton>
+                  )}
+                  {report && <ReportShare report={report} iconOnly />}
+                </>
               }
             />
             <div className="hidden w-full max-w-[1160px] items-center justify-between gap-4 lg:flex side:hidden">

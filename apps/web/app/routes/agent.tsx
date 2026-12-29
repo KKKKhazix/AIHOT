@@ -11,6 +11,7 @@ import { pageReuse } from "../lib/page-reuse";
 import { breadcrumbLd, listPath, pageMeta, siteUrl } from "../lib/seo";
 import { IconArrowUpRight, IconCode, IconPlug, IconRss } from "../components/icons";
 import { Kicker } from "../components/ui/Kicker";
+import { ShareButton } from "../components/ui/ShareButton";
 import { AsideCard, MoreLink, ReadingLayout } from "../components/ui/Page";
 import { AGENT_PARTS, GUIDE_CLIENTS, TAG } from "../features/agent/module-parts";
 import { ApiPanel, FEEDS, McpPanel, mcpToolCount, RssPanel } from "../features/agent/panels";
@@ -221,6 +222,7 @@ export default function AgentPage() {
   const here = (to: string) => localizePath(to, locale);
   const track = TRACKS.find((w) => w.key === tab);
 
+  const share = { title: tabMeta(tab, track, locale).title, path: hrefOf(tab) };
   const chip = "inline-flex h-7 items-center gap-1.5 rounded-full border border-line bg-surface px-2.5 text-ui-caption text-ink-3";
   const aside = (
     <>
@@ -272,10 +274,13 @@ export default function AgentPage() {
 
   return (
     <>
-    <PhoneBar back={{ to: "/more", label: L("我的", "Me") }} title={t("Agent 接入", "For Agents")} />
+    <PhoneBar back={{ to: "/more", label: L("我的", "Me") }} title={t("Agent 接入", "For Agents")} actions={<ShareButton {...share} iconOnly />} />
     <ReadingLayout aside={aside}>
       <header className="lg:pt-5">
-        <Kicker>{t("AGENT 接入", "For Agents")}</Kicker>
+        <div className="flex items-center justify-between">
+          <Kicker>{t("AGENT 接入", "For Agents")}</Kicker>
+          <ShareButton {...share} className="hidden lg:block" />
+        </div>
         <h1 data-page-title="" className="mt-4 text-ui-title-4 font-semibold leading-[1.3] text-ink sm:text-ui-title-6">{t(`把 ${SITE.name} 接进你的 Agent`, `Plug ${SITE.name} into your agent`)}</h1>
         <p className="mt-3 max-w-[40em] text-ui-body leading-[1.8] text-ink-3">{t(`${TRACKS.map((w) => w.short).join("、")} ${WAYS.zh}种方式读的是同一份数据：精选、热点、日报、周报和月报，按你用的工具选一种就行。全部匿名只读，不用注册，也不用 API Key。`, `${namesEn(TRACKS.map((w) => w.short))}: ${WAYS.en} ways to read the same data, from top picks and trending stories to the daily, weekly and monthly reports. Pick whichever suits the tools you use. All anonymous and read-only: no sign-up, no API key.`)}</p>
         <div className="mt-4 flex flex-wrap items-center gap-2">

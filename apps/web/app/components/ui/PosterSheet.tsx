@@ -1,5 +1,5 @@
-// Share poster: the server-rendered poster (with a QR code to the page), to save or hand to the
-// system share sheet. Loaded on demand on articles and stories; a bottom sheet on phones, centred above.
+// Articles and stories have stable server PNGs. Boards and reports capture the public snapshot
+// in the reader's tab, so later updates cannot change what is shared.
 import { useEffect, useState } from "react";
 import { SITE } from "@aihot/site";
 import { Sheet } from "./Sheet";
@@ -7,41 +7,60 @@ import { IconDownload, IconShare } from "../icons";
 import { useT } from "../../lib/i18n";
 import { inWeChat } from "../../lib/share";
 
-export default function PosterSheet({ src, id, title, open, onClose }: { src: string; id: string; title: string; open: boolean; onClose: () => void }) {
+export default function PosterSheet({ source, id, title, open, onClose }: {
+  source: string | (() => Promise<Blob>);
+  id: string;
+  title: string;
+  open: boolean;
+  onClose: () => void;
+}) {
   const t = useT();
+  const [image, setImage] = useState<{ src: string; blob?: Blob } | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [failed, setFailed] = useState(false);
+  const [shareFailed, setShareFailed] = useState(false);
   const [canShareFile, setCanShareFile] = useState(false);
-  // A poster that failed is tried again each time the sheet opens (the image element is mounted anew).
-  const [wasOpen, setWasOpen] = useState(open);
-  if (open !== wasOpen) {
-    setWasOpen(open);
-    if (open && failed) setFailed(false);
-  }
-  // Saving and sharing wait for the poster: before it shows they would hand over a broken file.
-  const ready = loaded && !failed;
-  // WeChat cannot save downloads; there the image is long-pressed.
+  const ready = loaded && !failed && !!image;
   const wechat = inWeChat();
+  const filename = `${SITE.mcpPrefix}-${id}.png`;
 
   useEffect(() => {
     if (!open) return;
-    // Opened again after a poster that failed, it tries again.
+    let disposed = false;
+    let url: string | undefined;
+    setLoaded(false);
     setFailed(false);
+    setShareFailed(false);
     try {
-      setCanShareFile(!!navigator.canShare?.({ files: [new File([], "p.png", { type: "image/png" })] }));
+      setCanShareFile(!!navigator.share && !!navigator.canShare?.({ files: [new File([], filename, { type: "image/png" })] }));
     } catch {
       setCanShareFile(false);
     }
-  }, [open]);
+    if (typeof source === "string") setImage({ src: source });
+    else source().then(blob => {
+      if (disposed) return;
+      url = URL.createObjectURL(blob);
+      setImage({ src: url, blob });
+    }).catch(() => { if (!disposed) setFailed(true); });
+    return () => {
+      disposed = true;
+      if (url) URL.revokeObjectURL(url);
+      setImage(null);
+    };
+  }, [open, source, filename]);
 
   async function share() {
+    if (!image) return;
     try {
-      const response = await fetch(src);
-      if (!response.ok) return;
-      const blob = await response.blob();
-      await navigator.share({ files: [new File([blob], `${SITE.mcpPrefix}-${id}.png`, { type: "image/png" })], title });
-    } catch {
-      // cancelled or unsupported: saving stays available
+      let blob = image.blob;
+      if (!blob) {
+        const response = await fetch(image.src);
+        if (!response.ok) throw new Error(String(response.status));
+        blob = await response.blob();
+      }
+      await navigator.share({ files: [new File([blob], filename, { type: "image/png" })], title });
+    } catch (e) {
+      if (!(e instanceof DOMException && e.name === "AbortError")) setShareFailed(true);
     }
   }
 
@@ -52,9 +71,9 @@ export default function PosterSheet({ src, id, title, open, onClose }: { src: st
           {!loaded && !failed && <div className="skeleton absolute inset-0 rounded-none" />}
           {failed ? (
             <p className="absolute inset-0 grid place-items-center px-6 text-center text-ui-label text-ink-3">{t("海报生成失败，请稍后再试。", "Couldn't create the image. Please try again later.")}</p>
-          ) : (
+          ) : image && (
             <img
-              src={src}
+              src={image.src}
               alt={t(`${title} · 分享海报`, `${title} · share image`)}
               className={`size-full object-contain transition-[opacity,scale] duration-(--dur-move) ${loaded ? "scale-100 opacity-100" : "scale-[0.985] opacity-0"}`}
               onLoad={() => setLoaded(true)}
@@ -62,15 +81,15 @@ export default function PosterSheet({ src, id, title, open, onClose }: { src: st
             />
           )}
         </div>
-        <p className="mt-3 text-ui-caption-lg text-ink-3">
-          {wechat ? t("长按图片保存或分享", "Long-press the image to save or share it.") : t("长按或右键图片可复制", "Long-press or right-click the image to copy it.")}
-        </p>
+        {!failed && <p className="mt-3 text-ui-caption-lg text-ink-3">
+          {shareFailed ? t("无法直接分享，请先保存图片", "Save the image to share it.") : wechat ? t("长按图片保存或分享", "Long-press the image to save or share it.") : t("长按或右键图片可复制", "Long-press or right-click the image to copy it.")}
+        </p>}
         {(!wechat || canShareFile) && (
           <div className="mt-3 flex w-full max-w-[360px] gap-2">
             {!wechat && (
               <a
-                href={ready ? src : undefined}
-                download={`${SITE.mcpPrefix}-${id}.png`}
+                href={ready ? image.src : undefined}
+                download={filename}
                 aria-disabled={ready ? undefined : true}
                 className="press inline-flex h-11 flex-1 items-center justify-center gap-1.5 rounded-full bg-accent text-ui-body-sm font-medium text-accent-contrast hover:bg-accent-ink aria-disabled:pointer-events-none aria-disabled:opacity-40 lg:h-10 touch:h-11 sm:text-ui-label-lg"
               >

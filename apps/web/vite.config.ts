@@ -96,8 +96,10 @@ export default defineConfig({
         // components travel together instead of one file each.
         codeSplitting: {
           groups: [
+            // Neither the canvas renderer nor the QR encoder belongs on the initial reading path.
+            { name: "poster-canvas", test: /[\\/]lib[\\/]poster\.ts$|node_modules[\\/]uqr[\\/]/, priority: 5 },
             { name: "framework", test: /node_modules[\\/](?:react|react-dom|scheduler|react-router|@react-router|cookie|set-cookie-parser|turbo-stream)[\\/]/, priority: 30 },
-            { name: "shared", test: /apps[\\/]web[\\/]app[\\/](?:(?!features[\\/]|routes[\\/])|features[\\/]search[\\/])|[\\/](?:industry|site)[\\/]/, minShareCount: 2, priority: 10 },
+            { name: "shared", test: /apps[\\/]web[\\/]app[\\/](?:(?!features[\\/]|routes[\\/]|lib[\\/]poster\.ts)|features[\\/]search[\\/])|[\\/](?:industry|site)[\\/]/, minShareCount: 2, priority: 10 },
             { name: "feed", test: /apps[\\/]web[\\/]app[\\/]features[\\/](?:feed[\\/]|hot[\\/]|item[\\/]preview\.)|packages[\\/]contracts[\\/]src[\\/]mentions\.ts$/, minShareCount: 2, priority: 10 },
           ],
         },

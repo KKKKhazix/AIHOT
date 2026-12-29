@@ -27,10 +27,10 @@ test("article actions support keyboard navigation and return focus on Escape", a
   const page = await chrome.newPage({ viewport: { width: 1366, height: 900 } });
   t.after(() => page.close());
   await visit(page, web.origin + path);
-  const trigger = page.getByRole("button", { name: "更多操作", exact: true }).filter({ visible: true });
+  const trigger = page.getByRole("button", { name: "分享", exact: true }).filter({ visible: true });
   // With a mouse there is no 分享链接: sharing would only copy the link, which 复制链接 does.
-  const first = page.getByRole("menuitem", { name: "生成分享海报", exact: true });
-  const second = page.getByRole("menuitem", { name: "复制链接", exact: true });
+  const first = page.getByRole("menuitem", { name: "复制链接", exact: true });
+  const second = page.getByRole("menuitem", { name: "生成分享海报", exact: true });
   const last = page.getByRole("menuitem", { name: "导出 Markdown", exact: true });
   await trigger.press("Enter");
   await expect(first).toBeFocused();
@@ -71,7 +71,8 @@ test("article actions support keyboard navigation and return focus on Escape", a
   assert.equal(await readFile((await (await download).path())!, "utf8"), markdown);
   await expect(trigger).toBeFocused();
   await trigger.press("Enter");
-  await first.press("Enter");
+  await first.press("ArrowDown");
+  await second.press("Enter");
   const poster = page.getByRole("dialog", { name: "分享海报", exact: true });
   await expect(poster).toBeVisible();
   await poster.getByRole("button", { name: "关闭", exact: true }).click();
@@ -85,9 +86,9 @@ test("in Safari, pressing the trigger of an open menu closes it", async (t) => {
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 1366, height: 900 } });
   await visit(page, web.origin + path);
-  const trigger = page.getByRole("button", { name: "更多操作", exact: true }).filter({ visible: true });
+  const trigger = page.getByRole("button", { name: "分享", exact: true }).filter({ visible: true });
   await trigger.click();
-  await expect(page.getByRole("menuitem", { name: "生成分享海报", exact: true })).toBeFocused();
+  await expect(page.getByRole("menuitem", { name: "复制链接", exact: true })).toBeFocused();
   await trigger.click();
   await expect(page.getByRole("menu")).toHaveCount(0);
 });
@@ -109,7 +110,7 @@ test("in WeChat, 复制 Markdown copies the article without the async clipboard"
   });
   const page = await context.newPage();
   await visit(page, web.origin + path);
-  await page.getByRole("button", { name: "更多操作" }).filter({ visible: true }).click();
+  await page.getByRole("button", { name: "分享" }).filter({ visible: true }).click();
   await page.getByRole("menuitem", { name: "复制 Markdown" }).click();
   await expect(page.getByRole("status")).toHaveText("Markdown 已复制");
   assert.equal(await page.evaluate(() => (window as { copied?: string }).copied), markdown);

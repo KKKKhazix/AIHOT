@@ -7,6 +7,7 @@ import { cachedPage, loadOr404, pagePathname } from "../lib/api.server";
 import { pageReuse } from "../lib/page-reuse";
 import { filterKeep, filterParams, hasFeedFilters, itemListLd, listPath, pageMeta, readFilters, siteLd } from "../lib/seo";
 import { hotInNav } from "../components/shell/nav";
+import { ShareButton } from "../components/ui/ShareButton";
 import type { Screen } from "../components/shell/screens";
 import { Timeline } from "../features/feed/Timeline";
 import { HotTopics } from "../features/feed/HotTopics";
@@ -54,16 +55,18 @@ export default function Home() {
   const t = useT();
   const locale = useLocale();
   const shownTag = filters.tag ? displayTagIn(filters.tag, locale) : null;
+  const share = { title: t(`${SITE.name} 精选`, `${SITE.name} Top Picks`), path: listPath("/", filterParams(filters)) };
   return (
     <div className="pb-6">
       {/* Phones: the bar (精选 | 全部, filter, search), the filter in use, today's hot topics, the feed. */}
       <FeedBar base="/" category={filters.category} channel={filters.channel} />
       <ActiveFilters base="/" category={filters.category} channel={filters.channel} tag={filters.tag} />
       <div className="lg:flex lg:items-center lg:gap-1.5">
-        <h1 className="sr-only lg:not-sr-only lg:text-ui-heading-lg lg:font-semibold lg:leading-[1.3] lg:text-ink">
+        <h1 className="sr-only lg:not-sr-only lg:min-w-0 lg:wrap-anywhere lg:text-ui-heading-lg lg:font-semibold lg:leading-[1.3] lg:text-ink">
           {shownTag ? `#${shownTag}` : t("精选", "Top Picks")}
         </h1>
         {filters.tag && <TagClear base="/" tag={filters.tag} />}
+        <ShareButton {...share} className="ml-auto hidden shrink-0 lg:block" />
       </div>
       <div className="mb-5 mt-4 hidden items-center justify-between gap-4 lg:flex">
         <CategoryTabs base="/" category={filters.category} channel={filters.channel} layoutId="home-cat-desk" className="min-w-0" />
@@ -72,7 +75,7 @@ export default function Home() {
 
       {data.hot && hotInNav && <HotTopics entries={data.hot} />}
 
-      <Timeline initial={data} filters={data.filters} />
+      <Timeline initial={data} filters={data.filters} phoneShare={<ShareButton {...share} iconOnly className="mr-auto lg:hidden" />} />
     </div>
   );
 }

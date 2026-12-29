@@ -68,7 +68,7 @@ export default function ReportDetailPage() {
   const { report, index, today, title } = useLoaderData<typeof loader>();
   const locale = useLocale();
   return (
-    <ReportLayout kind={report.kind} groups={archiveGroups(report.kind, index, locale)} current={report.key} today={today} outline={reportOutline(report, locale)}>
+    <ReportLayout kind={report.kind} groups={archiveGroups(report.kind, index, locale)} report={report} today={today} outline={reportOutline(report, locale)}>
       <ReportPaper report={report} index={index} issueTitle={title} />
     </ReportLayout>
   );

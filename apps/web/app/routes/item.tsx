@@ -1,5 +1,5 @@
 import { TopicLinks } from "../components/ui/TopicLinks";
-import { Suspense, useEffect, useMemo, useState, type ReactNode } from "react";
+import { Suspense, useEffect, useMemo, useState } from "react";
 import { Await, useLoaderData, type ClientLoaderFunctionArgs } from "react-router";
 import type { Route } from "./+types/item";
 import { REPORT_NAMES, reportDateLabel } from "@aihot/contracts/reports";
@@ -11,19 +11,14 @@ import { ENGLISH } from "@aihot/contracts/english";
 import { linkMentions } from "@aihot/contracts/mentions";
 import { loadItemPage } from "../features/item/page.server";
 import { pageReuse } from "../lib/page-reuse";
-import { articleLd, breadcrumbLd, pageMeta, siteUrl, titled } from "../lib/seo";
+import { articleLd, breadcrumbLd, pageMeta, titled } from "../lib/seo";
 import { useHydrated } from "../lib/hydration";
 import { fullDateTime, timeAgo } from "../lib/format";
 import { markRead } from "../lib/local-state";
-import { copyText } from "../lib/clipboard";
-import { usePoster } from "../components/ui/usePoster";
-import { inWeChat, shareOrCopy, sharesBySheet } from "../lib/share";
 import { SameEventBadge, SelectedBadge } from "../components/ui/Badge";
 import { ScoreLabel, shownScore } from "../components/ui/Score";
 import { PillTabs } from "../components/ui/Tabs";
-import { Toast, useToast } from "../components/ui/Toast";
 import { ArticleLayout, RailSection, useContainedScroll } from "../components/ui/Page";
-import { Menu, MenuItem } from "../components/ui/Menu";
 import { StarButton } from "../features/feed/parts";
 import { GroupButton, GroupSources } from "../features/feed/ReadingGroup";
 import { StoryFollowups } from "../features/item/StoryFollowups";
@@ -32,17 +27,18 @@ import { QuotedPost } from "../features/item/QuotedPost";
 import { ArticleBody } from "../features/item/ArticleBody";
 import { resolveArticleBody } from "../features/item/ssr-body";
 import { MentionText } from "../components/ui/MentionText";
-import { ActionsSheet, ReaderToolbar, type ActionRow } from "../features/item/ReaderTools";
+import { ShareButton } from "../components/ui/ShareButton";
+import { ReaderToolbar } from "../features/item/ReaderTools";
 import { ItemGone, ItemPreview, ReadingProgress } from "../features/item/ItemChrome";
 import { OutlineSheet } from "../components/ui/OutlineSheet";
 import { jumpTo, useSwapped } from "../lib/motion";
 import { takePreview } from "../features/item/preview";
-import { IconCopy, IconDownload, IconExternal, IconImage, IconList, IconMore, IconShare } from "../components/icons";
+import { IconExternal, IconList, IconMore } from "../components/icons";
 import { BackLink } from "../components/shell/BackLink";
-import { BarButton, PhoneBar } from "../components/shell/PhoneBar";
+import { PhoneBar } from "../components/shell/PhoneBar";
 import { isPhone, type Screen } from "../components/shell/screens";
 import { Link } from "../lib/link";
-import { L, localeOf, localizePath, translator, useLocale, useT, type Locale } from "../lib/i18n";
+import { L, localeOf, ogPath, translator, useLocale, useT, type Locale } from "../lib/i18n";
 
 export const handle: Screen = { home: "featured", toolbar: true };
 export { pageHeaders as headers } from "../lib/api.server";
@@ -195,49 +191,21 @@ export default function ItemPage() {
   );
 }
 
-interface ItemActionSpec {
-  key: string;
-  label: string;
-  icon: (size: number) => ReactNode;
-  onSelect?: () => void;
-  href?: string;
-  download?: boolean;
-  /** Shown only in the desktop menu (phones already have Share on the bottom toolbar). */
-  menuOnly?: boolean;
-}
-
 /** `arrived`: shown in place of the phone's preview, its text fading in over the placeholder lines. */
 function ItemView({ item, followups, arrived = false }: Loaded & { arrived?: boolean }) {
   const t = useT();
   const locale = useLocale();
   const hasTranslation = item.hasTranslation;
   const lang = item.bodyLanguage;
-  const { openPoster, poster } = usePoster("item", item.id, item.title);
   const [outlineOpen, setOutlineOpen] = useState(false);
-  const [actionsOpen, setActionsOpen] = useState(false);
-  const [toast, setToast] = useToast();
   useEffect(() => { markRead(item.id); }, [item.id]);
   // Switched between 中文 and 原文, the new text fades in where the old one was while the bars, the toolbar and the
   // place on the page stay; arriving at the article, it is just there.
   const switched = useSwapped(lang);
-  const share = () => void shareOrCopy({ title: item.title, path: `/items/${item.id}` }, locale, setToast);
-  const copyLink = async () => {
-    try {
-      await copyText(`${siteUrl()}${localizePath(`/items/${item.id}`, locale)}`);
-      setToast(t("链接已复制", "Link copied"));
-    } catch {
-      setToast(t("复制失败", "Couldn't copy"), true);
-    }
-  };
-  const copyMarkdown = async () => {
-    try {
-      const res = await fetch(`/items/${item.id}/markdown`);
-      if (!res.ok) throw new Error(String(res.status));
-      await copyText(await res.text());
-      setToast(t("Markdown 已复制", "Markdown copied"));
-    } catch {
-      setToast(t("复制失败，请在浏览器中打开后导出", "Couldn't copy. Open this page in a browser to export it."), true);
-    }
+  const share = {
+    title: item.title, path: `/items/${item.id}`,
+    poster: ogPath(`/og/posters/${item.id}.png`, locale),
+    markdown: item.markdownAvailable ? `/items/${item.id}/markdown` : undefined,
   };
 
   const bodyHtml = resolveArticleBody(item);
@@ -278,43 +246,6 @@ function ItemView({ item, followups, arrived = false }: Loaded & { arrived?: boo
       className="-ml-1.5 inline-flex h-8 shrink-0 items-center gap-1.5 self-start rounded-full px-1.5 text-ui-label text-ink-3 transition-colors hover:text-ink touch:h-11"
     />
   );
-  // One source of truth for secondary article actions: desktop renders them in a dropdown menu, phones in a bottom sheet.
-  const itemActions: ItemActionSpec[] = [
-    ...(sharesBySheet() ? [{ key: "share", label: t("分享链接", "Share link"), icon: (s: number) => <IconShare size={s} />, onSelect: share, menuOnly: true }] : []),
-    { key: "poster", label: t("生成分享海报", "Share as image"), icon: (s) => <IconImage size={s} />, onSelect: openPoster },
-    { key: "copy", label: t("复制链接", "Copy link"), icon: (s) => <IconCopy size={s} />, onSelect: () => void copyLink() },
-    ...(item.markdownAvailable
-      ? [inWeChat()
-        ? { key: "markdown", label: t("复制 Markdown", "Copy as Markdown"), icon: (s: number) => <IconDownload size={s} />, onSelect: () => void copyMarkdown() }
-        : { key: "markdown", label: t("导出 Markdown", "Export as Markdown"), icon: (s: number) => <IconDownload size={s} />, href: `/items/${item.id}/markdown`, download: true }]
-      : []),
-  ];
-  const moreMenu = (
-    <Menu label={t("更多操作", "More actions")} trigger={<IconMore size={18} />}>
-      {(close) => (
-        <>
-          {itemActions.map((a) => (
-            <MenuItem
-              key={a.key}
-              icon={a.icon(15)}
-              href={a.href}
-              download={a.download}
-              onSelect={() => {
-                close();
-                a.onSelect?.();
-              }}
-            >
-              {a.label}
-            </MenuItem>
-          ))}
-        </>
-      )}
-    </Menu>
-  );
-  // Phones: the same actions as a sheet from the bar (分享 and 原文 are on the toolbar).
-  const phoneActions: ActionRow[] = itemActions
-    .filter((a) => !a.menuOnly)
-    .map(({ key, label, icon, onSelect, href, download }) => ({ key, label, icon: icon(20), onSelect, href, download }));
   const originalLink = (className: string) => (
     <a
       href={item.links.original}
@@ -330,7 +261,7 @@ function ItemView({ item, followups, arrived = false }: Loaded & { arrived?: boo
     <div className="flex items-center gap-1">
       {originalLink("flex-1 touch:h-11")}
       <StarButton item={item} className="size-8 touch:size-11" />
-      {moreMenu}
+      <ShareButton {...share} />
     </div>
   );
   const verdict = (item.selected || shownScore(item.score) !== null) && (
@@ -403,9 +334,7 @@ function ItemView({ item, followups, arrived = false }: Loaded & { arrived?: boo
         back={{ to: item.selected ? "/" : "/all", label: item.selected ? t("精选", "Top Picks") : t("全部", "All") }}
         title={isPost ? item.x!.authorName : item.title}
         actions={
-          <BarButton label={t("更多操作", "More actions")} onClick={() => setActionsOpen(true)}>
-            <IconMore size={22} />
-          </BarButton>
+          <ShareButton {...share} iconOnly label={t("更多操作", "More actions")} trigger={<IconMore size={22} />} />
         }
       />
 
@@ -438,7 +367,7 @@ function ItemView({ item, followups, arrived = false }: Loaded & { arrived?: boo
             )}
             {originalLink("touch:h-11")}
             <StarButton item={item} className="size-8 touch:size-11" />
-            {moreMenu}
+            <ShareButton {...share} />
           </div>
         </div>
         <article className="pb-6 pt-3 lg:pt-2 2xl:pt-1">
@@ -569,13 +498,9 @@ function ItemView({ item, followups, arrived = false }: Loaded & { arrived?: boo
         originalUrl={item.links.original}
         originalLabel={isX ? t("原推", "View on X") : t("原文", "Original")}
         onOutline={showOutline ? () => setOutlineOpen(true) : undefined}
-        onShare={share}
+        share={share}
       />
       {showOutline && <OutlineSheet open={outlineOpen} onClose={() => setOutlineOpen(false)} outline={item.outline} />}
-      <ActionsSheet open={actionsOpen} onClose={() => setActionsOpen(false)} rows={phoneActions} />
-
-      {poster}
-      <Toast text={toast} />
     </div>
   );
 }

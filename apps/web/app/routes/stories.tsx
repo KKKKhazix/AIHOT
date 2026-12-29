@@ -2,8 +2,9 @@ import { data, redirect, useLoaderData, useNavigation } from "react-router";
 import type { Route } from "./+types/stories";
 import type { StoriesArchiveResponse, StoryArchiveEntry } from "@aihot/contracts/site";
 import { shortAddresses } from "@aihot/contracts/addresses";
+import { ENGLISH } from "@aihot/contracts/english";
 import { topicName } from "@aihot/contracts/taxonomy";
-import { SITE, subjectAfter, withSubject } from "@aihot/site";
+import { CARDS, SITE, subjectAfter, withSubject } from "@aihot/site";
 import { cachedPage, loadOr404, pagePathname } from "../lib/api.server";
 import { pageReuse } from "../lib/page-reuse";
 import { breadcrumbLd, pageMeta, storiesArchiveLd, titled } from "../lib/seo";
@@ -12,6 +13,7 @@ import { Pagination } from "../features/feed/DayList";
 import { IntentLink } from "../components/ui/IntentLink";
 import { Badge } from "../components/ui/Badge";
 import { EmptyState } from "../components/ui/Page";
+import { ShareButton } from "../components/ui/ShareButton";
 import { BackLink } from "../components/shell/BackLink";
 import { PhoneBar } from "../components/shell/PhoneBar";
 import { navUp } from "../components/shell/nav";
@@ -71,6 +73,8 @@ export function meta({ loaderData, location }: Route.MetaArgs) {
     title: pageTitle,
     description,
     path,
+    // Sites without an archive card keep the default image in this language.
+    image: (locale === "en" ? ENGLISH?.cards.stories : CARDS.stories) ? "/og/pages/stories.png" : undefined,
     noindex: page > 1,
     jsonLd: page > 1
       ? crumbs
@@ -154,19 +158,24 @@ export default function StoriesArchivePage() {
   const { data: archive } = useLoaderData<typeof loader>();
   const { entries, page, pageCount, pageSize, total, latestAt } = archive;
   const href = (p: number) => (p <= 1 ? "/stories" : `/stories/page/${p}`);
+  const title = t(withSubject("事件档案"), `${SITE.subject} Stories`);
+  const share = { title: page > 1 ? t(`${title} · 第 ${page} 页`, `${title} · Page ${page}`) : title, path: href(page) };
   const first = (page - 1) * pageSize + 1;
   const last = first + entries.length - 1;
   const navigation = useNavigation();
   const paging = navigation.state === "loading" && !!navigation.location && pagePath(navigation.location.pathname).startsWith("/stories");
   return (
     <div className="pb-10">
-      <PhoneBar back={{ to: "/hot", label: t("热点", "Trending") }} title={t("事件档案", "Stories")} />
-      <BackLink to="/hot" label={t("返回热点榜", "Back to Trending")} showPrevious={false} />
+      <PhoneBar back={{ to: "/hot", label: t("热点", "Trending") }} title={t("事件档案", "Stories")} actions={<ShareButton {...share} iconOnly />} />
+      <div className="hidden items-center justify-between lg:flex">
+        <BackLink to="/hot" label={t("返回热点榜", "Back to Trending")} showPrevious={false} />
+        <ShareButton {...share} />
+      </div>
       <header className="flex flex-wrap items-end justify-between gap-x-6 gap-y-2 pb-5 pt-3 lg:pt-1">
         <div className="min-w-0 max-w-[760px]">
           <p className="text-ui-caption font-semibold tracking-[0.08em] text-accent">{t("多信源事件归档", "Multi-source event archive")}</p>
           <h1 data-page-title="" className="mt-1.5 text-ui-heading-lg font-bold leading-[1.3] tracking-[-0.01em] text-ink lg:text-ui-title-2">
-            {t(withSubject("事件档案"), `${SITE.subject} Stories`)}
+            {title}
           </h1>
           <p className="mt-1.5 text-pretty text-ui-label-lg leading-relaxed text-ink-3">
             {t(

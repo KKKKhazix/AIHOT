@@ -14,6 +14,7 @@ import { ActiveFilters, CategoryTabs, FeedBar, FilterButton, PoolFilterButton, P
 import { PillTabs } from "../components/ui/Tabs";
 import { DayList, Pagination } from "../features/feed/DayList";
 import { EmptyState } from "../components/ui/Page";
+import { ShareButton } from "../components/ui/ShareButton";
 import { IconSearch } from "../components/icons";
 import { PhoneBar } from "../components/shell/PhoneBar";
 import { isPhone, type Screen } from "../components/shell/screens";
@@ -100,6 +101,12 @@ export default function AllPage() {
   const title = f.q ? t(`搜索“${f.q}”`, `Search: “${f.q}”`) : f.tag ? (shownTag ? `#${shownTag}` : t("标签筛选", "Tag filter")) : null;
   const updated = data.freshness && beijingTime(data.freshness);
   const found = data.total >= 2000 ? t("2000+", "2,000+") : formatCount(data.total, locale);
+  // Only the applied public filters and page travel with this link. Search results stay private.
+  const share = f.q ? null : {
+    title: t(ALL_TITLE),
+    path: listPath("/all", { ...filterParams(f), tab: poolTabValue({ ...f, tab: "time" }), page: data.page > 1 ? data.page : null }),
+  };
+  const phoneShare = share && <ShareButton {...share} iconOnly className="-mr-2 flex justify-end lg:hidden" />;
   // Searches are remembered in this browser for the phone search (listed in the privacy notice).
   useEffect(() => {
     if (f.q) addRecentSearch(f.q);
@@ -132,7 +139,10 @@ export default function AllPage() {
       <div className="lg:flex lg:items-center lg:gap-1.5">
         <h1 className="sr-only lg:not-sr-only lg:min-w-0 lg:wrap-anywhere lg:text-ui-heading-lg lg:font-semibold lg:leading-[1.3] lg:text-ink">{title ?? t(ALL_TITLE)}</h1>
         {f.tag && !f.q && <TagClear base="/all" tag={f.tag} />}
-        <PoolFilterButton />
+        <div className="ml-auto hidden shrink-0 items-center gap-1.5 lg:flex">
+          <PoolFilterButton />
+          {share && <ShareButton {...share} />}
+        </div>
       </div>
       <div className="mb-5 mt-4 hidden items-center justify-between gap-4 lg:flex">
         <CategoryTabs base="/all" category={f.category} channel={f.channel} layoutId="all-cat-desk" className="min-w-0" />
@@ -171,6 +181,7 @@ export default function AllPage() {
       <div className={`transition-opacity ${busy ? "opacity-55 delay-150" : ""}`}>
         {data.items.length === 0 ? (
           <div className="mt-2 lg:card">
+            {phoneShare}
             <EmptyState
               title={t("没有找到相关内容", "Nothing found")}
               action={
@@ -195,7 +206,8 @@ export default function AllPage() {
             </EmptyState>
           </div>
         ) : (
-          <DayList items={data.items} todayCount={f.q ? null : data.todayCount} tagTopics={data.tagTopics} fields={f.fields} />
+          <DayList items={data.items} todayCount={f.q ? null : data.todayCount} tagTopics={data.tagTopics} fields={f.fields}
+            phoneShare={phoneShare} />
         )}
       </div>
       <Pagination page={data.page} pageCount={data.pageCount} href={(p) => pageHref(params, p)} />

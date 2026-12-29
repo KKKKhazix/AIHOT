@@ -110,6 +110,7 @@ export async function loadHotStrip(): Promise<HotStripEntry[] | null> {
   if (!ranking || ranking.entries.length < 3) return null;
   const participants = await rankingParticipants(ranking);
   return ranking.entries.slice(0, 5).map((e) => ({
+    computedAt: ranking.computedAt,
     rank: e.rank,
     title: e.title,
     heat: e.heat,

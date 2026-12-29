@@ -84,6 +84,14 @@ const api = createServer((req, res) => {
   if (path === "/api/site/topics/openai") return send(topicPage(Number(url.searchParams.get("page") ?? 1)));
   const article = /^\/api\/site\/items\/([^/]+?)(?:\/original)?$/.exec(path)?.[1];
   if (article && details[article]) return send(details[article]);
+  if (path.startsWith("/api/site/stories/heat-")) {
+    const ranked = path !== "/api/site/stories/heat-unranked";
+    return send({
+      ...story, publicId: path.split("/").at(-1),
+      whyHot: ranked ? { ...story.whyHot, rank: 1, rankingHeat: { heat: 206.4, computedAt: "2026-10-04T02:35:00Z" } } : story.whyHot,
+      heat: path.endsWith("-new") ? [] : [155, 178.8, 189.8].map((heat, i) => ({ hour: `2026-10-04T0${i}:00:00Z`, heat, participants: 25 })),
+    });
+  }
   if (path === `/api/site/stories/${story.publicId}`) return send(story);
   if (path === `/api/site/stories/${sameSourceStory.publicId}`) return send(sameSourceStory);
   if (path === `/api/site/stories/${severalReports.publicId}`) return send(severalReports);
@@ -112,6 +120,23 @@ const organization = () => ({ "@type": "Organization", "@id": `${web.origin}/#or
 function structured($: cheerio.CheerioAPI): Array<Record<string, unknown>> {
   return $("script[type='application/ld+json']").toArray().flatMap((node) => JSON.parse($(node).text()));
 }
+
+test("story heat shows the dated ranking even before a chart exists and keeps hourly comparisons separate", async () => {
+  for (const prefix of ENGLISH ? ["", "/en"] : [""]) {
+    for (const kind of ["ranked", "new", "unranked"]) {
+      const $ = await page(`${prefix}/story/heat-${kind}`);
+      const panel = $("#event-heat");
+      const hasRanking = kind !== "unranked";
+      assert.equal(panel.text().includes("206"), hasRanking);
+      assert.equal(panel.text().includes("10:35"), hasRanking);
+      assert.equal(panel.find('[role="img"]').length, kind === "new" ? 0 : 1);
+      if (kind !== "new") {
+        assert.match(panel.find('[role="img"]').attr("aria-label")!, /190/);
+        assert.doesNotMatch(panel.text(), /当前热度|Now/);
+      }
+    }
+  }
+});
 
 test("feed navigation in both languages shares the same functional links across referral addresses", async () => {
   for (const locale of ENGLISH ? ["", "/en"] : [""]) {

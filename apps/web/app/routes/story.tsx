@@ -1,7 +1,7 @@
 import { TopicLinks } from "../components/ui/TopicLinks";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { IntentLink } from "../components/ui/IntentLink";
-import { useLoaderData, useLocation } from "react-router";
+import { useLoaderData, useLocation, useNavigationType } from "react-router";
 import type { Route } from "./+types/story";
 import { storyCacheSeconds } from "@aihot/contracts/http-cache";
 import { STORY_INDEX_MIN_SOURCES, type StoryDetail, type StoryReportView } from "@aihot/contracts/site";
@@ -15,6 +15,7 @@ import { breadcrumbLd, pageMeta, storyArticleLd, storyLd, titled, titleCacheSeco
 import { beijingDate, beijingTime } from "@aihot/contracts/time";
 import { byBeijingDay, formatCount, monthDay, monthDayTime, relativeTime } from "../lib/format";
 import { useCurrentSection, useHeightTween, useSwapped } from "../lib/motion";
+import { storyReading } from "../features/hot/ranking";
 import { HeatChart } from "../features/story/HeatChart";
 import { sessionCache } from "../lib/session-cache";
 import { isReload } from "../lib/restore";
@@ -183,7 +184,8 @@ export default function StoryPage() {
   const shareLabel = t("分享", "Share");
   const posterLabel = t("生成分享海报", "Share as image");
   const action = "press inline-flex h-8 items-center justify-center gap-1.5 rounded-full px-3 text-ui-caption-lg font-medium transition-colors touch:h-11";
-  const entry = useLocation().key;
+  const { key: entry, state } = useLocation();
+  const { rank, rankingHeat } = storyReading(story, useNavigationType() === "PUSH" ? state : null);
   const [filter, setFilter] = useState<Filter>(() => viewCache.peek(entry)?.filter ?? "all");
   const [order, setOrder] = useState<Order>(() => viewCache.peek(entry)?.order ?? "desc");
   // A document the browser reloaded on back/forward gets the view back after hydration.
@@ -200,7 +202,7 @@ export default function StoryPage() {
   }, [entry, filter, order]);
   const status = STATUS[story.status];
   // A settled story nobody watched (history pages) has no heat to explain or chart.
-  const observed = story.status !== "settled" || story.heat.length > 0 || story.whyHot.participants48h > 0 || story.whyHot.rank !== null;
+  const observed = story.status !== "settled" || story.heat.length > 0 || story.whyHot.participants48h > 0 || rank !== null;
   const sections = observed ? [SECTIONS.overview, SECTIONS.reports, SECTIONS.heat] : [SECTIONS.overview, SECTIONS.reports];
   const [reading, goSection] = useCurrentSection(sections);
   const counts = {
@@ -442,7 +444,7 @@ export default function StoryPage() {
 
           {observed && (
             <Panel id={SECTIONS.heat} title={t("本事件热度走势", "Heat over time")} className="order-5">
-              <HeatChart points={story.heat} />
+              <HeatChart points={story.heat} rankingHeat={rankingHeat} />
             </Panel>
           )}
 
@@ -483,11 +485,11 @@ export default function StoryPage() {
               {!story.whyHot.observationComplete && <p className="mt-2 text-ui-caption leading-relaxed text-ink-4">{t("部分来源近期更新不完整，实际讨论范围可能更大。", "Some sources haven't updated fully recently, so the actual discussion may be larger.")}</p>}
               <p className="mt-2 text-ui-caption text-ink-4">
                 <span className="num">{story.whyHot.recentReports24h}</span>{t(" 篇近期报道", story.whyHot.recentReports24h === 1 ? " recent report" : " recent reports")}
-                {story.whyHot.rank && hotInNav && (
+                {rank && hotInNav && (
                   <>
                     <span className="mx-1">·</span>
                     <Link to="/hot" className="text-accent hover:underline">
-                      {t(<>热点榜第 {story.whyHot.rank} 名</>, <>No. {story.whyHot.rank} on Trending</>)}
+                      {t(<>热点榜第 {rank} 名</>, <>No. {rank} on Trending</>)}
                     </Link>
                   </>
                 )}

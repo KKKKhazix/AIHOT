@@ -272,7 +272,13 @@ test("faces are 精选组 sources by tier (T1, T1.5, T2), at most 6; 氛围组 o
   const participants = await rankingParticipants(ranking);
   const full = participants(entries[0]!);
   const home = (await loadHotStrip())![0]!;
-  const hot = (await loadHot()).entries[0]!;
+  const board = await loadHot();
+  const hot = board.entries[0]!;
+  const detail = (await loadStoryDetail(entries[0]!.storyId))!;
+  assert.deepEqual(detail.whyHot.rankingHeat, { heat: hot.heat, computedAt: board.computedAt });
+  assert.equal(detail.whyHot.rank, hot.rank);
+  assert.equal(home.heat, hot.heat);
+  assert.equal(home.computedAt, board.computedAt);
   const order = [5, 2, 3, 1, 6, 8, 9, 7, 0, 4];
   assert.deepEqual(full.map(p => p.name), order.map(faceName));
   assert.deepEqual(home.participants, full, "home shows the same faces");

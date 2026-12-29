@@ -13,6 +13,7 @@ import { formatCount, monthDay, monthDayTime } from "../lib/format";
 import { Badge } from "../components/ui/Badge";
 import { EmptyState } from "../components/ui/Page";
 import { IconChevronDown, IconInfo } from "../components/icons";
+import { hotLinkState } from "../features/hot/ranking";
 import { Sparkline } from "../features/hot/Sparkline";
 import { Faces } from "../features/hot/Faces";
 import { Delta } from "../features/hot/Delta";
@@ -118,8 +119,9 @@ function Badges({ e }: { e: HotEntryView }) {
 
 /** The whole card opens the event; the title carries the link and stretches over the card. */
 function StoryLink({ e }: { e: HotEntryView }) {
+  const { hot } = useLoaderData<typeof loader>();
   return (
-    <IntentLink viewTransition to={`/story/${e.story.publicId}`} className="transition-colors after:absolute after:inset-0 after:content-[''] group-hover:text-accent">
+    <IntentLink viewTransition to={`/story/${e.story.publicId}`} state={hotLinkState(e.story.publicId, e.rank, e.heat, hot.computedAt)} className="transition-colors after:absolute after:inset-0 after:content-[''] group-hover:text-accent">
       {e.story.title}
     </IntentLink>
   );
@@ -138,16 +140,16 @@ function HeatPanel({ e }: { e: HotEntryView }) {
   return (
     <div className="order-first flex aspect-[2/1] flex-col rounded-panel bg-accent-softer p-4 ring-1 ring-inset ring-line-soft xl:order-none xl:aspect-[16/10] dark:bg-accent-soft">
       <div className="flex items-baseline justify-between text-ui-caption-md text-ink-4">
-        <span className="font-semibold text-ink-3">{t("24 小时热度", "24-hour heat")}</span>
+        <span className="font-semibold text-ink-3">{t("24 小时整点热度", "Hourly heat · 24h")}</span>
         <span>
           {t("峰值 ", "Peak ")}<span className="mono text-ink-2">{num(Math.round(peak), locale)}</span>
-          {peakAt >= 0 && <span> · {peakAt === e.spark.length - 1 ? t("当前", "now") : t(`${e.spark.length - 1 - peakAt} 小时前`, `${e.spark.length - 1 - peakAt}h ago`)}</span>}
+          {peakAt >= 0 && <span> · {peakAt === e.spark.length - 1 ? t("最近整点", "latest hour") : t(`${e.spark.length - 1 - peakAt} 小时前`, `${e.spark.length - 1 - peakAt}h ago`)}</span>}
         </span>
       </div>
       <Sparkline values={e.spark} className="mt-3 min-h-0 w-full flex-1" />
       <div className="mt-2 flex justify-between text-ui-caption-sm text-ink-4">
         <span>{t("24 小时前", "24h ago")}</span>
-        <span>{t("现在", "Now")}</span>
+        <span>{t("最近整点", "Latest hour")}</span>
       </div>
     </div>
   );
@@ -390,8 +392,8 @@ export default function HotPage() {
           </p>
           <p>
             {t(
-              "榜单只看过去 48 小时。走势只拿同一批一直在看的来源比较，反映的是我们看得到的范围，不代表全网人数；没有可比的历史时，不画走势线。",
-              "The list covers the last 48 hours. Trend lines only compare sources we've tracked continuously, so they reflect our coverage rather than everyone online. When there isn't enough comparable history, no trend line is shown.",
+              "榜单统计过去 48 小时的讨论。热度指数随榜单更新，走势按整点记录。我们只统计能追踪到的讨论，没有可比的历史数据时不画走势线。",
+              "The list covers the last 48 hours. The heat index updates with the ranking. Trends use hourly readings and reflect the discussions we can track. We only show a trend line when comparable history is available.",
             )}
           </p>
           <p>

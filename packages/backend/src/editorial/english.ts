@@ -179,7 +179,7 @@ async function hot(): Promise<Text[]> {
   const out = fromWanted(await wantedIn(await loadHot((text) => text, ranking), english.hot));
   const now = new Date();
   for (const entry of ranking.entries.slice(0, HOT_STORIES)) {
-    const story = await loadStoryDetail(entry.storyId, now, entry.rank);
+    const story = await loadStoryDetail(entry.storyId, now, ranking);
     if (story) out.push(...fromWanted(await wantedIn(story, english.story)));
   }
   return out;

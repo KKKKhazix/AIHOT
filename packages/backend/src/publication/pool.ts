@@ -9,7 +9,7 @@ import {
   categoryCondition, channelCondition, ITEM_COLUMNS, ITEM_FROM, seatHolders, tagCondition, toFeedItemSummary,
   type ItemRow,
 } from "./items.ts";
-import { browsedCondition, listedCondition } from "./scope.ts";
+import { distinctBrowseCondition, listedCondition } from "./scope.ts";
 import { ENTITIES } from "../editorial/vocabulary.ts";
 import { searchPoolIds } from "./search-index.ts";
 import { familySearchTag, historyTopic, tagTopics, TOPICS } from "./topics.ts";
@@ -99,8 +99,8 @@ function poolCondition(f: PoolFilters) {
 /** The listed items under the filters, up to the pages the pool offers. */
 async function listedCount(f: PoolFilters, now: Date): Promise<number> {
   return Number(one(await sql<{ n: number }[]>`
-    SELECT count(*) AS n FROM (SELECT 1 FROM publications p WHERE ${browsedCondition(now)}
-      ${poolCondition(f)} LIMIT ${POOL_MAX_PAGES * POOL_PAGE_SIZE}) t`).n);
+    SELECT count(*) AS n FROM (SELECT 1 FROM publications p WHERE ${distinctBrowseCondition(now, poolCondition(f))}
+      LIMIT ${POOL_MAX_PAGES * POOL_PAGE_SIZE}) t`).n);
 }
 
 /** Without a search the total only sets the page count: it is reused for 30 seconds per filter. */
@@ -112,7 +112,7 @@ async function readPoolMeta({ filters: f, now }: PoolMetaQuery) {
   const today = beijingDate(now);
   return one(await sql<{ today_count: number; updated_at: Date | null }[]>`
     SELECT (SELECT count(*) FROM publications p
-      WHERE ${browsedCondition(now)} AND p.timeline_at >= ${beijingMidnight(today)} ${poolCondition(f)}) AS today_count,
+      WHERE ${distinctBrowseCondition(now, poolCondition(f))} AND p.timeline_at >= ${beijingMidnight(today)}) AS today_count,
       (SELECT max(p.updated_at) FROM publications p WHERE p.eligible) AS updated_at`);
 }
 
@@ -161,7 +161,7 @@ async function queryPool(query: PoolQuery, now: Date): Promise<PoolResponse> {
       const [rows, total] = await Promise.all([
         db<ItemRow[]>`
           WITH page AS (
-            SELECT p.article_id FROM publications p WHERE ${browsedCondition(now)} ${where}
+            SELECT p.article_id FROM publications p WHERE ${distinctBrowseCondition(now, where)}
             ORDER BY p.timeline_at DESC, p.article_id DESC LIMIT ${POOL_PAGE_SIZE} OFFSET ${offset})
           SELECT ${ITEM_COLUMNS} ${ITEM_FROM} WHERE p.article_id IN (SELECT article_id FROM page)
           ORDER BY p.timeline_at DESC, p.article_id DESC`,

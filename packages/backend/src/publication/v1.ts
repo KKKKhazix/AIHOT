@@ -4,7 +4,7 @@ import { sql, type Db } from "../db.ts";
 import { decodeCursor, encodeCursor, InvalidCursorError, queryBinding } from "../lib/cursor.ts";
 import { newShortId } from "../lib/ids.ts";
 import { publicCategoryCondition, API_ITEM_COLUMNS, API_ITEM_FROM, rowToV1, type V1ItemPayload, type ApiItemRow } from "./items.ts";
-import { browsedCondition, listedCondition, seatedCondition } from "./scope.ts";
+import { distinctBrowseCondition, listedCondition, seatedCondition } from "./scope.ts";
 import { searchTerms, withSearchCapacity } from "./pool.ts";
 import { searchV1Ids } from "./search-index.ts";
 import { sharedSearch } from "../lib/cache.ts";
@@ -47,7 +47,10 @@ async function queryItems(query: V1ItemsQuery, now: Date): Promise<V1ItemsResult
     if (c.a < windowStart.getTime()) throw new InvalidCursorError("the rolling window moved past this cursor");
     after = { a: c.a, i: c.i };
   }
-  const scope = query.mode === "selected" ? seatedCondition(now) : query.q ? listedCondition(now) : browsedCondition(now);
+  const filters = sql`${publicCategoryCondition(query.category)} AND ${sortCol} >= ${windowStart} AND ${sortCol} <= ${now}`;
+  const scope = query.mode === "all" && !query.q
+    ? distinctBrowseCondition(now, filters)
+    : sql`${query.mode === "selected" ? seatedCondition(now) : listedCondition(now)} ${filters}`;
   const terms = query.q ? searchTerms(query.q) : [];
 
   const run = async (db: Db) => {
@@ -65,8 +68,7 @@ async function queryItems(query: V1ItemsQuery, now: Date): Promise<V1ItemsResult
       if (ids.length === 0) return [];
       const fetched = await db<(ApiItemRow & { sort_at: Date })[]>`
         SELECT ${API_ITEM_COLUMNS}, ${sortCol} AS sort_at ${API_ITEM_FROM}
-        WHERE p.article_id = ANY(${ids}::text[]) AND ${scope} ${publicCategoryCondition(query.category)}
-          AND ${sortCol} >= ${windowStart} AND ${sortCol} <= ${now}`;
+        WHERE p.article_id = ANY(${ids}::text[]) AND ${scope}`;
       const byId = new Map(fetched.map((r) => [r.id, r]));
       return ids.flatMap((id) => {
         const row = byId.get(id);
@@ -75,8 +77,7 @@ async function queryItems(query: V1ItemsQuery, now: Date): Promise<V1ItemsResult
     }
     return db<(ApiItemRow & { sort_at: Date })[]>`
       SELECT ${API_ITEM_COLUMNS}, ${sortCol} AS sort_at ${API_ITEM_FROM}
-      WHERE ${scope} ${publicCategoryCondition(query.category)}
-        AND ${sortCol} >= ${windowStart} AND ${sortCol} <= ${now}
+      WHERE ${scope}
         ${after ? sql`AND (${sortCol}, p.article_id) < (${new Date(after.a)}, ${after.i})` : sql``}
       ORDER BY ${sortCol} DESC, p.article_id DESC
       LIMIT ${query.limit + 1}`;

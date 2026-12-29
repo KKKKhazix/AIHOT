@@ -8,8 +8,8 @@ import { randomUUID } from "node:crypto";
 import { after, test } from "node:test";
 import { closeDb, sql } from "@aihot/backend/db";
 import { setCacheNotifyConnectedForTest } from "@aihot/backend/lib/cache-notify";
-import { computeHotRanking, heatRows, snapshotHeat, type HotEntry } from "@aihot/backend/events/hot";
-import { loadHotStrip, rankingParticipants } from "@aihot/backend/publication/hot";
+import { computeHotRanking, heatRows, saveHeatSamples, snapshotHeat, type HotEntry } from "@aihot/backend/events/hot";
+import { loadHotStrip, nextHeatDeadline, rankingParticipants } from "@aihot/backend/publication/hot";
 import { loadHot, loadStoryDetail, v1HotTopics } from "@aihot/backend/publication/stories";
 import { buildApp } from "../apps/api/src/app.ts";
 
@@ -381,7 +381,7 @@ test("computeHotRanking skips duplicate rows on pure time-decay ticks, refreshes
   assert.equal(await countRows(), 3);
 });
 
-test("hot cards and stories share published peaks, using complete hourly totals only while off the list", async (t) => {
+test("hot cards and stories preserve each publication and use complete hours in unpublished slots", async (t) => {
   setCacheNotifyConnectedForTest(true);
   t.after(() => setCacheNotifyConnectedForTest(null));
   const id = await story();
@@ -421,7 +421,7 @@ test("hot cards and stories share published peaks, using complete hourly totals 
   const board = (await loadHot(undefined, shown)).entries[0]!;
   const detail = (await loadStoryDetail(id, time(63), shown))!;
   const expected = [
-    point(-1405, 47, 27, 52), point(-300, 50, 12), point(-190, 88, 27), point(-120, 91, 12), point(-60, 110, 12),
+    point(-1405, 47, 27, 52), point(-300, 50, 12), point(-190, 88, 27), point(-180, 80, 12), point(-120, 91, 12), point(-60, 110, 12),
     point(0, 180.1, 27, 80), point(20, 207.9, 27, 54), point(20, 207.8, 27, 230), point(35, 206.4, 27, 52),
   ];
   assert.deepEqual(board.heatHistory, expected);
@@ -434,6 +434,24 @@ test("hot cards and stories share published peaks, using complete hourly totals 
   const off = (await loadStoryDetail(id, time(63), later))!;
   assert.equal(off.whyHot.rank, null);
   assert.deepEqual(off.heatHistory, [...detail.heatHistory!, point(60, 176, 12)]);
+
+  // Replaying older gaps must not move the start of regular sampling or hide real readings.
+  t.after(async () => { await sql`DELETE FROM story_heat_samples WHERE story_id = ${id}`; });
+  const sample = (minutes: number, heat: number) => ({ story_id: id, hour: time(minutes), heat, participants: 27 });
+  await sql.begin(tx => saveHeatSamples(tx, [sample(65, 175)], "observed"));
+  const replay = () => sql.begin(tx => saveHeatSamples(tx, [
+    sample(20, 999), sample(25, 207.4), sample(60, 999), sample(65, 999),
+  ], "reconstructed"));
+  assert.equal(await replay(), 3, "a real sample cannot be replaced");
+  assert.equal(await replay(), 0, "replaying is idempotent");
+  const repaired = (await loadStoryDetail(id, time(66), later))!;
+  const added = { ...point(25, 207.4, 27), reconstructed: true };
+  assert.deepEqual(repaired.heatHistory, [
+    ...detail.heatHistory!.slice(0, -1), added, point(35, 206.4, 27, 52),
+    point(60, 176, 12), { ...point(65, 175, 27), sampled: true },
+  ]);
+  assert.equal(nextHeatDeadline(added, +time(26)), null);
+  assert.deepEqual(repaired.heat, off.heat);
 });
 
 test("five-minute samples cover every active story even when the ranking stays unchanged", async (t) => {
@@ -545,6 +563,9 @@ test("the five-minute tick expires samples exactly seven days old even when no s
   await signal(inactive, await source("expired-tick"), new Date(+now - 48 * H));
   await sql`INSERT INTO story_heat_samples (story_id, sampled_at, heat, participants) VALUES
     (${inactive}, ${cutoff}, 10, 1), (${inactive}, ${kept}, 9, 1)`;
+  await sql.begin(tx => saveHeatSamples(tx, [
+    { story_id: inactive, hour: new Date(+cutoff - 300_000), heat: 11, participants: 1 },
+  ], "reconstructed"));
   await computeHotRanking(now, "sample");
   const samples = await sql`SELECT sampled_at FROM story_heat_samples WHERE story_id = ${inactive}`;
   assert.deepEqual(samples.map(r => r.sampled_at), [kept]);

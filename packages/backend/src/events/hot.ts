@@ -60,7 +60,7 @@ export const HOT_RULE_VERSION = "heat-v1-48h-halflife24h";
 export const HEAT_WINDOW_HOURS = 48;
 export const HEAT_HISTORY_MS = 7 * 86400_000;
 export const HEAT_SAMPLE_MS = 5 * 60_000;
-const HALF_LIFE_HOURS = 24;
+export const HALF_LIFE_HOURS = 24;
 const MIN_PARTICIPANTS = 2;
 
 interface HeatRow {
@@ -233,11 +233,12 @@ export function hotRankingChanged(prev: readonly HotEntry[] | null | undefined, 
 
 let nextPrune = 0;
 
-async function saveHeatSamples(tx: Tx, active: HeatRow[], at: Date) {
+/** Insert precomputed observations or historical estimates. No replay may replace a stored value. */
+export async function saveHeatSamples(tx: Tx, rows: (HeatReading & { story_id: number })[], kind: "observed" | "reconstructed") {
   let written = 0;
-  for (let i = 0; i < active.length; i += 1000) {
-    const values = active.slice(i, i + 1000).map(r => ({
-      story_id: r.story_id, sampled_at: at, heat: heatIndex(r.heat), participants: r.participants,
+  for (let i = 0; i < rows.length; i += 1000) {
+    const values = rows.slice(i, i + 1000).map(r => ({
+      story_id: r.story_id, sampled_at: r.hour, heat: r.heat, participants: r.participants, reconstructed: kind === "reconstructed",
     }));
     const inserted = await tx`INSERT INTO story_heat_samples ${tx(values)} ON CONFLICT (story_id, sampled_at) DO NOTHING`;
     written += inserted.count;
@@ -343,7 +344,9 @@ export async function computeHotRanking(at = new Date(), mode: "refresh" | "samp
   const decayRefresh = Boolean(prior && entries.length > 0 && at.getTime() - prior.computed_at.getTime() >= HOT_DECAY_REFRESH_MS);
   const changed = !prior || prior.rule_version !== HOT_RULE_VERSION || hotRankingChanged(prior.entries, entries) || decayRefresh;
   const id = await sql.begin(async tx => {
-    const sampled = mode === "sample" && await saveHeatSamples(tx, active, at);
+    const sampled = mode === "sample" && await saveHeatSamples(tx, active.map(r => ({
+      story_id: r.story_id, hour: at, heat: heatIndex(r.heat), participants: r.participants,
+    })), "observed");
     // The notification is delivered on commit, after both the samples and any new ranking are visible.
     if (changed || sampled) await notifyPublicCache("hot", tx);
     if (!changed) return prior.id;
@@ -407,17 +410,17 @@ export interface HeatReading {
   participants: number;
 }
 
-/** The first retained tick separates the old archive from regular sampling during rollout.
+/** The first observed tick separates the old archive from regular sampling during rollout.
  * On decay-only ticks the published order is unchanged. Advance its readings together, only
  * if this is still the newest edition (a caller may already hold an older snapshot). */
 export async function heatWindow(ranking: HotRanking | null) {
   const ids = ranking?.entries.map(e => e.storyId) ?? [];
   const result = await sql<Array<{ first: Date | null; last: Date | null; story_id: number | null; heat: number }>>`
     WITH ticks AS (
-      SELECT min(sampled_at) AS first, max(sampled_at) AS last FROM story_heat_samples
+      SELECT min(sampled_at) AS first, max(sampled_at) AS last FROM story_heat_samples WHERE NOT reconstructed
     )
     SELECT ticks.first, ticks.last, s.story_id, s.heat FROM ticks
-    LEFT JOIN story_heat_samples s ON s.sampled_at = ticks.last AND s.story_id = ANY(${ids}::bigint[])
+    LEFT JOIN story_heat_samples s ON NOT s.reconstructed AND s.sampled_at = ticks.last AND s.story_id = ANY(${ids}::bigint[])
       AND ticks.last > ${ranking?.computedAt ?? null}::timestamptz
       AND (SELECT id FROM hot_rankings WHERE published ORDER BY computed_at DESC LIMIT 1) = ${ranking?.id ?? null}`;
   const { first, last } = result[0]!;
@@ -429,8 +432,8 @@ export async function heatWindow(ranking: HotRanking | null) {
 
 /** The hot page reads at most one day for ten stories, the detail at most a week for one. */
 export async function sampledHeat(storyIds: number[], start: Date, end: Date) {
-  const rows = await sql<Array<HeatReading & { story_id: number }>>`
-    SELECT story_id, sampled_at AS hour, heat, participants FROM story_heat_samples
+  const rows = await sql<Array<HeatReading & { story_id: number; reconstructed: boolean }>>`
+    SELECT story_id, sampled_at AS hour, heat, participants, reconstructed FROM story_heat_samples
     WHERE story_id = ANY(${storyIds}::bigint[]) AND sampled_at >= ${start} AND sampled_at <= ${end}
     ORDER BY story_id, sampled_at`;
   return Map.groupBy(rows, r => r.story_id);
@@ -446,32 +449,14 @@ export async function hourlyHeat(storyIds: number[], start: Date, end: Date) {
   return Map.groupBy(rows, r => r.story_id);
 }
 
-export interface RankedReading extends HeatReading {
-  until: Date;
-}
-
-/**
- * Archived readings strictly before regular sampling. Take the preceding round too to tell if a
- * story was on the list at the left edge. LEAD runs before expanding the entries: even an
- * empty list ends the preceding tenures. The current round comes from the visibility-checked
- * ranking itself, avoiding both stale representatives and a millisecond vs microsecond cutoff.
- */
+/** Keep the original timestamps of every publication before regular sampling. */
 export async function queryRankingHistory(end: Date) {
   const start = new Date(+end - HEAT_HISTORY_MS);
-  const rows = await sql<Array<RankedReading & { story_id: number }>>`
-    WITH rounds AS (
-      (SELECT id, computed_at, entries FROM hot_rankings WHERE published AND computed_at < ${start}
-       ORDER BY computed_at DESC, id DESC LIMIT 1)
-      UNION ALL
-      SELECT id, computed_at, entries FROM hot_rankings
-      WHERE published AND computed_at >= ${start} AND computed_at < ${end}
-    ), spans AS (
-      SELECT computed_at, entries, lead(computed_at, 1, ${end}::timestamptz) OVER (ORDER BY computed_at, id) AS until
-      FROM rounds
-    )
-    SELECT e."storyId" AS story_id, s.computed_at AS hour, s.until, e.heat, e."participantCount" AS participants
-    FROM spans s CROSS JOIN LATERAL jsonb_to_recordset(s.entries) AS e("storyId" bigint, heat float8, "participantCount" int)
-    ORDER BY s.computed_at`;
+  const rows = await sql<Array<HeatReading & { story_id: number }>>`
+    SELECT e."storyId" AS story_id, h.computed_at AS hour, e.heat, e."participantCount" AS participants
+    FROM hot_rankings h CROSS JOIN LATERAL jsonb_to_recordset(h.entries) AS e("storyId" bigint, heat float8, "participantCount" int)
+    WHERE h.published AND h.computed_at >= ${start} AND h.computed_at < ${end}
+    ORDER BY h.computed_at, h.id`;
   return Map.groupBy(rows, r => r.story_id);
 }
 

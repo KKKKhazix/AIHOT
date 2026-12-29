@@ -290,6 +290,8 @@ export interface HeatPoint {
   participants: number;
   /** Five-minute observation. Older readings can be more widely spaced. */
   sampled?: boolean;
+  /** Recalculated from historical evidence for a slot with no recorded reading. */
+  reconstructed?: boolean;
 }
 
 export interface StoryReportView {

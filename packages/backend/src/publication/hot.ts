@@ -6,7 +6,7 @@ import { HOT_FACE_LIMIT, type HeatPoint, type HotParticipant, type HotStripEntry
 import { sql } from "../db.ts";
 import {
   HEAT_HISTORY_MS, HEAT_SAMPLE_MS, heatSeries, heatWindow, hourlyHeat, queryRankingHistory, sampledHeat, storedHotRanking, tierRank,
-  type HeatReading, type HotEntry, type HotRanking, type RankedReading,
+  type HeatReading, type HotEntry, type HotRanking,
 } from "../events/hot.ts";
 import { cached, cachedByKey } from "../lib/cache.ts";
 import { proxiedImage, proxiedImageSet } from "../media/imgproxy.ts";
@@ -117,26 +117,32 @@ async function queryRankingParticipants(ranking: HotRanking) {
   };
 }
 
-// Before the first sample the only real observations are published rankings and complete
-// off-list hours. This archive is immutable and falls out of the read path within a week.
+// Ranking observations before the first regular sample fall out of the read path within a week.
 const rankingHistory = cachedByKey((before: Date) => before.toISOString(), queryRankingHistory, {
   freshMs: 3600_000, maxStaleMs: 3600_000, maxKeys: 1, requireListen: true,
 });
 
 const asPoint = (r: HeatReading): HeatPoint => ({ hour: r.hour.toISOString(), heat: r.heat, participants: r.participants });
+const slot = (r: HeatReading) => Math.floor(+r.hour / HEAT_SAMPLE_MS);
+type Sample = HeatReading & { reconstructed: boolean };
+const asSample = (r: Sample): HeatPoint => r.reconstructed ? { ...asPoint(r), reconstructed: true } : { ...asPoint(r), sampled: true };
 
-function archivedPoints(hours: HeatReading[], ranked: RankedReading[], from: number, end: Date, hoursBefore: number) {
-  const readings: HeatReading[] = ranked.filter(p => +p.hour >= from && p.hour <= end);
-  // An hourly job and a ranking published seconds into that minute are one observation.
-  let i = 0;
+function archivedPoints(hours: HeatReading[], ranked: HeatReading[], samples: Sample[], from: number, end: Date, hoursBefore: number) {
+  // Preserve every publication at its actual time, including multiple updates in one slot.
+  // Only fall back to a complete hour, then a reconstruction, for otherwise empty slots.
+  const readings = ranked.filter(p => +p.hour >= from && p.hour <= end);
+  const observed = new Set(readings.map(slot));
   for (const point of hours) {
     const t = +point.hour;
-    if (t < from || t > +end || t >= hoursBefore) continue;
-    while (i < ranked.length && +ranked[i]!.until <= t) i++;
-    if (i < ranked.length && +ranked[i]!.hour < t + 60_000) continue;
+    if (t < from || t > +end || t >= hoursBefore || observed.has(slot(point))) continue;
+    observed.add(slot(point));
     readings.push(point);
   }
-  return readings.sort((a, b) => +a.hour - +b.hour).map(asPoint);
+  const history = readings.map(asPoint);
+  for (const sample of samples) {
+    if (!sample.reconstructed || !observed.has(slot(sample))) history.push(asSample(sample));
+  }
+  return history.sort((a, b) => a.hour.localeCompare(b.hour));
 }
 
 /** Read one set of points for the entire board, home strip or a single story. After the
@@ -154,11 +160,11 @@ async function readings(ids: number[], ranking: HotRanking | null, first: Date |
   ]);
   return (storyId: number, current?: HotEntry) => {
     const hours = hourly.get(storyId) ?? [];
-    const hoursBefore = first?.getTime() ?? (current ? Math.floor(+end / 60_000) * 60_000 : Infinity);
+    const ticks = samples?.get(storyId) ?? [];
+    const hoursBefore = first?.getTime() ?? (current ? Math.floor(+end / HEAT_SAMPLE_MS) * HEAT_SAMPLE_MS : Infinity);
     const history = archive
-      ? archivedPoints(hours, prior?.get(storyId) ?? [], from, end, hoursBefore)
-      : [];
-    for (const sample of samples?.get(storyId) ?? []) history.push({ ...asPoint(sample), sampled: true });
+      ? archivedPoints(hours, prior?.get(storyId) ?? [], ticks, from, end, hoursBefore)
+      : ticks.map(asSample);
     // A moderation refresh can publish an updated board between ticks. Until the next
     // measurement the clicked value is the last point, never a second copy of the tick.
     if (current && history.at(-1)?.hour !== end.toISOString()) {

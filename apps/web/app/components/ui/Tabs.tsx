@@ -13,7 +13,8 @@ const thumbs = new Map<string, { left: number; width: number; at: number }>();
 function placeOf(el: HTMLElement) {
   const thumb = el.getBoundingClientRect();
   const track = el.closest("[data-pill-track]")?.getBoundingClientRect();
-  return { left: thumb.left - (track?.left ?? 0), width: thumb.width, at: Date.now() };
+  if (!thumb || !track) return null;
+  return { left: thumb.left - track.left, width: thumb.width, at: Date.now() };
 }
 
 /**
@@ -28,14 +29,16 @@ function Thumb({ id }: { id: string }) {
     if (!el) return;
     const now = placeOf(el);
     const prev = thumbs.get(id);
-    if (entrance && !reducedMotion() && prev && now.at - prev.at < 1000 && (Math.abs(prev.left - now.left) > 0.5 || Math.abs(prev.width - now.width) > 0.5) && el.animate) {
+    if (now && entrance && !reducedMotion() && prev && now.at - prev.at < 1000 && (Math.abs(prev.left - now.left) > 0.5 || Math.abs(prev.width - now.width) > 0.5) && el.animate) {
       el.animate(
         [{ transform: `translateX(${prev.left - now.left}px)`, width: `${prev.width}px` }, { transform: "translateX(0)", width: `${now.width}px` }],
         { duration: MOTION.move, easing: MOTION.easeOut },
       );
     }
     return () => {
-      thumbs.set(id, placeOf(el));
+      const last = placeOf(el);
+      if (last) thumbs.set(id, last);
+      else thumbs.delete(id);
     };
   }, [id, entrance]);
   return <span ref={ref} className="absolute inset-0 rounded-full bg-surface shadow-[var(--shadow-thumb)] ring-1 ring-line dark:bg-raised" />;
@@ -94,7 +97,10 @@ export function PillTabs({
     first.current = false;
     if (!box || !tab || box.scrollWidth <= box.clientWidth) return;
     const edge = 16;
-    const at = tab.getBoundingClientRect().left - box.getBoundingClientRect().left + box.scrollLeft;
+    const item = tab.getBoundingClientRect();
+    const viewport = box.getBoundingClientRect();
+    if (!item || !viewport) return;
+    const at = item.left - viewport.left + box.scrollLeft;
     const left = at - edge;
     const right = at + tab.offsetWidth + edge - box.clientWidth;
     const to = box.scrollLeft > left ? left : box.scrollLeft < right ? right : null;

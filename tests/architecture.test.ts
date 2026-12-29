@@ -187,7 +187,8 @@ const OWNERS: Record<string, string> = {
   receipts: "providers/receipts.ts", receipt_attempts: "providers/receipts.ts", embeddings: "providers/embeddings.ts",
   deliveries: "notify/", discovery_push_state: "operations/discovery-push-state.ts",
   facts: "events/", fact_articles: "events/", stories: "events/", story_signals: "events/", story_aliases: "events/", story_links: "events/",
-  story_digests: "events/", grouping_decisions: "events/", grouping_overrides: "events/", hot_rankings: "events/hot.ts", story_heat_hourly: "events/hot.ts",
+  story_digests: "events/", grouping_decisions: "events/", grouping_overrides: "events/", hot_rankings: "events/hot.ts",
+  story_heat_hourly: "events/hot.ts", story_heat_samples: "events/hot.ts",
   reports: "reports/", report_revisions: "reports/",
   article_discoveries: "content/materials.ts", article_revisions: "content/materials.ts",
   english_copy: "editorial/english.ts", quote_translations: "editorial/translate.ts", translation_attempts: "editorial/translate.ts",
@@ -323,6 +324,7 @@ const ENGINE_TABLE_RETENTION: Readonly<Record<string, TableRetentionClass>> = {
   media_revocations: "bounded",
   receipts: "bounded",
   story_heat_hourly: "bounded",
+  story_heat_samples: "bounded",
   // Core business truth, configuration, ledgers, and 1-to-1 projections.
   analyses: "core",
   article_discoveries: "core",

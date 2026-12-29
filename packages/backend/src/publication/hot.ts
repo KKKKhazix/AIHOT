@@ -5,7 +5,7 @@ import { isCacheNotifyConnected, matchesCacheScope, registerLocalCacheInvalidato
 import { HOT_FACE_LIMIT, type HeatPoint, type HotParticipant, type HotStripEntry } from "@aihot/contracts/site";
 import { sql } from "../db.ts";
 import {
-  HEAT_HISTORY_MS, heatSeries, hourlyHeat, queryRankingHistory, storedHotRanking, tierRank,
+  HEAT_HISTORY_MS, HEAT_SAMPLE_MS, heatSeries, heatWindow, hourlyHeat, queryRankingHistory, sampledHeat, storedHotRanking, tierRank,
   type HeatReading, type HotEntry, type HotRanking, type RankedReading,
 } from "../events/hot.ts";
 import { cached, cachedByKey } from "../lib/cache.ts";
@@ -108,23 +108,21 @@ async function queryRankingParticipants(ranking: HotRanking) {
   };
 }
 
-// Per-round history contains numbers and times only. The card and detail use the same closed
-// interval and always append the currently readable entry, outside the shared history cache.
-const rankingHistory = cachedByKey((r: HotRanking) => String(r.id), queryRankingHistory, {
+// Before the first sample the only real observations are published rankings and complete
+// off-list hours. This archive is immutable and falls out of the read path within a week.
+const rankingHistory = cachedByKey((before: Date) => before.toISOString(), queryRankingHistory, {
   freshMs: 3600_000, maxStaleMs: 3600_000, maxKeys: 1, requireListen: true,
 });
 
 const asPoint = (r: HeatReading): HeatPoint => ({ hour: r.hour.toISOString(), heat: r.heat, participants: r.participants });
 
-function heatHistory(hours: HeatReading[], ranked: RankedReading[], from: number, end: Date, current?: HotEntry): HeatPoint[] {
+function archivedPoints(hours: HeatReading[], ranked: RankedReading[], from: number, end: Date, hoursBefore: number) {
   const readings: HeatReading[] = ranked.filter(p => +p.hour >= from && p.hour <= end);
-  if (current) readings.push({ hour: end, heat: current.heat, participants: current.participantCount });
   // An hourly job and a ranking published seconds into that minute are one observation.
-  // Keep every real publication, even when two of them share a minute.
   let i = 0;
   for (const point of hours) {
     const t = +point.hour;
-    if (t < from || t > +end || (current && +end < t + 60_000)) continue;
+    if (t < from || t > +end || t >= hoursBefore) continue;
     while (i < ranked.length && +ranked[i]!.until <= t) i++;
     if (i < ranked.length && +ranked[i]!.hour < t + 60_000) continue;
     readings.push(point);
@@ -132,48 +130,66 @@ function heatHistory(hours: HeatReading[], ranked: RankedReading[], from: number
   return readings.sort((a, b) => +a.hour - +b.hour).map(asPoint);
 }
 
+/** Read one set of points for the entire board, home strip or a single story. After the
+ * cutover a missing observation must stay missing, even if an hourly snapshot exists. */
+async function readings(ids: number[], ranking: HotRanking | null, first: Date | null, from: number, end: Date, hourlyEnd = end) {
+  const start = new Date(Math.floor(from / 3600_000) * 3600_000);
+  // The seven-day retention window is open on the left. A full week starts at from + 5m.
+  const earliest = Math.max(from, +end - HEAT_HISTORY_MS + HEAT_SAMPLE_MS);
+  const archive = !first || +first > earliest;
+  const before = first ?? (ranking && new Date(ranking.computedAt));
+  const [hourly, prior, samples] = await Promise.all([
+    hourlyHeat(ids, start, hourlyEnd),
+    archive && before ? rankingHistory(before) : null,
+    first ? sampledHeat(ids, new Date(from), end) : null,
+  ]);
+  return (storyId: number, current?: HotEntry) => {
+    const hours = hourly.get(storyId) ?? [];
+    const hoursBefore = first?.getTime() ?? (current ? Math.floor(+end / 60_000) * 60_000 : Infinity);
+    const history = archive
+      ? archivedPoints(hours, prior?.get(storyId) ?? [], from, end, hoursBefore)
+      : [];
+    for (const sample of samples?.get(storyId) ?? []) history.push({ ...asPoint(sample), sampled: true });
+    // A moderation refresh can publish an updated board between ticks. Until the next
+    // measurement the clicked value is the last point, never a second copy of the tick.
+    if (current && history.at(-1)?.hour !== end.toISOString()) {
+      history.push({ hour: end.toISOString(), heat: current.heat, participants: current.participantCount });
+    }
+    return { hours, history };
+  };
+}
+
 export async function storyHeat(storyId: number, now: Date, knownRanking?: HotRanking) {
-  const ranking = knownRanking ?? await latestHotRanking();
+  const { first, ranking } = await heatWindow(knownRanking ?? await latestHotRanking());
   const current = ranking?.entries.find(e => e.storyId === storyId);
   const end = ranking && current ? new Date(ranking.computedAt) : now;
-  const from = +end - HEAT_HISTORY_MS;
-  const [hourly, prior] = await Promise.all([
-    hourlyHeat([storyId], new Date(from), now),
-    ranking && rankingHistory(ranking),
-  ]);
-  const hours = hourly.get(storyId) ?? [];
-  return {
-    ranking,
-    heat: (await heatSeries(storyId, now, hours)).map(asPoint),
-    history: heatHistory(hours, prior?.get(storyId) ?? [], from, end, current),
-  };
+  const read = await readings([storyId], ranking, first, +end - HEAT_HISTORY_MS, end, now);
+  const { hours, history } = read(storyId, current);
+  return { ranking, heat: (await heatSeries(storyId, now, hours)).map(asPoint), history };
 }
 
 const SPARK_HOURS = 24;
 
-/** The original 25 hourly slots and the published readings for the same entries, in one batch. */
-export async function sparklines(ranking: HotRanking, entries = ranking.entries) {
+/** Keep the original hourly slots for existing clients, alongside the five-minute chart. */
+export async function sparklines(ranking: HotRanking, first: Date | null, entries = ranking.entries) {
   const at = new Date(ranking.computedAt);
   const from = +at - SPARK_HOURS * 3600_000;
   const start = Math.floor(from / 3600_000) * 3600_000;
-  const [hourly, prior] = await Promise.all([
-    hourlyHeat(entries.map(e => e.storyId), new Date(start), at),
-    rankingHistory(ranking),
-  ]);
+  const read = await readings(entries.map(e => e.storyId), ranking, first, from, at);
   return new Map(entries.map(e => {
-    const hours = hourly.get(e.storyId) ?? [];
+    const { hours, history } = read(e.storyId, e);
     const spark = Array<number | null>(SPARK_HOURS + 1).fill(null);
     for (const h of hours) spark[(+h.hour - start) / 3600_000] = h.heat;
-    return [e.storyId, { spark, heatHistory: heatHistory(hours, prior.get(e.storyId) ?? [], from, at, e) }];
+    return [e.storyId, { spark, heatHistory: history }];
   }));
 }
 
 /** Home "current hot" strip: 3–5 entries from the same ranking, hidden when there are fewer than 3. */
 export async function loadHotStrip(): Promise<HotStripEntry[] | null> {
-  const ranking = await latestHotRanking();
+  const { first, ranking } = await heatWindow(await latestHotRanking());
   if (!ranking || ranking.entries.length < 3) return null;
   const entries = ranking.entries.slice(0, 5);
-  const [participants, sparks] = await Promise.all([rankingParticipants(ranking), sparklines(ranking, entries)]);
+  const [participants, sparks] = await Promise.all([rankingParticipants(ranking), sparklines(ranking, first, entries)]);
   return entries.map((e) => ({
     computedAt: ranking.computedAt,
     heatHistory: sparks.get(e.storyId)!.heatHistory,

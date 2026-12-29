@@ -2,16 +2,16 @@ import type { HeatPoint } from "@aihot/contracts/site";
 
 export type Pt = readonly [x: number, y: number];
 
-/** Split at missing observations, never drawing a drop to zero. A quiet board can take an
- * hour plus one five-minute tick to publish again. Ignore sub-minute scheduler jitter. */
+/** The next reading is due five minutes after a sample. Older history can span a quiet
+ * hour plus a ranking tick, including the interval leading up to the very first sample. */
 export function heatRuns(points: readonly HeatPoint[]): HeatPoint[][] {
   const runs: HeatPoint[][] = [];
-  let lastMinute = -Infinity;
+  let due = -Infinity;
   for (const point of points) {
     const minute = Math.floor(Date.parse(point.hour) / 60_000);
-    if (minute - lastMinute > 65) runs.push([]);
+    if (minute > due) runs.push([]);
     runs.at(-1)!.push(point);
-    lastMinute = minute;
+    due = minute + (point.sampled ? 5 : 65);
   }
   return runs;
 }

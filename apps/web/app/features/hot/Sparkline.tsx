@@ -3,8 +3,7 @@ import type { HeatPoint } from "@aihot/contracts/site";
 import { areaPath, curvePath, heatRuns, type Pt } from "./curve";
 import { useT } from "../../lib/i18n";
 
-// Cover the same observed interval as the story's 24-hour view. Ranking updates are
-// irregular: the horizontal distance between two readings is elapsed time, not one slot.
+// Cover the same observed interval as the story's 24-hour view, including gaps.
 export function Sparkline({ points = [], className = "h-6 w-[88px]" }: { points?: HeatPoint[]; className?: string }) {
   const id = `spark${useId().replace(/[^\w-]/g, "")}`;
   const t = useT();

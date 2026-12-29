@@ -42,7 +42,7 @@ export const ENGINE_SCHEDULES: Scheduled[] = [
   { name: "content.translate", cron: "*/5 * * * *", run: () => translatePending(), quietHeartbeatMs: QUIET_HEARTBEAT_MS, hasWork: (r) => (asRecord(r).done?.length ?? 0) > 0 || Number(asRecord(r).quotes ?? 0) > 0 },
   // English for what the site shows in Chinese, on a site with an English edition (model calls, as above).
   { name: "content.english", cron: "2-59/5 * * * *", run: () => translateEnglish(), when: () => ENGLISH !== null, quietHeartbeatMs: QUIET_HEARTBEAT_MS, hasWork: (r) => Number(asRecord(r).stored ?? 0) > 0 || Number(asRecord(r).failed ?? 0) > 0 || Number(asRecord(r).calls ?? 0) > 0 },
-  { name: "hot.rank", cron: "*/5 * * * *", run: () => computeHotRanking(), quietHeartbeatMs: QUIET_HEARTBEAT_MS, hasWork: (r) => Boolean(asRecord(r).changed) },
+  { name: "hot.rank", cron: "*/5 * * * *", run: () => computeHotRanking(new Date(), "sample"), quietHeartbeatMs: QUIET_HEARTBEAT_MS, hasWork: (r) => Boolean(asRecord(r).changed) },
   { name: "hot.snapshot", cron: "2 * * * *", run: () => snapshotHeat() },
   { name: "stories.links", cron: "12 * * * *", run: linkRelatedStories },
   // Every issue that is due and not written yet, each from its edition time (site/site.ts EDITION_TIMES)

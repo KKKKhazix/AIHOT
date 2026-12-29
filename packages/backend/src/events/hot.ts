@@ -2,7 +2,7 @@
 // Each participant counts once per window (repeat collection does not add heat), decays with a
 // 24-hour half-life, and the source time (not collection time) places evidence in the window.
 import { COMMUNITY_FEEDS } from "@aihot/site";
-import { inBatches, sql, type Db } from "../db.ts";
+import { inBatches, sql, type Db, type Tx } from "../db.ts";
 import { notifyPublicCache } from "../lib/cache-notify.ts";
 import { pickRepresentative, REPRESENTATIVE_COLUMNS, type RepresentativeIdentity } from "../publication/representative.ts";
 import { evidenceCondition, listedCondition } from "../publication/scope.ts";
@@ -58,6 +58,8 @@ export async function storedHotRanking(db: Db = sql): Promise<HotRanking | null>
 export const HOT_RULE_VERSION = "heat-v1-48h-halflife24h";
 /** Evidence counts while its source time is this recent (grouping looks back as far for discussion posts). */
 export const HEAT_WINDOW_HOURS = 48;
+export const HEAT_HISTORY_MS = 7 * 86400_000;
+export const HEAT_SAMPLE_MS = 5 * 60_000;
 const HALF_LIFE_HOURS = 24;
 const MIN_PARTICIPANTS = 2;
 
@@ -183,17 +185,13 @@ export function heatIndex(heat: number): number {
   return Math.round(heat * 100) / 10; // one decimal on the 10× scale shown to readers
 }
 
-/**
- * Maximum interval before refreshing a populated ranking row on pure time-decay ticks so `/hot`
- * `computedAt`, 24-hour sparkline bounds, and rounded displayed heat never drift stale across quiet hours.
- */
+/** Refresh the full ranking at least hourly even when its entries only decay. */
 const HOT_DECAY_REFRESH_MS = 3600_000;
 
 /**
  * Whether a new hot ranking differs from the previously published one in any reader-visible field
- * beyond continuous exponential time-decay drift (`heat` and `trendPct`). Skipping redundant writes
- * and `lists` cache invalidations on decay-only 5-minute ticks avoids write amplification and
- * preserves API/SSR OriginCache hit rates.
+ * beyond continuous exponential time-decay drift (`heat` and `trendPct`). Every scheduled tick
+ * keeps the smaller heat samples even if the full ranking can be reused.
  */
 export function hotRankingChanged(prev: readonly HotEntry[] | null | undefined, next: readonly HotEntry[]): boolean {
   if (!prev || prev.length !== next.length) return true;
@@ -235,9 +233,30 @@ export function hotRankingChanged(prev: readonly HotEntry[] | null | undefined, 
 
 let nextPrune = 0;
 
-export async function computeHotRanking(at = new Date()): Promise<{ id: number; entries: number; changed: boolean }> {
+async function saveHeatSamples(tx: Tx, active: HeatRow[], at: Date) {
+  let written = 0;
+  for (let i = 0; i < active.length; i += 1000) {
+    const values = active.slice(i, i + 1000).map(r => ({
+      story_id: r.story_id, sampled_at: at, heat: heatIndex(r.heat), participants: r.participants,
+    }));
+    const inserted = await tx`INSERT INTO story_heat_samples ${tx(values)} ON CONFLICT (story_id, sampled_at) DO NOTHING`;
+    written += inserted.count;
+  }
+  return written;
+}
+
+export function pruneHeatSamples(now: Date) {
+  const cutoff = new Date(+now - HEAT_HISTORY_MS);
+  return inBatches(5000, limit => sql`DELETE FROM story_heat_samples WHERE ctid IN (
+    SELECT ctid FROM story_heat_samples WHERE sampled_at <= ${cutoff} LIMIT ${limit} FOR UPDATE)`);
+}
+
+/** Scheduled ticks sample all active stories. Administrative refreshes use the actual time and only rebuild the ranking. */
+export async function computeHotRanking(at = new Date(), mode: "refresh" | "sample" = "refresh"): Promise<{ id: number; entries: number; changed: boolean }> {
+  if (mode === "sample") at = new Date(Math.floor(+at / HEAT_SAMPLE_MS) * HEAT_SAMPLE_MS);
   const behind = behindSources(await sourceClocks(), at.getTime(), true);
-  const rows = (await heatRows(at, behind)).filter((r) => Number(r.participants) >= MIN_PARTICIPANTS && Number(r.editorial_participants) >= 1);
+  const active = await heatRows(at, behind);
+  const rows = active.filter((r) => Number(r.participants) >= MIN_PARTICIPANTS && Number(r.editorial_participants) >= 1);
   rows.sort((a, b) => Number(b.heat) - Number(a.heat) || (b.latest_at?.getTime() ?? 0) - (a.latest_at?.getTime() ?? 0) || Number(a.story_id) - Number(b.story_id));
 
   const entries: HotEntry[] = [];
@@ -315,22 +334,27 @@ export async function computeHotRanking(at = new Date()): Promise<{ id: number; 
       });
     }
   }
-  const [prior] = await sql<{ id: number; computed_at: Date; rule_version: string; entries: HotEntry[] }[]>`
-    SELECT id, computed_at, rule_version, entries FROM hot_rankings WHERE published ORDER BY computed_at DESC LIMIT 1`;
+  const [prior] = await sql<{ id: number; computed_at: Date; rule_version: string; entries: HotEntry[]; sampled: boolean }[]>`
+    SELECT id, computed_at, rule_version, entries,
+           EXISTS (SELECT 1 FROM story_heat_samples WHERE sampled_at = ${at}) AS sampled
+    FROM hot_rankings WHERE published ORDER BY computed_at DESC LIMIT 1`;
+  // Repeating a completed tick after more evidence arrives must not publish a different board for that sample.
+  if (mode === "sample" && prior?.sampled) return { id: prior.id, entries: prior.entries.length, changed: false };
   const decayRefresh = Boolean(prior && entries.length > 0 && at.getTime() - prior.computed_at.getTime() >= HOT_DECAY_REFRESH_MS);
   const changed = !prior || prior.rule_version !== HOT_RULE_VERSION || hotRankingChanged(prior.entries, entries) || decayRefresh;
-  let id: number;
-  if (changed) {
-    const [row] = await sql<{ id: number }[]>`
+  const id = await sql.begin(async tx => {
+    const sampled = mode === "sample" && await saveHeatSamples(tx, active, at);
+    // The notification is delivered on commit, after both the samples and any new ranking are visible.
+    if (changed || sampled) await notifyPublicCache("hot", tx);
+    if (!changed) return prior.id;
+    const [row] = await tx<{ id: number }[]>`
       INSERT INTO hot_rankings (computed_at, rule_version, entries, evidence, published)
       VALUES (${at}, ${HOT_RULE_VERSION}, ${sql.json(entries as never)},
               ${sql.json({ windowHours: HEAT_WINDOW_HOURS, halfLifeHours: HALF_LIFE_HOURS, minParticipants: MIN_PARTICIPANTS, candidates: rows.length } as never)}, true)
       RETURNING id`;
-    id = row!.id;
-    await notifyPublicCache("hot");
-  } else {
-    id = prior.id;
-  }
+    return row!.id;
+  });
+  if (mode === "sample") await pruneHeatSamples(at);
   // Keep a bounded history of rankings.
   if (Date.now() >= nextPrune) {
     await sql`DELETE FROM hot_rankings WHERE computed_at < now() - interval '30 days'`;
@@ -357,7 +381,7 @@ async function saveHeat(rows: HeatRow[], hour: Date): Promise<number> {
 }
 
 /**
- * Hourly heat snapshot for active stories (event page trend). An hour taken while a participant's
+ * Hourly snapshot for the original hourly API fields. An hour taken while a participant's
  * source was behind is marked incomplete (the charts leave it out) and recomputed once the sources
  * have fetched past it: values are deterministic from the signals, which carry the source's time.
  */
@@ -377,12 +401,39 @@ export async function snapshotHeat(at = new Date()): Promise<{ stories: number; 
   return { stories: rows.length, repaired };
 }
 
-export const HEAT_HISTORY_MS = 7 * 86400_000;
-
 export interface HeatReading {
   hour: Date;
   heat: number;
   participants: number;
+}
+
+/** The first retained tick separates the old archive from regular sampling during rollout.
+ * On decay-only ticks the published order is unchanged. Advance its readings together, only
+ * if this is still the newest edition (a caller may already hold an older snapshot). */
+export async function heatWindow(ranking: HotRanking | null) {
+  const ids = ranking?.entries.map(e => e.storyId) ?? [];
+  const result = await sql<Array<{ first: Date | null; last: Date | null; story_id: number | null; heat: number }>>`
+    WITH ticks AS (
+      SELECT min(sampled_at) AS first, max(sampled_at) AS last FROM story_heat_samples
+    )
+    SELECT ticks.first, ticks.last, s.story_id, s.heat FROM ticks
+    LEFT JOIN story_heat_samples s ON s.sampled_at = ticks.last AND s.story_id = ANY(${ids}::bigint[])
+      AND ticks.last > ${ranking?.computedAt ?? null}::timestamptz
+      AND (SELECT id FROM hot_rankings WHERE published ORDER BY computed_at DESC LIMIT 1) = ${ranking?.id ?? null}`;
+  const { first, last } = result[0]!;
+  if (!ranking || !last || result[0]!.story_id === null || result.length !== ids.length) return { first, ranking };
+  const heat = new Map(result.map(r => [r.story_id, r.heat]));
+  const entries = ranking.entries.map(e => ({ ...e, heat: heat.get(e.storyId)! }));
+  return { first, ranking: { ...ranking, computedAt: last.toISOString(), entries } };
+}
+
+/** The hot page reads at most one day for ten stories, the detail at most a week for one. */
+export async function sampledHeat(storyIds: number[], start: Date, end: Date) {
+  const rows = await sql<Array<HeatReading & { story_id: number }>>`
+    SELECT story_id, sampled_at AS hour, heat, participants FROM story_heat_samples
+    WHERE story_id = ANY(${storyIds}::bigint[]) AND sampled_at >= ${start} AND sampled_at <= ${end}
+    ORDER BY story_id, sampled_at`;
+  return Map.groupBy(rows, r => r.story_id);
 }
 
 /** Read one batch of complete hours for the chart and the original hourly fields. */
@@ -400,13 +451,12 @@ export interface RankedReading extends HeatReading {
 }
 
 /**
- * Published readings strictly before this round. Take the preceding round too to tell if a
+ * Archived readings strictly before regular sampling. Take the preceding round too to tell if a
  * story was on the list at the left edge. LEAD runs before expanding the entries: even an
  * empty list ends the preceding tenures. The current round comes from the visibility-checked
  * ranking itself, avoiding both stale representatives and a millisecond vs microsecond cutoff.
  */
-export async function queryRankingHistory({ computedAt }: HotRanking) {
-  const end = new Date(computedAt);
+export async function queryRankingHistory(end: Date) {
   const start = new Date(+end - HEAT_HISTORY_MS);
   const rows = await sql<Array<RankedReading & { story_id: number }>>`
     WITH rounds AS (

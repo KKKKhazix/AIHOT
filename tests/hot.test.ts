@@ -31,10 +31,10 @@ async function source(key: string, opts: { mode?: string; owner?: string; create
 }
 
 let n = 0;
-async function signal(story: number, sourceId: string, hoursBefore: number, opts: { author?: string; kind?: string; withdrawn?: boolean; role?: string | null; composite?: boolean; standalone?: boolean } = {}) {
+async function signal(story: number, sourceId: string, hoursBeforeOrAt: number | Date, opts: { author?: string; kind?: string; withdrawn?: boolean; role?: string | null; composite?: boolean; standalone?: boolean } = {}) {
   n += 1;
   const id = `${T}-a${n}`;
-  const at = new Date(AT.getTime() - hoursBefore * H);
+  const at = hoursBeforeOrAt instanceof Date ? hoursBeforeOrAt : new Date(AT.getTime() - hoursBeforeOrAt * H);
   await sql`INSERT INTO articles (id, source_id, identity_key, url, title, author, discovered_at, timeline_at)
             VALUES (${id}, ${sourceId}, ${id}, ${`https://example.org/${id}`}, ${id}, ${opts.author ?? null}, ${at}, ${at})`;
   const [analysis] = await sql`INSERT INTO analyses (article_id,input_revision,origin,output)
@@ -434,4 +434,101 @@ test("hot cards and stories share published peaks, using complete hourly totals 
   const off = (await loadStoryDetail(id, time(63), later))!;
   assert.equal(off.whyHot.rank, null);
   assert.deepEqual(off.heatHistory, [...detail.heatHistory!, point(60, 176, 12)]);
+});
+
+test("five-minute samples cover every active story even when the ranking stays unchanged", async (t) => {
+  setCacheNotifyConnectedForTest(false);
+  t.after(() => setCacheNotifyConnectedForTest(null));
+  await sql`DELETE FROM hot_rankings`;
+  const start = Math.floor(Date.now() / H) * H - H;
+  const time = (minutes: number, ms = 0) => new Date(start + minutes * 60_000 + ms);
+  const createdAt = time(-8 * 24 * 60);
+  const a = await source("tick-a", { createdAt });
+  const b = await source("tick-b", { createdAt });
+  const top = [];
+  for (let i = 0; i < 10; i++) {
+    const id = await story();
+    top.push(id);
+    await signal(id, a, time(-24));
+    if (i < 9) await signal(id, b, time(-24));
+  }
+  const eleventh = await story();
+  await signal(eleventh, a, time(-120));
+  await signal(eleventh, b, time(-120));
+  const single = await story();
+  await signal(single, a, time(-120));
+  await sql`INSERT INTO story_heat_hourly (story_id, hour, heat, participants) VALUES
+    (${single}, ${time(-60)}, 9.7, 1), (${single}, ${time(0)}, 99, 1)`;
+
+  // The last legacy board contains the older pair at rank 10. A new participant displaces it.
+  await computeHotRanking(time(-5));
+  await signal(top[9]!, b, time(-24));
+  const first = await computeHotRanking(time(0, 105), "sample");
+  assert.equal(first.changed, true);
+  assert.equal(first.entries, 10);
+  const quiet = await computeHotRanking(time(5, 220), "sample");
+  assert.equal(quiet.changed, false);
+  assert.equal(quiet.id, first.id);
+
+  const board = await loadHot();
+  const home = (await loadHotStrip())![0]!;
+  const leader = (await loadStoryDetail(top[0]!, time(6)))!;
+  const card = board.entries[0]!;
+  assert.equal(board.computedAt, time(5).toISOString());
+  assert.equal(card.story.publicId, leader.publicId);
+  assert.equal(card.heat, 19.7);
+  assert.deepEqual(leader.whyHot.rankingHeat, { heat: card.heat, computedAt: board.computedAt });
+  assert.equal(home.computedAt, board.computedAt);
+  assert.equal(home.heat, card.heat);
+  const sample = (minutes: number, heat: number, participants: number) =>
+    ({ hour: time(minutes).toISOString(), heat, participants, sampled: true });
+  assert.deepEqual(card.heatHistory, [
+    { hour: time(-5).toISOString(), heat: 19.8, participants: 2 }, sample(0, 19.8, 2), sample(5, 19.7, 2),
+  ]);
+  assert.deepEqual(home.heatHistory, card.heatHistory);
+  assert.deepEqual(leader.heatHistory, card.heatHistory);
+  const off = (await loadStoryDetail(eleventh, time(6)))!;
+  assert.equal(off.whyHot.rank, null);
+  assert.deepEqual(off.heatHistory?.slice(-2), [sample(0, 18.9, 2), sample(5, 18.8, 2)]);
+
+  // Late reports would now put the solo story first. Replaying the same tick must leave
+  // both the published board and its samples intact.
+  await signal(single, a, time(4));
+  await signal(single, b, time(4));
+  const replay = await computeHotRanking(time(7), "sample");
+  assert.equal(replay.changed, false);
+  assert.equal(replay.id, first.id);
+  const solo = (await loadStoryDetail(single, time(8)))!;
+  assert.equal(solo.whyHot.rank, null);
+  assert.deepEqual(solo.heatHistory, [
+    { hour: time(-60).toISOString(), heat: 9.7, participants: 1 }, sample(0, 9.4, 1), sample(5, 9.4, 1),
+  ]);
+  const refresh = await computeHotRanking(time(8));
+  assert.equal(refresh.changed, true, "administrative refreshes can still update the ranking");
+  const updated = (await loadHot()).entries[0]!;
+  assert.equal(updated.story.publicId, solo.publicId);
+  assert.equal(updated.heatHistory!.at(-1)!.hour, time(8).toISOString());
+  assert.equal(updated.heatHistory!.at(-1)!.heat, updated.heat);
+  const samples = await sql`SELECT sampled_at FROM story_heat_samples WHERE story_id = ${single} ORDER BY sampled_at`;
+  assert.deepEqual(samples.map(r => r.sampled_at), [time(0), time(5)]);
+
+  // A gap in the new cadence cannot be filled with a legacy hourly reading.
+  await sql`INSERT INTO story_heat_hourly (story_id, hour, heat, participants) VALUES (${single}, ${time(60)}, 999, 1)`;
+  await computeHotRanking(time(65), "sample");
+  const afterGap = (await loadStoryDetail(single, time(66)))!;
+  assert.deepEqual(afterGap.heatHistory!.map(p => p.hour), [-60, 0, 5, 65].map(m => time(m).toISOString()));
+  assert.equal(afterGap.heatHistory!.at(-1)!.participants, 2);
+});
+
+test("the five-minute tick expires samples exactly seven days old even when no story is active", async () => {
+  const now = new Date(+AT + 30 * 24 * H);
+  const cutoff = new Date(+now - 7 * 24 * H);
+  const kept = new Date(+cutoff + 5 * 60_000);
+  const inactive = await story();
+  await signal(inactive, await source("expired-tick"), new Date(+now - 48 * H));
+  await sql`INSERT INTO story_heat_samples (story_id, sampled_at, heat, participants) VALUES
+    (${inactive}, ${cutoff}, 10, 1), (${inactive}, ${kept}, 9, 1)`;
+  await computeHotRanking(now, "sample");
+  const samples = await sql`SELECT sampled_at FROM story_heat_samples WHERE story_id = ${inactive}`;
+  assert.deepEqual(samples.map(r => r.sampled_at), [kept]);
 });

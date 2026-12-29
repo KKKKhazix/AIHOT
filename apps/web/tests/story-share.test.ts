@@ -9,10 +9,10 @@ import { fakeApi, FIXTURE_AT, startWebServer, visit, type WebServer } from "./we
 
 const hourly = [155, 178.8, 189.8].map((heat, i) => ({ hour: `2026-10-04T0${i}:00:00Z`, heat, participants: 25 }));
 const cached = { hour: "2026-10-04T02:15:00Z", heat: 198.4, participants: 26 };
-const peak = { hour: "2026-10-04T02:20:00Z", heat: 207.9, participants: 27 };
-const clicked = { hour: "2026-10-04T02:35:00Z", heat: 206.4, participants: 27 };
+const peak = { hour: "2026-10-04T02:20:00Z", heat: 207.9, participants: 27, sampled: true };
+const clicked = { hour: "2026-10-04T02:35:00Z", heat: 206.4, participants: 27, sampled: true };
 const boardHistory = [...hourly, cached, peak, clicked];
-const newer = { hour: "2026-10-04T02:55:00Z", heat: 215.1, participants: 28 };
+const newer = { hour: "2026-10-04T02:55:00Z", heat: 215.1, participants: 28, sampled: true };
 const story: StoryDetail = {
   publicId: "share-event", title: "事件标题", digest: "事件综述。", status: "active", sourceCount: 1, reportCount: 1,
   firstReportAt: FIXTURE_AT, latestAt: FIXTURE_AT, digestUpdatedAt: FIXTURE_AT, summary: null, excerpt: null, latest: null, latestReport: null,
@@ -37,6 +37,14 @@ before(async () => {
     if (route === "/api/site/timeline") return {
       filters: { channel: "all", category: null, tag: null }, cards: [], nextCursor: null, dayCounts: {},
       hot: [{ ...entry, computedAt, heatHistory: boardHistory, storyPublicId: story.publicId, title: story.title }],
+    };
+    if (route === "/api/site/stories/active") return {
+      ...story, publicId: "active", whyHot: { ...story.whyHot, rank: null, rankingHeat: undefined },
+      heatHistory: Array.from({ length: 7 * 24 * 12 }, (_, i) => {
+        const minutesAgo = 7 * 24 * 60 - (i + 1) * 5;
+        const hour = new Date(Date.parse(clicked.hour) - minutesAgo * 60_000).toISOString();
+        return { ...clicked, hour, heat: i === 0 ? 256.4 : minutesAgo === 12 * 60 ? 230.2 : 206.4 };
+      }),
     };
     // Exercise both cache orders: the Chinese detail predates the peak, the English one has a later, higher peak.
     if (url.pathname === `/api/site/stories/${story.publicId}`) return story;
@@ -120,7 +128,11 @@ test("hot links keep the clicked ranking across a mismatched story cache without
     t.after(() => page.close());
     for (const from of ["/hot", "/"]) {
       await visit(page, web.origin + prefix + from);
-      if (from === "/hot") await expect(page.locator("main article").first()).toContainText("208");
+      if (from === "/hot") {
+        const lead = page.locator("main article").first();
+        await expect(lead).toContainText("208");
+        await expect(lead.getByRole("img")).toHaveAttribute("aria-label", /missing|缺少数据/);
+      }
       await page.locator(`main a[href="${prefix}${path}"]`).first().click({ timeout: 5000 });
       await expect(page).toHaveURL(web.origin + prefix + path);
       const stat = page.locator("#event-heat dd").first();
@@ -143,6 +155,26 @@ test("hot links keep the clicked ranking across a mismatched story cache without
       await expect(chart).toHaveAttribute("aria-label", prefix ? /215/ : /198/);
     }
   }
+});
+
+test("a phone can inspect five-minute readings across a full week off the list", async t => {
+  const page = await browser.newPage({ viewport: { width: 320, height: 700 }, isMobile: true, hasTouch: true });
+  t.after(() => page.close());
+  await visit(page, web.origin + "/story/active");
+  const panel = page.locator("#event-heat");
+  const chart = panel.getByRole("img");
+  await expect(chart).toHaveAttribute("aria-label", /230/);
+  await chart.tap();
+  await expect(chart).toContainText("22:35");
+  await expect(chart).toContainText("230.2");
+  await chart.press("ArrowRight");
+  await expect(chart).toContainText("22:40");
+  await panel.getByRole("tab", { name: "7 天" }).tap();
+  await expect(chart).toHaveAttribute("aria-label", /256/);
+  await chart.press("ArrowRight");
+  await expect(chart).toContainText("10:35");
+  await expect(chart).toContainText("206.4");
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
 });
 
 test("dismissing system share is silent, other failures fall back to the clean link", async t => {

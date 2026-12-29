@@ -29,6 +29,8 @@ test("housekeeping expires operational history, 3d collection receipts, and >30d
   const [story] = await sql`INSERT INTO stories (public_id,title) VALUES (gen_random_uuid(),'heat') RETURNING id`;
   await sql`INSERT INTO story_heat_hourly (story_id,hour,heat,participants) VALUES
     (${story.id},${ago(31)},2,2), (${story.id},${ago(30)},1,1)`;
+  await sql`INSERT INTO story_heat_samples (story_id,sampled_at,heat,participants) VALUES
+    (${story.id},${ago(7)},2,2), (${story.id},${ago(6)},1,1)`;
   await sql`INSERT INTO receipts (logical_key,service,purpose,status,response,received_at) VALUES
     ('cold','jina','source_listing','received','{"body":"cold"}',${ago(4)}),
     ('warm','jina','source_listing','received','{"body":"warm"}',${ago(3)})`;
@@ -54,6 +56,7 @@ test("housekeeping expires operational history, 3d collection receipts, and >30d
   assert.equal(first.deletedFetchRuns, 3);
   assert.equal(first.deletedIngestEvents, 5001);
   assert.equal(first.deletedStoryHeat, 1);
+  assert.equal(first.deletedHeatSamples, 1);
   assert.equal(first.prunedReceiptPayloads, 1);
   assert.equal(first.prunedHotSignalPayloads, 2);
   assert.equal(first.compactedDeliveryPayloads, 1);
@@ -62,6 +65,7 @@ test("housekeeping expires operational history, 3d collection receipts, and >30d
   assert.deepEqual((await sql`SELECT detail FROM fetch_runs ORDER BY id`).map(r => r.detail.n), [1,3,8,5,6]);
   assert.deepEqual((await sql`SELECT client FROM ingest_events`).map(r => r.client), ["keep"]);
   assert.deepEqual((await sql`SELECT hour FROM story_heat_hourly`).map(r => r.hour), [ago(30)]);
+  assert.deepEqual((await sql`SELECT sampled_at FROM story_heat_samples`).map(r => r.sampled_at), [ago(6)]);
   assert.deepEqual((await sql`SELECT response FROM receipts ORDER BY logical_key`).map(r => r.response),
     [{ _archived: true }, { body: "warm" }]);
   assert.deepEqual((await sql`SELECT payload FROM deliveries ORDER BY dedupe_key`).map(r => r.payload),

@@ -10,7 +10,6 @@ import { isCrawlerUserAgent } from "../lib/hydration";
 import { pageReuse } from "../lib/page-reuse";
 import { breadcrumbLd, listPath, pageMeta, siteUrl } from "../lib/seo";
 import { IconArrowUpRight, IconCode, IconPlug, IconRss } from "../components/icons";
-import { Kicker } from "../components/ui/Kicker";
 import { ShareButton } from "../components/ui/ShareButton";
 import { AsideCard, MoreLink, ReadingLayout } from "../components/ui/Page";
 import { AGENT_PARTS, GUIDE_CLIENTS, TAG } from "../features/agent/module-parts";
@@ -31,9 +30,9 @@ const V = PUBLIC_INTERFACE_VERSION;
 /** The ways in, the modules' first. The chooser's cards are the tabs: `?tab=` (the first is the default and not written). */
 const TRACKS: AgentTrack[] = [
   ...AGENT_PARTS.flatMap((p) => p.tracks ?? []),
-  { key: "mcp", name: "MCP", short: "MCP", pitch: L(`填一个地址，多出 ${mcpToolCount()} 个工具`, `Add one URL, get ${mcpToolCount()} new tools`), fit: L("Claude 桌面版、Cursor 等远程 MCP 客户端", "Claude Desktop, Cursor and other remote MCP clients"), icon: IconPlug, Panel: McpPanel },
-  { key: "rss", name: "RSS", short: "RSS", pitch: L("复制地址，用阅读器订阅", "Copy a feed URL into your reader"), fit: L("Reeder、Folo、Inoreader、n8n", "Reeder, Folo, Inoreader, n8n"), icon: IconRss, Panel: RssPanel },
-  { key: "api", name: "REST API", short: "API", pitch: L("匿名 GET，自己写程序取数", "Anonymous GET requests from your own code"), fit: L("脚本、机器人、小程序、看板", "Scripts, bots, mini apps, dashboards"), icon: IconCode, Panel: ApiPanel, anchors: ["agent-api-recovery"] },
+  { key: "mcp", name: "MCP", pitch: L(`填一个地址，多出 ${mcpToolCount()} 个工具`, `Add one URL, get ${mcpToolCount()} new tools`), fit: L("Claude 桌面版、Cursor 等远程 MCP 客户端", "Claude Desktop, Cursor and other remote MCP clients"), icon: IconPlug, Panel: McpPanel },
+  { key: "rss", name: "RSS", pitch: L("复制地址，用阅读器订阅", "Copy a feed URL into your reader"), fit: L("Reeder、Folo、Inoreader、n8n", "Reeder, Folo, Inoreader, n8n"), icon: IconRss, Panel: RssPanel },
+  { key: "api", name: "REST API", pitch: L("匿名 GET，自己写程序取数", "Anonymous GET requests from your own code"), fit: L("脚本、机器人、小程序、看板", "Scripts, bots, mini apps, dashboards"), icon: IconCode, Panel: ApiPanel, anchors: ["agent-api-recovery"] },
 ];
 const FIRST = TRACKS[0]!.key;
 const tabKey = (key: string | null) => key && TRACKS.some(w => w.key === key) ? key : FIRST;
@@ -83,8 +82,8 @@ function tabMeta(tab: string, track: AgentTrack | undefined, locale: Locale): { 
     return {
       title,
       description: t(
-        `把 ${SITE.name} 接进你的 Agent：${TRACKS.map((w) => w.name).join("、")} ${WAYS.zh}种方式，匿名只读，无需 API Key，一分钟接好。`,
-        `Plug ${SITE.name} into your agent: ${namesEn(TRACKS.map((w) => w.name))}, ${WAYS.en} ways in. Anonymous and read-only, no API key, set up in a minute.`,
+        `把 ${SITE.name} 接进你的 Agent：${TRACKS.map((w) => w.name).join("、")} ${WAYS.zh}种方式，匿名只读，无需 API Key。`,
+        `Plug ${SITE.name} into your agent: ${namesEn(TRACKS.map((w) => w.name))}, ${WAYS.en} ways in. Anonymous and read-only, no API key.`,
       ),
     };
   }
@@ -277,19 +276,18 @@ export default function AgentPage() {
     <PhoneBar back={{ to: "/more", label: L("我的", "Me") }} title={t("Agent 接入", "For Agents")} actions={<ShareButton {...share} iconOnly />} />
     <ReadingLayout aside={aside}>
       <header className="lg:pt-5">
-        <div className="flex items-center justify-between">
-          <Kicker>{t("AGENT 接入", "For Agents")}</Kicker>
+        <div className="flex items-center justify-between gap-3">
+          <h1 data-page-title="" className="text-ui-title-4 font-semibold leading-[1.3] text-ink sm:text-ui-title-6">{t(`把 ${SITE.name} 接进你的 Agent`, `Plug ${SITE.name} into your agent`)}</h1>
           <ShareButton {...share} className="hidden lg:block" />
         </div>
-        <h1 data-page-title="" className="mt-4 text-ui-title-4 font-semibold leading-[1.3] text-ink sm:text-ui-title-6">{t(`把 ${SITE.name} 接进你的 Agent`, `Plug ${SITE.name} into your agent`)}</h1>
-        <p className="mt-3 max-w-[40em] text-ui-body leading-[1.8] text-ink-3">{t(`${TRACKS.map((w) => w.short).join("、")} ${WAYS.zh}种方式读的是同一份数据：精选、热点、日报、周报和月报，按你用的工具选一种就行。全部匿名只读，不用注册，也不用 API Key。`, `${namesEn(TRACKS.map((w) => w.short))}: ${WAYS.en} ways to read the same data, from top picks and trending stories to the daily, weekly and monthly reports. Pick whichever suits the tools you use. All anonymous and read-only: no sign-up, no API key.`)}</p>
+        <p className="mt-3 text-ui-body leading-[1.8] text-ink-3">{t("可读取精选、热点、日报、周报和月报。", "Read top picks, trending stories, and daily, weekly and monthly reports.")}</p>
         <div className="mt-4 flex flex-wrap items-center gap-2">
           <span className={`${chip} ${healthy ? "text-ok" : "text-hot"}`}>
             <span className={`size-1.5 rounded-full ${healthy ? "bg-ok" : "bg-hot"}`} aria-hidden="true" />
             {healthy ? t("服务正常", "Service OK") : t("服务异常", "Service issues")}
           </span>
           <span className={chip}>{t("版本 ", "Version ")}<span className="mono text-ink-2">{V}</span></span>
-          <span className={chip}>{t("匿名只读 · 无需 Key", "Anonymous, read-only · No API key needed")}</span>
+          <span className={chip}>{t("匿名只读 · 无需 API Key", "Anonymous, read-only · No API key needed")}</span>
         </div>
       </header>
 
@@ -312,11 +310,8 @@ export default function AgentPage() {
               }}
               className={`press group flex flex-col rounded-card border p-3.5 sm:p-4 ${on ? "border-accent/50 bg-accent-softer shadow-[inset_0_0_0_1px_var(--accent)]" : "border-line bg-surface shadow-[var(--shadow-card)] hover:border-line-strong hover:shadow-[var(--shadow-card-hover)]"}`}
             >
-              <span className="flex items-center justify-between gap-2">
-                <span className={`grid size-9 place-items-center rounded-control transition-colors ${on ? "bg-accent text-accent-contrast" : "bg-bg-sunk text-ink-3 group-hover:text-ink"}`}>
-                  <w.icon size={18} />
-                </span>
-                {w.badge && <span className="inline-flex h-[18px] items-center rounded-full bg-accent-soft px-2 text-ui-caption-sm font-medium text-accent">{t(w.badge)}</span>}
+              <span className={`grid size-9 place-items-center rounded-control transition-colors ${on ? "bg-accent text-accent-contrast" : "bg-bg-sunk text-ink-3 group-hover:text-ink"}`}>
+                <w.icon size={18} />
               </span>
               <span className="mt-3 text-ui-body-plus font-semibold text-ink">{w.name}</span>
               <span className="mt-1 text-ui-label leading-snug text-ink-2">{t(w.pitch)}</span>

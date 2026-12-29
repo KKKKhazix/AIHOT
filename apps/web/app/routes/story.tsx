@@ -19,7 +19,7 @@ import { storyReading } from "../features/hot/ranking";
 import { HeatChart } from "../features/story/HeatChart";
 import { sessionCache } from "../lib/session-cache";
 import { isReload } from "../lib/restore";
-import { Badge, SelectedBadge } from "../components/ui/Badge";
+import { SelectedBadge } from "../components/ui/Badge";
 import { PillTabs } from "../components/ui/Tabs";
 import { Select } from "../components/ui/Controls";
 import { IconCalendar, IconChevronRight, IconClock, IconDoc, IconUsers } from "../components/icons";
@@ -81,12 +81,6 @@ export function meta({ loaderData, location }: Route.MetaArgs) {
     ],
   });
 }
-
-const STATUS = {
-  active: { label: L("持续更新", "Developing"), tone: "hot" },
-  watching: { label: L("观察中", "Watching"), tone: "amber" },
-  settled: { label: L("历史事件", "Past story"), tone: "neutral" },
-} as const;
 
 // Section anchors keep the old page's ids so shared links still land in the right place.
 const SECTIONS = { overview: "event-overview", reports: "event-reports", heat: "event-heat" } as const;
@@ -198,7 +192,6 @@ export default function StoryPage() {
   useEffect(() => {
     if (filter !== "all" || order !== "desc" || viewCache.peek(entry)) viewCache.set(entry, { savedAt: Date.now(), filter, order });
   }, [entry, filter, order]);
-  const status = STATUS[story.status];
   // A settled story nobody watched (history pages) has no heat to explain or chart.
   const observed = story.status !== "settled" || points.length > 0 || story.whyHot.participants48h > 0 || rank !== null;
   const sections = observed ? [SECTIONS.overview, SECTIONS.reports, SECTIONS.heat] : [SECTIONS.overview, SECTIONS.reports];
@@ -228,11 +221,11 @@ export default function StoryPage() {
   const newest = story.latestReport;
   const overview = story.digest
     ? {
-        label: t("AI 综述", "AI summary"),
+        title: t("AI 综述", "AI summary"),
         text: story.digest,
         note: story.digestUpdatedAt
-          ? t(`AI 根据报道生成 · ${relativeTime(story.digestUpdatedAt)}更新`, `Written by AI from the coverage · updated ${relativeTime(story.digestUpdatedAt, undefined, "en")}`)
-          : t("AI 根据报道生成", "Written by AI from the coverage"),
+          ? t(`${relativeTime(story.digestUpdatedAt)}更新`, `Updated ${relativeTime(story.digestUpdatedAt, undefined, "en")}`)
+          : null,
       }
     : story.summary
       ? { label: t("事件摘要", "Story summary"), text: story.summary, note: null }
@@ -264,12 +257,7 @@ export default function StoryPage() {
       </div>
 
       <header className="max-w-[960px] pt-3 lg:pt-0">
-        <div className="flex items-center gap-2 text-ui-caption text-ink-4">
-          {/* A settled story is past, not trending: its badge alone says so. */}
-          {story.status !== "settled" && t("热点事件", "Trending story")}
-          <Badge tone={status.tone}>{t(status.label)}</Badge>
-        </div>
-        <h1 data-page-title="" className="mt-2.5 text-ui-title-3 font-bold leading-[1.5] tracking-[-0.01em] text-ink lg:mt-3 lg:text-ui-display-2 lg:font-[730]">{story.title}</h1>
+        <h1 data-page-title="" className="text-ui-title-3 font-bold leading-[1.5] tracking-[-0.01em] text-ink lg:text-ui-display-2 lg:font-[730]">{story.title}</h1>
         <div className="mt-3 flex flex-wrap items-center gap-x-5 gap-y-1 text-ui-caption-lg text-ink-3">
           <span className="inline-flex items-center gap-1.5">
             <IconDoc size={15} className="text-ink-4" />
@@ -325,7 +313,7 @@ export default function StoryPage() {
       <div className="mt-5 grid grid-cols-[minmax(0,1fr)] items-start gap-4 lg:mt-6 lg:gap-6 side:grid-cols-[minmax(0,1fr)_300px] 2xl:grid-cols-[minmax(0,1fr)_340px]">
         {/* Below side (phones and narrow desktops) the main column dissolves so the rail's cards can sit between its sections. */}
         <div className="contents side:flex side:min-w-0 side:flex-col side:gap-6">
-          <Panel id={SECTIONS.overview} title={t("先了解这件事", "The story so far")} right={overview?.label} className="order-1">
+          <Panel id={SECTIONS.overview} title={overview?.title ?? t("先了解这件事", "The story so far")} right={overview?.label} className="order-1">
             {overview ? (
               <>
                 <p className="whitespace-pre-line text-ui-body leading-[1.85] text-ink-2"><MentionText runs={overviewRuns} /></p>
@@ -385,7 +373,6 @@ export default function StoryPage() {
           <Panel
             id={SECTIONS.reports}
             title={t("报道时间线", "Coverage timeline")}
-            sub={t("沿着报道，了解事件的不同侧面。", "Follow the coverage to see the story from different sides.")}
             className="order-4"
             right={
               <Select value={order} onChange={(e) => setOrder(e.target.value as "desc" | "asc")} aria-label={t("报道时间线排序", "Sort coverage timeline")}>
@@ -484,8 +471,7 @@ export default function StoryPage() {
           )}
           {story.officialReports.length > 0 && (
             <RailCard title={t("官方一手", "Official")} right={t(`${officialCount} 篇`, `${officialCount} ${officialCount === 1 ? "report" : "reports"}`)}>
-              <p className="text-ui-caption text-ink-4">{t("直接了解当事方的说法", "Straight from those involved")}</p>
-              <ul className="mt-1 divide-y divide-line-soft">
+              <ul className="divide-y divide-line-soft">
                 {story.officialReports.slice(0, 5).map((r) => (
                   <li key={r.id} className="py-3">
                     <div className="truncate text-ui-caption-md text-ink-4">{r.source.name}</div>
@@ -510,27 +496,28 @@ export default function StoryPage() {
               </div>
             </RailCard>
           )}
-          <RailCard title={t("事件记录", "About this story")} className="hidden side:block">
-            <dl className="space-y-2 text-ui-caption-lg">
-              {story.firstReportAt && (
-                <div className="flex justify-between gap-3">
-                  <dt className="text-ink-4">{t("最早报道", "First reported")}</dt>
-                  <dd className="num text-ink-2">
-                    <time dateTime={story.firstReportAt}>{monthDayTime(story.firstReportAt, locale)}</time>
-                  </dd>
-                </div>
-              )}
-              {story.latestAt && (
-                <div className="flex justify-between gap-3">
-                  <dt className="text-ink-4">{t("最近更新", "Last updated")}</dt>
-                  <dd className="num text-ink-2">
-                    <time dateTime={story.latestAt}>{monthDayTime(story.latestAt, locale)}</time>
-                  </dd>
-                </div>
-              )}
-            </dl>
-            <p className="mt-3 border-t border-line-soft pt-3 text-ui-caption leading-relaxed text-ink-4">{t("同一事件的报道集中在这里，新的进展会继续补充。", "All the reports on this story are gathered here, and new updates will be added as they come.")}</p>
-          </RailCard>
+          {(story.firstReportAt || story.latestAt) && (
+            <RailCard title={t("事件记录", "About this story")} className="hidden side:block">
+              <dl className="space-y-2 text-ui-caption-lg">
+                {story.firstReportAt && (
+                  <div className="flex justify-between gap-3">
+                    <dt className="text-ink-4">{t("最早报道", "First reported")}</dt>
+                    <dd className="num text-ink-2">
+                      <time dateTime={story.firstReportAt}>{monthDayTime(story.firstReportAt, locale)}</time>
+                    </dd>
+                  </div>
+                )}
+                {story.latestAt && (
+                  <div className="flex justify-between gap-3">
+                    <dt className="text-ink-4">{t("最近更新", "Last updated")}</dt>
+                    <dd className="num text-ink-2">
+                      <time dateTime={story.latestAt}>{monthDayTime(story.latestAt, locale)}</time>
+                    </dd>
+                  </div>
+                )}
+              </dl>
+            </RailCard>
+          )}
         </aside>
       </div>
     </div>

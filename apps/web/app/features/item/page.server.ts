@@ -7,7 +7,7 @@ import { titleCacheSeconds } from "../../lib/seo";
 import { attachServerBody } from "./ssr-body";
 
 /**
- * 事件后续 in the first HTML: how search engines reach the event page. An event without any answers 404.
+ * 相关报道 in the first HTML: how search engines reach the event page. An event without any answers 404.
  * A page that leads its row lists the row's facts above, so they are left out of it, by fact.
  */
 function loadFollowups(item: SiteItemDetail, locale: Locale, signal: AbortSignal): Promise<StoryFollowupsResponse | null> {

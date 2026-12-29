@@ -597,8 +597,7 @@ export function ReportPaper({ report, index, issueTitle }: { report: ReportDetai
       <Neighbours report={report} index={index} />
       {!daily && <History report={report} index={index} />}
       <footer className="py-10 text-center">
-        <div className={`text-ui-label font-semibold ${t("tracking-[0.6em]", "uppercase tracking-[0.08em]")} text-ink-4`}>{t("（本期完）", "— End of issue —")}</div>
-        <p className="mt-3 text-ui-caption text-ink-4">
+        <p className="text-ui-caption text-ink-4">
           {t(
             <>{`${SITE.name} `}{REPORT_NAMES[report.kind]}根据公开报道自动{daily ? "整理" : "汇总"}，每条都附原文 ·{" "}</>,
             <>{`${SITE.name} ${kindName(report.kind, locale)} is ${daily ? "compiled" : "summarized"} automatically from public reporting, with every item linked to its source · `}</>,

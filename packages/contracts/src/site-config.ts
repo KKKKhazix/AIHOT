@@ -44,7 +44,7 @@ export interface EnglishEdition {
   footerNote: string | null;
   /** Search keywords for the home page's structured data. */
   keywords: string[];
-  feedback: { lead: string; example: string; emailHint: string };
+  feedback: { example: string; emailHint: string };
   /** What the model's one-line reason is called (ITEM_COPY.reasonLabel). */
   reasonLabel: string;
   /** "Daily at 08:00 (GMT+8)": when each report comes out, in a sentence. */

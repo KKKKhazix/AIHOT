@@ -138,7 +138,6 @@ export default function TopicsPage() {
       <PhoneBar back={BACK} title={t("主题", "Topics")} actions={!needle && <ShareButton {...share} iconOnly />} />
       <header className="mx-auto max-w-2xl pb-6 pt-7 text-center lg:pb-10 lg:pt-10">
         <h1 data-page-title="" className="text-ui-title-1 font-bold leading-tight tracking-tight text-ink lg:text-ui-title-6">{history ? t("你想了解什么的历史？", "What would you like to explore?") : t("浏览主题", "Browse topics")}</h1>
-        {history && <p className="mt-2.5 text-ui-body-sm leading-relaxed text-ink-3 lg:text-ui-body-lg">{t("从最初的想法，到今天的样子。", "Follow an idea from its origins to the latest developments.")}</p>}
         <form className="mt-5 flex items-center gap-3 rounded-card border border-line-strong bg-surface px-4 py-1 text-accent focus-within:border-accent lg:mt-6" role="search"
           onSubmit={e => {
             e.preventDefault();

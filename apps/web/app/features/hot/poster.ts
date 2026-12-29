@@ -13,7 +13,6 @@ export async function hotPoster(hot: HotResponse, locale: Locale, title: string)
     path: "/hot", locale,
     stamp: `${beijingDate(at)}  ${beijingTime(at)} ${t("北京时间", "GMT+8")}`,
     footer: t("扫码查看最新热点榜", "Scan for the latest ranking"),
-    note: t("点进事件，查看各方报道和进展", "Open a story for coverage and updates"),
   });
   p.text(title, 72, 199, 70, { weight: 800, maxWidth: 626 });
   p.text(t(`过去 ${hot.windowHours} 小时`, `Last ${hot.windowHours} hours`), 1008, 209, 33, { align: "right", color: DIM, maxWidth: 286 });

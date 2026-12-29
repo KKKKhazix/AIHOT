@@ -19,9 +19,6 @@ export interface AgentTrack {
   key: string;
   /** On its card and in the aside's list. */
   name: string;
-  /** Where the page and the 我的 page list the ways in a few words. */
-  short: string;
-  badge?: Text;
   pitch: Text;
   /** What it suits, under the pitch. */
   fit: Text;

@@ -21,7 +21,7 @@ export async function topicPoster(data: TopicPage, locale: Locale, name: string,
     path, locale,
     stamp: topic.history ? t(typeLabel[topic.history.type]) : t("主题", "Topic"),
     footer: t("扫码查看主题", "Scan to explore the topic"),
-    note: t(`共 ${topic.total.toLocaleString("zh-CN")} 条精选`, `${topic.total.toLocaleString("en-US")} top ${topic.total === 1 ? "pick" : "picks"}`),
+    note: events.length ? undefined : t(`共 ${topic.total.toLocaleString("zh-CN")} 条精选`, `${topic.total.toLocaleString("en-US")} top ${topic.total === 1 ? "pick" : "picks"}`),
   });
   const left = topic.brand?.src ? 184 : 72;
   const title = posterTitle(p, name, 1008 - left, { size: 72, min: 52, target: 1, maxLines: 2, weight: 800 });

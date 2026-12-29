@@ -602,16 +602,9 @@
 .anim-pop-in { animation: aihot-pop-in var(--dur-travel) var(--ease-spring) both; }
 /* A drawing's line laid down once (a chart's curve); the one length outside the scale, as it is read, not felt. */
 .anim-reveal { animation: aihot-reveal var(--dur-draw) var(--ease-out-quart) both; }
-/* A fold closing (lib/disclosure.ts keeps it open until it has folded): its mark turns back, and what shows only
-   while it is open goes, with the fold rather than after it. Outside the layers, so it outranks group-open:. */
+/* Turn the mark back when closing begins, before lib/disclosure.ts removes the open attribute. */
 details.disclosure[data-closing="1"] > summary .turn {
   rotate: none;
-}
-details.disclosure[data-closing="1"] > summary .while-open {
-  display: none;
-}
-details.disclosure[data-closing="1"] > summary .while-closed {
-  display: inline;
 }
 
 /* Content replacing other content in place (a switched view, a chart's new range): it fades in where it is. */

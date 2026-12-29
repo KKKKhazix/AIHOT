@@ -85,7 +85,6 @@ export async function loadItemPoster(id: string, lang: Locale = 'zh'): Promise<P
 /** The same overview and public reporting counts as the story page. No article score or live heat on a saved image. */
 export function storyPoster(s: NonNullable<Awaited<ReturnType<typeof loadStoryShare>>>, lang: Locale = 'zh'): Poster {
   const en = lang === 'en';
-  const label = en ? 'Story' : s.status === 'settled' ? '事件回顾' : '热点事件';
   const section = s.digest ? (en ? 'AI summary' : 'AI 综述')
     : s.summary ? (en ? 'Summary' : '事件摘要')
     : s.excerpt ? (en ? 'Report excerpt' : '报道摘录') : null;
@@ -93,7 +92,7 @@ export function storyPoster(s: NonNullable<Awaited<ReturnType<typeof loadStorySh
   return {
     kind: 'story',
     url: storyUrl(s.publicId, lang),
-    kicker: section ? `${label} · ${section}` : label,
+    kicker: section ?? (en ? 'Story' : '事件'),
     title: s.title,
     summary: s.digest ?? s.summary ?? s.excerpt?.text ?? null,
     timeline: s.timeline.map(({ title, summary, source, publishedAt }) => ({ title, summary, source: source.name, publishedAt })),

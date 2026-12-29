@@ -30,13 +30,24 @@ before(async () => {
     const route = url.pathname.replace("/api/site/en/", "/api/site/");
     const computedAt = clicked.hour;
     const entry = { rank: 1, heat: clicked.heat, trend: "up", participantCount: clicked.participants, participants: [] };
-    if (route === "/api/site/hot") return { computedAt, windowHours: 48, entries: [{
-      ...entry, story: { publicId: story.publicId, title: story.title }, trendPct: 46, badges: [], sourceCount: 1, sourceNames: ["Source"],
-      spark: hourly.map(p => p.heat), heatHistory: boardHistory, cover: null,
-    }] };
+    if (route === "/api/site/hot") {
+      const lead = {
+        ...entry, story: { publicId: story.publicId, title: story.title }, trendPct: 46, badges: ["rising"], sourceCount: 1, sourceNames: ["Source"],
+        spark: hourly.map(p => p.heat), heatHistory: boardHistory, cover: null,
+      };
+      return { computedAt, windowHours: 48, entries: [
+        lead,
+        { ...lead, rank: 2, story: { publicId: "small", title: "Small change" }, badges: [], trend: "flat", trendPct: -0.6 },
+        { ...lead, rank: 3, story: { publicId: "recent", title: "Recent report" }, badges: ["new"], trend: "new", trendPct: null },
+        { ...lead, rank: 4, story: { publicId: "delayed", title: "Delayed data" }, badges: [], trend: "unknown", trendPct: null },
+      ] };
+    }
     if (route === "/api/site/timeline") return {
       filters: { channel: "all", category: null, tag: null }, cards: [], nextCursor: null, dayCounts: {},
-      hot: [{ ...entry, computedAt, heatHistory: boardHistory, storyPublicId: story.publicId, title: story.title }],
+      hot: [
+        { ...entry, trend: "new", computedAt, heatHistory: boardHistory, storyPublicId: story.publicId, title: story.title },
+        { ...entry, rank: 2, trend: "flat", computedAt, storyPublicId: "small", title: "Small change" },
+      ],
     };
     if (route === "/api/site/stories/active") return {
       ...story, publicId: "active", whyHot: { ...story.whyHot, rank: null, rankingHeat: undefined },
@@ -132,9 +143,19 @@ test("hot links keep the clicked ranking across a mismatched story cache without
         const lead = page.locator("main article").first();
         await expect(lead).toContainText("208");
         await expect(lead.getByRole("img")).toHaveAttribute("aria-label", /missing|缺少数据/);
+        await expect(lead).toContainText("↑ 46%");
+        await expect(page.locator("main article").nth(1)).toContainText("↓ 0.6%");
+        await expect(page.locator("main article").nth(2)).toContainText(prefix ? "Just in" : "新");
+        await expect(page.locator("main")).toContainText(prefix ? "Not comparable" : "暂不比较");
+        await expect(page.locator("main")).not.toContainText(/发酵中|Heating up|新上榜|\bNew\b/);
+      } else {
+        await expect(page.locator(`main a[href="${prefix}${path}"]`)).not.toContainText(/新|\bNew\b/);
+        await expect(page.getByRole("img", { name: prefix ? "Heat changed by 10% or less" : "热度变化不超过 10%" })).toBeVisible();
       }
       await page.locator(`main a[href="${prefix}${path}"]`).first().click({ timeout: 5000 });
       await expect(page).toHaveURL(web.origin + prefix + path);
+      await expect(page.locator("#event-overview h2")).toHaveText(prefix ? "AI summary" : "AI 综述");
+      await expect(page.locator("main header:has(h1)")).not.toContainText(/热点事件|持续更新|Trending story|Developing/);
       const stat = page.locator("#event-heat dd").first();
       await expect(stat).toContainText("206");
       await expect(stat).toContainText("10:35");

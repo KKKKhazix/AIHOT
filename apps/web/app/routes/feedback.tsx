@@ -73,7 +73,6 @@ function writeDraft(d: Draft | null): boolean {
 const TIPS: Phrase[] = [
   L("出问题的页面或文章链接", "A link to the page or article with the problem"),
   L("你看到了什么，原本想做什么", "What you saw, and what you were trying to do"),
-  L("有截图更好，记得先遮盖敏感信息", "A screenshot helps; cover anything sensitive first"),
 ];
 const BACK = { to: "/more", label: L("我的", "Me") };
 
@@ -307,8 +306,8 @@ export default function FeedbackPage() {
     <PhoneBar back={BACK} title={t("反馈", "Feedback")} />
     <ReadingLayout aside={<FeedbackAside tips={(guide?.tips ?? TIPS).map((tip) => t(tip))} />}>
       <header>
-        <h1 data-page-title="" className="text-ui-heading-lg font-semibold leading-[1.3] text-ink">{guide ? t(guide.title) : t("说说你的想法", "Tell us what you think")}</h1>
-        <p className="mt-2 text-ui-body-sm-plus leading-relaxed text-ink-3">{guide ? t(guide.lead) : t(SITE.feedbackLead, ENGLISH?.feedback.lead ?? SITE.feedbackLead)}</p>
+        <h1 data-page-title="" className="text-ui-heading-lg font-semibold leading-[1.3] text-ink">{guide ? t(guide.title) : t("反馈", "Feedback")}</h1>
+        {guide && <p className="mt-2 text-ui-body-sm-plus leading-relaxed text-ink-3">{t(guide.lead)}</p>}
       </header>
 
       <form

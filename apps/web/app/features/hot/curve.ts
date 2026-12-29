@@ -1,6 +1,11 @@
 import type { HeatPoint } from "@aihot/contracts/site";
+import type { Translate } from "../../lib/i18n";
 
 export type Pt = readonly [x: number, y: number];
+
+export function heatNote(point: HeatPoint | undefined, t: Translate) {
+  return point?.reconstructed ? t(" · 回算", " · Recalculated") : "";
+}
 
 /** The next reading is due five minutes after a sample. Older history can span a quiet
  * hour plus a ranking tick, including the interval leading up to the very first sample. */
@@ -11,7 +16,7 @@ export function heatRuns(points: readonly HeatPoint[]): HeatPoint[][] {
     const minute = Math.floor(Date.parse(point.hour) / 60_000);
     if (minute > due) runs.push([]);
     runs.at(-1)!.push(point);
-    due = minute + (point.sampled ? 5 : 65);
+    due = minute + (point.sampled || point.reconstructed ? 5 : 65);
   }
   return runs;
 }

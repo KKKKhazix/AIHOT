@@ -5,6 +5,7 @@ import { after, before, test } from "node:test";
 import { chromium, expect, type Browser } from "@playwright/test";
 import { ENGLISH } from "@aihot/contracts/english";
 import type { StoryDetail } from "@aihot/contracts/site";
+import { heatTrend } from "../app/features/hot/curve.ts";
 import { fakeApi, FIXTURE_AT, startWebServer, visit, type WebServer } from "./web-server.ts";
 
 const hourly = [155, 178.8, 189.8].map((heat, i) => ({ hour: `2026-10-04T0${i}:00:00Z`, heat, participants: 25 }));
@@ -56,6 +57,7 @@ before(async () => {
         const minutesAgo = 7 * 24 * 60 - (i + 1) * 5;
         const hour = new Date(Date.parse(clicked.hour) - minutesAgo * 60_000).toISOString();
         if (minutesAgo === 12 * 60) return { ...replay, hour, heat: 230.2 };
+        if (minutesAgo === 12 * 60 - 5) return { ...clicked, hour, heat: 218.7 };
         if (minutesAgo === 24 * 60 || minutesAgo === 0) return { ...replay, hour, heat: 206.4 };
         return { ...clicked, hour, heat: i === 0 ? 256.4 : 206.4 };
       }),
@@ -166,6 +168,8 @@ test("hot links keep the clicked ranking across a mismatched story cache without
       await expect(stat).toContainText("10:35");
       const chart = page.locator("#event-heat [role=img]");
       await expect(chart).toHaveAttribute("aria-label", /206/);
+      // The missed 10:30 reading must leave a gap between 10:25 and 10:35.
+      await expect(chart.locator('path[fill="none"]')).toHaveAttribute("d", /M.+M/);
       await chart.press("ArrowRight");
       await expect(chart).toContainText("206.4");
       await expect(chart).toContainText("27");
@@ -188,6 +192,21 @@ test("hot links keep the clicked ranking across a mismatched story cache without
   }
 });
 
+test("the trend rounds a sudden rise but keeps the peak and latest reading at their original times", () => {
+  const readings = [100, 100, 100, 140, 140, 140, 180, 179, 178].map((heat, i) => ({
+    ...clicked, heat, hour: new Date(Date.parse(clicked.hour) + i * 300_000).toISOString(),
+  }));
+  for (const width of [92, 620]) {
+    const { yAt } = heatTrend(readings, width, 200);
+    const heatAt = (i: number) => 200 * (1 - yAt(i / 8 * 100) / 100);
+    assert.ok(100 < heatAt(2) && heatAt(2) < heatAt(3) && heatAt(3) < 140);
+    assert.equal(heatAt(6), 180);
+    assert.ok(heatAt(7) > 178 && heatAt(7) <= 180);
+    assert.equal(heatAt(8), 178);
+    assert.equal(readings[2].heat, 100);
+  }
+});
+
 test("a phone can inspect five-minute readings across a full week off the list", async t => {
   const page = await browser.newPage({ viewport: { width: 320, height: 700 }, isMobile: true, hasTouch: true });
   t.after(() => page.close());
@@ -202,12 +221,19 @@ test("a phone can inspect five-minute readings across a full week off the list",
   await expect(panel).not.toContainText(/回算|Recalculated/);
   await chart.press("ArrowRight");
   await expect(chart).toContainText("22:40");
+  await expect(chart).toContainText("218.7");
   await panel.getByRole("tab", { name: "7 天" }).tap();
-  await expect(chart).toHaveAttribute("aria-label", /256/);
+  const weekly = "热度走势：最近一次 206，区间峰值 256";
+  await expect(chart).toHaveAttribute("aria-label", weekly);
   await chart.press("ArrowRight");
   await expect(chart).toContainText("10:35");
   await expect(chart).toContainText("206.4");
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  const segments = async () => (await chart.locator('path[fill="none"]').getAttribute("d"))!.match(/[CL]/g)?.length ?? 0;
+  const narrow = await segments();
+  await page.setViewportSize({ width: 1024, height: 768 });
+  await expect.poll(segments).toBeGreaterThan(narrow);
+  await expect(chart).toHaveAttribute("aria-label", weekly);
 });
 
 test("dismissing system share is silent, other failures fall back to the clean link", async t => {

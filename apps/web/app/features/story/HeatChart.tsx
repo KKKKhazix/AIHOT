@@ -5,7 +5,7 @@ import { formatCount, monthDay, monthDayTime } from "../../lib/format";
 import { useEntrance } from "../../lib/hydration";
 import { L, useLocale, useT, type Locale } from "../../lib/i18n";
 import { PillTabs } from "../../components/ui/Tabs";
-import { areaPath, curvePath, heatRuns, type Pt } from "../hot/curve";
+import { heatTrend, usePlotWidth } from "../hot/curve";
 import { useSwapped } from "../../lib/motion";
 
 const MINUTE = 60_000;
@@ -93,6 +93,7 @@ export function HeatChart({ points: all, rankingHeat }: { points: HeatPoint[]; r
   // Another time range redraws the curve in place: the new one fades in over where the old one was.
   const switched = useSwapped(range.hours);
   const points = useMemo(() => inRange(all, range.hours), [all, range]);
+  const { ref, width } = usePlotWidth(600);
   const entrance = useEntrance();
 
   const geometry = useMemo(() => {
@@ -111,11 +112,9 @@ export function HeatChart({ points: all, rankingHeat }: { points: HeatPoint[]; r
     // Use elapsed time, including gaps, on both the curve and its hit targets.
     const x = (t: number) => ((t - t0) / span) * 100;
     const y = (v: number) => (1 - v / top) * 100;
-    const runs = heatRuns(points).map((run) => run.map((p): Pt => [x(Date.parse(p.hour)), y(p.heat)]));
-    const line = runs.map(curvePath).join("");
-    const area = runs.map((r) => areaPath(r, 100)).join("");
-    return { seen, last, peak, dayAgo, change, ticks, x, y, line, area, labels: timeTicks(t0, last.t, locale) };
-  }, [all, points, locale]);
+    const trend = heatTrend(points, width, top);
+    return { seen, last, peak, dayAgo, change, ticks, x, y, trend, labels: timeTicks(t0, last.t, locale) };
+  }, [all, points, locale, width]);
   const reading = rankingHeat ?? (geometry && { heat: geometry.last.p.heat, computedAt: geometry.last.p.hour });
   const headline = reading && (
     <Stat label={rankingHeat ? t("榜单热度", "Ranking heat") : t("最近热度", "Latest heat")}>
@@ -131,7 +130,7 @@ export function HeatChart({ points: all, rankingHeat }: { points: HeatPoint[]; r
       </>
     );
   }
-  const { seen, last, peak, dayAgo, change, ticks, x, y, line, area, labels } = geometry;
+  const { seen, last, peak, dayAgo, change, ticks, x, y, trend, labels } = geometry;
   const cur = active !== null ? seen[active] : null;
   const latestValue = num(Math.round(last.p.heat), locale);
   const peakValue = num(Math.round(peak.p.heat), locale);
@@ -147,7 +146,8 @@ export function HeatChart({ points: all, rankingHeat }: { points: HeatPoint[]; r
     }
     setActive(lo);
   };
-  const at = (s: { t: number; p: HeatPoint }) => ({ left: `${x(s.t)}%`, top: `${y(s.p.heat)}%` });
+  const cursorY = cur ? trend.yAt(x(cur.t)) : 0;
+  const at = (time: number, ordinate: number) => ({ left: `${x(time)}%`, top: `${ordinate}%` });
 
   const summary = (
     <div className="flex flex-col-reverse gap-4 sm:flex-row sm:items-start sm:justify-between">
@@ -204,6 +204,7 @@ export function HeatChart({ points: all, rankingHeat }: { points: HeatPoint[]; r
           </span>
         ))}
         <div
+          ref={ref}
           className="relative size-full touch-pan-y select-none rounded-mark outline-offset-4"
           role="img"
           aria-label={t(`热度走势：最近一次 ${latestValue}，区间峰值 ${peakValue}`, `Heat over time: latest ${latestValue}, peak ${peakValue}`)}
@@ -233,26 +234,26 @@ export function HeatChart({ points: all, rankingHeat }: { points: HeatPoint[]; r
                 <stop offset="1" stopColor="currentColor" stopOpacity="0" />
               </linearGradient>
             </defs>
-            <path d={area} fill={`url(#${wash})`} />
-            <path d={line} fill="none" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" strokeLinecap="round" vectorEffect="non-scaling-stroke" />
+            <path d={trend.area} fill={`url(#${wash})`} />
+            <path d={trend.line} fill="none" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" strokeLinecap="round" vectorEffect="non-scaling-stroke" />
           </svg>
           {/* The reading under the pointer fades in once, then follows the pointer as it moves. */}
           {cur && (
             <>
               <span className="anim-fade-in pointer-events-none absolute inset-y-0 w-px -translate-x-1/2 bg-line-strong" style={{ left: `${x(cur.t)}%` }} />
-              <span className="anim-fade-in pointer-events-none absolute size-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-accent ring-2 ring-surface" style={at(cur)} />
+              <span className="anim-fade-in pointer-events-none absolute size-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-accent ring-2 ring-surface" style={at(cur.t, cursorY)} />
             </>
           )}
           {/* The latest reading stays on the curve's end: it steps aside while the pointer reads the curve and is back
               at once after, its first appearance waiting for the curve to be drawn to it. */}
-          <span className={`pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 transition-opacity ${cur ? "opacity-0" : ""}`} style={at(last)}>
+          <span className={`pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 transition-opacity ${cur ? "opacity-0" : ""}`} style={at(last.t, y(last.p.heat))}>
             <span className={`grid size-5 place-items-center rounded-full bg-accent/20 ${entrance ? "anim-fade-in" : ""}`} style={entrance ? { animationDelay: "650ms" } : undefined}>
               <span className="size-2.5 rounded-full bg-accent ring-2 ring-surface" />
             </span>
           </span>
           {cur && (
             <div
-              className={`anim-fade-in pointer-events-none absolute z-10 w-max max-w-full rounded-control border border-line bg-raised px-2.5 py-1.5 text-ui-caption shadow-[var(--shadow-pop)] ${y(cur.p.heat) < 50 ? "bottom-0" : "top-0"}`}
+              className={`anim-fade-in pointer-events-none absolute z-10 w-max max-w-full rounded-control border border-line bg-raised px-2.5 py-1.5 text-ui-caption shadow-[var(--shadow-pop)] ${cursorY < 50 ? "bottom-0" : "top-0"}`}
               style={{ left: `${x(cur.t)}%`, transform: `translateX(-${x(cur.t)}%)` }}
             >
               <div className="num text-ink-4">{monthDayTime(cur.p.hour, locale)}</div>
@@ -281,8 +282,8 @@ export function HeatChart({ points: all, rankingHeat }: { points: HeatPoint[]; r
       </div>
       <p className="mt-4 text-ui-caption leading-relaxed text-ink-4">
         {t(
-          "事件活跃期间，每 5 分钟记录一次热度，最多可回看 7 天。缺少记录的时段会留空。",
-          "Heat is recorded every 5 minutes while a story is active. You can view up to 7 days of history. Gaps indicate missing readings.",
+          "活跃期间每 5 分钟记录一次热度，最多可回看 7 天。曲线显示平滑趋势，点按可查看当时的读数。空白表示缺少记录。",
+          "Heat is recorded every 5 minutes while a story is active. View up to 7 days of history. Tap the smoothed curve to see individual readings. Gaps indicate missing readings.",
         )}
       </p>
     </div>

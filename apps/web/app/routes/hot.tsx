@@ -15,7 +15,6 @@ import { EmptyState } from "../components/ui/Page";
 import { ShareButton } from "../components/ui/ShareButton";
 import { IconChevronDown, IconInfo } from "../components/icons";
 import { hotLinkState } from "../features/hot/ranking";
-import { heatNote } from "../features/hot/curve";
 import { Sparkline } from "../features/hot/Sparkline";
 import { Faces } from "../features/hot/Faces";
 import { Delta } from "../features/hot/Delta";
@@ -148,7 +147,7 @@ function HeatPanel({ points }: { points: HeatPoint[] }) {
         <span className="font-semibold text-ink-3">{t("近 24 小时热度", "Heat · 24h")}</span>
         <span>
           {t("峰值 ", "Peak ")}<span className="mono text-ink-2">{num(Math.round(peak.heat), locale)}</span>
-          {" · "}<time dateTime={peak.hour}>{beijingTime(peak.hour)}</time>{heatNote(peak, t)}
+          {" · "}<time dateTime={peak.hour}>{beijingTime(peak.hour)}</time>
         </span>
       </div>
       <Sparkline points={points} className="mt-3 min-h-0 w-full flex-1" />

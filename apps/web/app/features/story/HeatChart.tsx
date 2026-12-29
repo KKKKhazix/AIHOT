@@ -5,7 +5,7 @@ import { formatCount, monthDay, monthDayTime } from "../../lib/format";
 import { useEntrance } from "../../lib/hydration";
 import { L, useLocale, useT, type Locale } from "../../lib/i18n";
 import { PillTabs } from "../../components/ui/Tabs";
-import { areaPath, curvePath, heatNote, heatRuns, type Pt } from "../hot/curve";
+import { areaPath, curvePath, heatRuns, type Pt } from "../hot/curve";
 import { useSwapped } from "../../lib/motion";
 
 const MINUTE = 60_000;
@@ -120,7 +120,7 @@ export function HeatChart({ points: all, rankingHeat }: { points: HeatPoint[]; r
   const headline = reading && (
     <Stat label={rankingHeat ? t("榜单热度", "Ranking heat") : t("最近热度", "Latest heat")}>
       <span className="mono text-ui-heading-lg-sm font-semibold leading-none tracking-[-0.02em] text-ink">{num(Math.round(reading.heat), locale)}</span>
-      <time className="num text-ui-caption text-ink-4" dateTime={reading.computedAt}>{monthDayTime(reading.computedAt, locale)}{!rankingHeat && heatNote(geometry?.last.p, t)}</time>
+      <time className="num text-ui-caption text-ink-4" dateTime={reading.computedAt}>{monthDayTime(reading.computedAt, locale)}</time>
     </Stat>
   );
   if (!geometry) {
@@ -133,8 +133,8 @@ export function HeatChart({ points: all, rankingHeat }: { points: HeatPoint[]; r
   }
   const { seen, last, peak, dayAgo, change, ticks, x, y, line, area, labels } = geometry;
   const cur = active !== null ? seen[active] : null;
-  const latestValue = num(Math.round(last.p.heat), locale) + heatNote(last.p, t);
-  const peakValue = num(Math.round(peak.p.heat), locale) + heatNote(peak.p, t);
+  const latestValue = num(Math.round(last.p.heat), locale);
+  const peakValue = num(Math.round(peak.p.heat), locale);
   const pick = (clientX: number, rect: DOMRect) => {
     const px = ((clientX - rect.left) / rect.width) * 100;
     // A week has over 2,000 samples. Find the nearest one without scanning the
@@ -154,8 +154,8 @@ export function HeatChart({ points: all, rankingHeat }: { points: HeatPoint[]; r
       <dl className="grid grid-cols-3 gap-x-5 sm:flex sm:gap-x-10">
         {headline}
         <Stat label={t("区间峰值", "Peak")}>
-          <span className="mono text-ui-heading-lg-sm font-semibold leading-none tracking-[-0.02em] text-ink">{num(Math.round(peak.p.heat), locale)}</span>
-          <time className="num text-ui-caption text-ink-4" dateTime={peak.p.hour}>{monthDayTime(peak.p.hour, locale)}{heatNote(peak.p, t)}</time>
+          <span className="mono text-ui-heading-lg-sm font-semibold leading-none tracking-[-0.02em] text-ink">{peakValue}</span>
+          <time className="num text-ui-caption text-ink-4" dateTime={peak.p.hour}>{monthDayTime(peak.p.hour, locale)}</time>
         </Stat>
         <Stat label={t("近 24 小时变化", "24-hour change")}>
           <span className={`mono text-ui-heading-lg-sm font-semibold leading-none tracking-[-0.02em] ${change === null ? "text-ink-4" : change > 0 ? "text-hot" : "text-ink"}`}>
@@ -163,7 +163,7 @@ export function HeatChart({ points: all, rankingHeat }: { points: HeatPoint[]; r
           </span>
           {change !== null && dayAgo && (
             <time className="num text-ui-caption text-ink-4" dateTime={dayAgo.hour}>
-              {t("较 ", "vs ")}{monthDayTime(dayAgo.hour, locale)}{heatNote(dayAgo, t)}
+              {t("较 ", "vs ")}{monthDayTime(dayAgo.hour, locale)}
             </time>
           )}
         </Stat>
@@ -255,7 +255,7 @@ export function HeatChart({ points: all, rankingHeat }: { points: HeatPoint[]; r
               className={`anim-fade-in pointer-events-none absolute z-10 w-max max-w-full rounded-control border border-line bg-raised px-2.5 py-1.5 text-ui-caption shadow-[var(--shadow-pop)] ${y(cur.p.heat) < 50 ? "bottom-0" : "top-0"}`}
               style={{ left: `${x(cur.t)}%`, transform: `translateX(-${x(cur.t)}%)` }}
             >
-              <div className="num text-ink-4">{monthDayTime(cur.p.hour, locale)}{heatNote(cur.p, t)}</div>
+              <div className="num text-ink-4">{monthDayTime(cur.p.hour, locale)}</div>
               <div className="text-ink-2">
                 {t("热度 ", "Heat ")}<b className="num font-semibold text-ink">{t(cur.p.heat.toFixed(1), cur.p.heat.toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 }))}</b>
                 <span className="mx-1 text-ink-4">·</span>

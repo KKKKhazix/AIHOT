@@ -1,6 +1,6 @@
 import { useId } from "react";
 import type { HeatPoint } from "@aihot/contracts/site";
-import { areaPath, curvePath, heatNote, heatRuns, type Pt } from "./curve";
+import { areaPath, curvePath, heatRuns, type Pt } from "./curve";
 import { useT } from "../../lib/i18n";
 
 // Cover the same observed interval as the story's 24-hour view, including gaps.
@@ -12,8 +12,8 @@ export function Sparkline({ points = [], className = "h-6 w-[88px]" }: { points?
   const last = points.at(-1)!;
   const span = Math.max(1, Date.parse(last.hour) - start);
   const peak = points.reduce((a, b) => b.heat > a.heat ? b : a);
-  const latestValue = Math.round(last.heat) + heatNote(last, t);
-  const peakValue = Math.round(peak.heat) + heatNote(peak, t);
+  const latestValue = Math.round(last.heat);
+  const peakValue = Math.round(peak.heat);
   const runs = heatRuns(points).map(run => run.map((p): Pt => [
     (Date.parse(p.hour) - start) / span * 100,
     (1 - p.heat / (peak.heat || 1)) * 100,

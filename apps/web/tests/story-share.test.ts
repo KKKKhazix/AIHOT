@@ -9,7 +9,7 @@ import { fakeApi, FIXTURE_AT, startWebServer, visit, type WebServer } from "./we
 
 const hourly = [155, 178.8, 189.8].map((heat, i) => ({ hour: `2026-10-04T0${i}:00:00Z`, heat, participants: 25 }));
 const cached = { hour: "2026-10-04T02:15:00Z", heat: 198.4, participants: 26 };
-const peak = { hour: "2026-10-04T02:20:00Z", heat: 207.9, participants: 27, sampled: true };
+const peak = { hour: "2026-10-04T02:20:00Z", heat: 207.9, participants: 27, reconstructed: true };
 const replay = { hour: "2026-10-04T02:25:00Z", heat: 207.4, participants: 27, reconstructed: true };
 const clicked = { hour: "2026-10-04T02:35:00Z", heat: 206.4, participants: 27, sampled: true };
 const boardHistory = [...hourly, cached, peak, replay, clicked];
@@ -56,6 +56,7 @@ before(async () => {
         const minutesAgo = 7 * 24 * 60 - (i + 1) * 5;
         const hour = new Date(Date.parse(clicked.hour) - minutesAgo * 60_000).toISOString();
         if (minutesAgo === 12 * 60) return { ...replay, hour, heat: 230.2 };
+        if (minutesAgo === 24 * 60 || minutesAgo === 0) return { ...replay, hour, heat: 206.4 };
         return { ...clicked, hour, heat: i === 0 ? 256.4 : 206.4 };
       }),
     };
@@ -145,6 +146,8 @@ test("hot links keep the clicked ranking across a mismatched story cache without
         const lead = page.locator("main article").first();
         await expect(lead).toContainText("208");
         await expect(lead.getByRole("img")).toHaveAttribute("aria-label", /missing|缺少数据/);
+        await expect(lead.getByRole("img")).not.toHaveAttribute("aria-label", /回算|Recalculated/);
+        await expect(lead).not.toContainText(/回算|Recalculated/);
         await expect(lead).toContainText("↑ 46%");
         await expect(page.locator("main article").nth(1)).toContainText("↓ 0.6%");
         await expect(page.locator("main article").nth(2)).toContainText(prefix ? "Just in" : "新");
@@ -171,9 +174,10 @@ test("hot links keep the clicked ranking across a mismatched story cache without
       await expect(high).toContainText("10:20");
       await chart.press("ArrowLeft");
       await expect(chart).toContainText("207.4");
-      await expect(chart).toContainText(prefix ? "10:25 · Recalculated" : "10:25 · 回算");
+      await expect(chart).toContainText("10:25");
+      await expect(page.locator("#event-heat")).not.toContainText(/回算|Recalculated/);
+      await expect(chart).not.toHaveAttribute("aria-label", /回算|Recalculated/);
       await chart.press("ArrowLeft");
-      await expect(chart).not.toContainText(/回算|Recalculated/);
       await expect(chart).toContainText("207.9");
       await expect(chart).toContainText("10:20");
       await page.reload();
@@ -190,14 +194,14 @@ test("a phone can inspect five-minute readings across a full week off the list",
   await visit(page, web.origin + "/story/active");
   const panel = page.locator("#event-heat");
   const chart = panel.getByRole("img");
-  await expect(chart).toHaveAttribute("aria-label", /230 · 回算/);
-  await expect(panel.locator("dd").nth(1)).toContainText("22:35 · 回算");
+  await expect(chart).toHaveAttribute("aria-label", "热度走势：最近一次 206，区间峰值 230");
+  await expect(panel.locator("dd").nth(1)).toContainText("22:35");
   await chart.tap();
-  await expect(chart).toContainText("22:35 · 回算");
+  await expect(chart).toContainText("22:35");
   await expect(chart).toContainText("230.2");
+  await expect(panel).not.toContainText(/回算|Recalculated/);
   await chart.press("ArrowRight");
   await expect(chart).toContainText("22:40");
-  await expect(chart).not.toContainText("回算");
   await panel.getByRole("tab", { name: "7 天" }).tap();
   await expect(chart).toHaveAttribute("aria-label", /256/);
   await chart.press("ArrowRight");

@@ -11,7 +11,7 @@ export async function topicPoster(data: TopicPage, locale: Locale, name: string,
   const t = translator(locale);
   const { topic, history, items, page } = data;
   const timeline = history && !path.endsWith("#archive");
-  const events = timeline ? history.events.filter((event, i, all) => onShortTimeline(event, i, all) || i === all.length - 1).slice(-4) : [];
+  const events = timeline ? history.events.filter(onShortTimeline).slice(-4).reverse() : [];
   const entries = events.length
     ? events.map(e => ({ date: e.date, title: e.title, detail: e.stage }))
     : items.slice(0, 4).map((item, i) => ({
@@ -61,7 +61,7 @@ export async function topicPoster(data: TopicPage, locale: Locale, name: string,
   if (points.length > 1) p.box(288, points[0], 3, points[points.length - 1] - points[0], 0, "#B3CFCD");
   rows.forEach(({ date, lines, leading, size, detail }, i) => {
     const first = points[i];
-    const current = events.length ? i === rows.length - 1 : i === 0;
+    const current = i === 0;
     p.text(dateLabel(date), 72, first, 31, { mono: true, weight: 600, color: TEAL, maxWidth: 188 });
     if (current) p.box(268, first - 21, 42, 42, 21, "#E6F2EF");
     p.box(278, first - 11, 22, 22, 11, TEAL);

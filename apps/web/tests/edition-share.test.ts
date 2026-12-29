@@ -34,10 +34,11 @@ before(async () => {
       })),
     };
     if (path === "/topics/example") {
-      const event = { title: "First public release", date: "2026-01", stage: "Launch", major: true, links: [] };
+      const first = { title: "First public release", date: "2026-01", stage: "Launch", major: true, links: [] };
+      const last = { title: "Latest milestone", date: "2026-03", stage: "Launch", links: [] };
       return {
-        topic: { name: "Example", slug: "example", group: "company", history: { name: "Example", type: "company", aliases: [], first: event, last: event }, total: 1 },
-        history: { intro: "About Example", related: [], events: [event] },
+        topic: { name: "Example", slug: "example", group: "company", history: { name: "Example", type: "company", aliases: [], first, last }, total: 1 },
+        history: { intro: "About Example", related: [], events: [first, last] },
         items: [feedItem({ id: "entry", title: "A new release" })], modules: {}, page: 1, pageCount: 1, pageSize: 20,
       };
     }
@@ -157,6 +158,14 @@ for (const [kind, key] of Object.entries(issues)) {
     assert.doesNotMatch(lines.join(" "), /Headline\.|Extra context|…/);
   });
 }
+
+test("the topic poster puts the latest milestone first, matching the default timeline", async t => {
+  const page = await browser.newPage({ viewport: { width: 1366, height: 900 } });
+  t.after(() => page.close());
+  const path = "/topics/example";
+  const lines = await check(page, path, path, false);
+  assert.deepEqual(lines.filter(s => ["Latest milestone", "First public release"].includes(s)), ["Latest milestone", "First public release"]);
+});
 
 test("the topic preserves its public tab without copying the query or showing timeline items in the archive poster", async t => {
   const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });

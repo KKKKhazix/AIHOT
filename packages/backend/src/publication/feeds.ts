@@ -22,7 +22,7 @@ import * as english from "./english.ts";
 import { quotedTweetIdSql, xArticleBody } from "../content/posts.ts";
 import { PUBLIC_ITEM_COLUMNS, publicCategoryCondition, exportTranslation, xView, type ItemRow } from "./items.ts";
 import { publicSourceName } from "./rules.ts";
-import { browsedCondition, seatedCondition } from "./scope.ts";
+import { distinctBrowseCondition, seatedCondition } from "./scope.ts";
 import { siteUrl } from "./links.ts";
 
 /** A feed's language: Chinese at /feed…, English at /en/feed… (on a site with an English edition). */
@@ -215,8 +215,8 @@ export type ItemFeedKind = "selected" | "selected-full" | "all";
 export async function itemFeed(kind: ItemFeedKind, category: PublicApiCategoryKey | null, { now = new Date(), lang = "zh" }: { now?: Date; lang?: FeedLanguage } = {}): Promise<string> {
   const includeContent = kind === "selected-full";
   const scope = kind === "all"
-    ? sql`${browsedCondition(now)} AND coalesce(p.published_at, p.discovered_at) > ${now}::timestamptz - interval '7 days'
-        AND coalesce(p.published_at, p.discovered_at) <= ${now}`
+    ? distinctBrowseCondition(now, sql`AND coalesce(p.published_at, p.discovered_at) > ${now}::timestamptz - interval '7 days'
+        AND coalesce(p.published_at, p.discovered_at) <= ${now}`)
     : sql`${seatedCondition(now)} ${publicCategoryCondition(category)}
         ${category ? sql`AND coalesce(p.published_at, p.discovered_at) >= ${new Date(now.getTime() - 7 * 86400_000)}` : sql``}`;
   const candidateLimit = kind === "all" && lang === "en" ? ITEMS_KEPT * 6 : ITEMS_KEPT;

@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { closeDb, sql } from "@aihot/backend/db";
 import { loadPool, POOL_PAGE_SIZE, searchTerms } from "@aihot/backend/publication/pool";
+import { itemFeed } from "@aihot/backend/publication/feeds";
 import { v1Items } from "@aihot/backend/publication/v1";
 import { readingApi, READER_LANGUAGES } from "@aihot/contracts/english";
 import type { PoolResponse } from "@aihot/contracts/site";
@@ -34,6 +35,42 @@ async function add(suffix: string, direct: string, body: string, options: {
       ${options.visibility ?? "public"}, ${options.future ? new Date(+now + 60_000) : at}, ${direct}, ${options.score ?? null})`;
   if (!options.noSearchRow) await sql`INSERT INTO pool_search (article_id, direct, body) VALUES (${id(suffix)}, ${direct}, ${body})`;
 }
+
+test("one card per source, fact and headline before counting or paging, without losing filtered reports", async () => {
+  const marker = id("repeat");
+  const title = "Cloud adds live preview";
+  const filters = { ...query(""), tag: marker };
+  await add("original", "firsttext", "", { title, tags: [marker], score: 55, age: 301 });
+  await add("repeat-copy", "othertext", "", { title, tags: [marker, "编码"], score: 65, age: 300 });
+  await add("angle", "", "", { title: "How to use live preview", tags: [marker], age: 302 });
+  await add("unrelated", "", "", { title, tags: [marker], age: 303 });
+  await add("other-source", "", "", { title, tags: [marker], age: 304 });
+  await add("pending", "", "", { title, tags: [marker], future: true, age: 305 });
+  for (const post of ["part1", "part2"]) {
+    await add(post, "", "", { title, tags: [marker], channel: "x", age: 306 });
+  }
+  const other = id("publisher");
+  await sql`INSERT INTO sources (id, name, kind, tier) VALUES (${other}, ${other}, 'rss', 'T2')`;
+  await sql`UPDATE publications SET source_id = ${other} WHERE article_id = ${id("other-source")}`;
+  await sql`UPDATE publications SET fact_id = 42 WHERE tags @> ${[marker]}::text[] AND article_id <> ${id("unrelated")}`;
+  const page = await loadPool(filters);
+  assert.deepEqual(page.items.map(i => i.id), ["original", "angle", "unrelated", "other-source", "part2", "part1"].map(id));
+  assert.deepEqual([page.total, page.todayCount], [6, 6]);
+  for (const opts of [{ minScore: 60 }, { fields: ["coding"] }, { q: "othertext" }]) {
+    assert.deepEqual((await loadPool({ ...filters, ...opts })).items.map(i => i.id), [id("repeat-copy")]);
+  }
+  for (const by of ["timeline", "published"] as const) {
+    const result = await v1Items({ mode: "all", window: "24h", by, category: null, q: null, cursor: null, limit: 1 }, now);
+    assert.equal(result.items[0]?.id, id("original"));
+    assert.ok(result.page.hasMore);
+  }
+  const rss = await itemFeed("all", null, { now });
+  assert.ok(rss.includes(id("original")) && !rss.includes(id("repeat-copy")));
+  await sql`UPDATE publications SET selected = true WHERE article_id = ${id("repeat-copy")}`;
+  assert.equal((await loadPool(filters)).items[0]?.id, id("repeat-copy"), "a released selection leads");
+  await sql`UPDATE publications SET visibility = 'withdrawn' WHERE article_id = ${id("repeat-copy")}`;
+  assert.equal((await loadPool(filters)).items[0]?.id, id("original"));
+});
 
 test("short and multi-term relevance keep cross-field AND and deterministic score ties", async () => {
   await add("title", "zx qy", "zx qy", { title: "ZX QY", age: 100 });

@@ -33,6 +33,23 @@ export function browsedCondition(now: Date) {
   return sql`${listedCondition(now)} AND (p.score IS NULL OR p.score >= ${SELECTION.browseFloor})`;
 }
 
+/**
+ * One news card for repeated headlines from the same source on the same fact. Prefer a released
+ * selection, then the first original publication (discovery breaks ties). Keep separate angles,
+ * other outlets and ungrouped items. X thread posts can share a headline but carry distinct text.
+ * Compare within the request's filters and time window,
+ * before applying any cursor, page limit or day count. Search still reaches each original.
+ */
+export function distinctBrowseCondition(now: Date, filters = sql``) {
+  const candidates = sql`${browsedCondition(now)} ${filters}`;
+  return sql`${candidates} AND (p.channel <> 'news' OR p.fact_id IS NULL OR NOT EXISTS (
+    SELECT 1 FROM (SELECT p.* FROM publications p WHERE ${candidates}) peer
+    WHERE peer.channel = p.channel AND peer.fact_id = p.fact_id AND peer.source_id = p.source_id AND peer.title = p.title
+      AND (NOT peer.selected, coalesce(peer.published_at, peer.discovered_at), peer.discovered_at, peer.article_id)
+        < (NOT p.selected, coalesce(p.published_at, p.discovered_at), p.discovered_at, p.article_id)
+  ))`;
+}
+
 /** Story reports include older editorial material outside the pool, but never withdrawn or not yet released content. */
 export function storyReportCondition(now: Date) {
   return sql`p.visibility = 'public' AND s.participation_mode = 'editorial' AND ${releasedCondition(now)}`;

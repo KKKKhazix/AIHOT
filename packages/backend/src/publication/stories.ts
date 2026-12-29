@@ -7,7 +7,7 @@ import { survivingStory } from "../events/identity.ts";
 import { isCacheNotifyConnected, matchesCacheScope, registerLocalCacheInvalidator } from "../lib/cache-notify.ts";
 import { cached, cachedByKey } from "../lib/cache.ts";
 import { proxiedImage, proxiedImageSet } from "../media/imgproxy.ts";
-import { behindSources, currentSignals, HEAT_WINDOW_HOURS, sourceClocks, type HotRanking } from "../events/hot.ts";
+import { behindSources, currentSignals, HEAT_WINDOW_HOURS, heatWindow, sourceClocks, type HotRanking } from "../events/hot.ts";
 export { HEAT_WINDOW_HOURS };
 import { relatedEvidence, RELATED_MIN_REPORTS } from "../events/related.ts";
 import { pickRepresentative, REPRESENTATIVE_COLUMNS, type RepresentativeIdentity } from "./representative.ts";
@@ -405,10 +405,10 @@ export async function storiesArchiveLastPage(now?: Date): Promise<number> {
 
 /** `clip`: English pages clip after translating (publication/english.ts hot). */
 export async function loadHot(clip: (text: string | null) => string | null = cardText, knownRanking?: HotRanking): Promise<HotResponse> {
-  const ranking = knownRanking ?? await latestHotRanking();
+  const { first, ranking } = await heatWindow(knownRanking ?? await latestHotRanking());
   if (!ranking) return { computedAt: null, windowHours: 48, entries: [] };
   const [sparks, covers, participants, texts] = await Promise.all([
-    sparklines(ranking),
+    sparklines(ranking, first),
     hotCovers(ranking),
     rankingParticipants(ranking),
     hotTexts(ranking),

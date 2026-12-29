@@ -47,13 +47,13 @@ function distinctRanges(points: HeatPoint[]) {
 }
 
 /** Read the value available at yesterday's displayed minute, even when just outside
- * the 24-hour plot. Never carry an old value across a missing hour. */
+ * the 24-hour plot. Never carry a reading past its next expected sample. */
 function previousDay(points: HeatPoint[], end: number) {
   const target = Math.floor((end - 24 * HOUR) / MINUTE);
   for (let i = points.length - 1; i >= 0; i--) {
     const point = points[i]!;
     const minute = Math.floor(Date.parse(point.hour) / MINUTE);
-    if (minute <= target) return minute > target - 60 ? point : null;
+    if (minute <= target) return target - minute < (point.sampled ? 5 : 60) ? point : null;
   }
   return null;
 }
@@ -108,7 +108,7 @@ export function HeatChart({ points: all, rankingHeat }: { points: HeatPoint[]; r
     const ticks = Array.from({ length: Math.round(top / step) + 1 }, (_, i) => i * step);
     const t0 = seen[0]!.t;
     const span = Math.max(1, last.t - t0);
-    // Use elapsed time, including the gaps between irregular releases, on both the curve and its hit targets.
+    // Use elapsed time, including gaps, on both the curve and its hit targets.
     const x = (t: number) => ((t - t0) / span) * 100;
     const y = (v: number) => (1 - v / top) * 100;
     const runs = heatRuns(points).map((run) => run.map((p): Pt => [x(Date.parse(p.hour)), y(p.heat)]));
@@ -135,11 +135,15 @@ export function HeatChart({ points: all, rankingHeat }: { points: HeatPoint[]; r
   const cur = active !== null ? seen[active] : null;
   const pick = (clientX: number, rect: DOMRect) => {
     const px = ((clientX - rect.left) / rect.width) * 100;
-    let best = 0;
-    seen.forEach((s, i) => {
-      if (Math.abs(x(s.t) - px) < Math.abs(x(seen[best]!.t) - px)) best = i;
-    });
-    setActive(best);
+    // A week has over 2,000 samples. Find the nearest one without scanning the
+    // entire series for each pointer move, including when a time slot is missing.
+    let lo = 0, hi = seen.length - 1;
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (px <= (x(seen[mid]!.t) + x(seen[mid + 1]!.t)) / 2) hi = mid;
+      else lo = mid + 1;
+    }
+    setActive(lo);
   };
   const at = (s: { t: number; p: HeatPoint }) => ({ left: `${x(s.t)}%`, top: `${y(s.p.heat)}%` });
 
@@ -173,7 +177,7 @@ export function HeatChart({ points: all, rankingHeat }: { points: HeatPoint[]; r
             setHours(Number(key));
           }}
           items={ranges.map((r) => ({ key: String(r.hours), label: t(r.label) }))}
-          className="self-start"
+          className="shrink-0 self-start"
         />
       )}
     </div>
@@ -275,8 +279,8 @@ export function HeatChart({ points: all, rankingHeat }: { points: HeatPoint[]; r
       </div>
       <p className="mt-4 text-ui-caption leading-relaxed text-ink-4">
         {t(
-          "上榜时记录每次榜单更新的热度，榜外按整点记录。缺少数据的时段会留空。",
-          "Heat is recorded at each ranking update while listed and hourly off the list. Gaps indicate missing data.",
+          "事件活跃期间，每 5 分钟记录一次热度，最多可回看 7 天。缺少记录的时段会留空。",
+          "Heat is recorded every 5 minutes while a story is active. You can view up to 7 days of history. Gaps indicate missing readings.",
         )}
       </p>
     </div>

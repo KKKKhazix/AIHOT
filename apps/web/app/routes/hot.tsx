@@ -403,8 +403,8 @@ export default function HotPage() {
           </p>
           <p>
             {t(
-              "榜单统计过去 48 小时的讨论。事件上榜期间，走势记录每次榜单更新时的热度。上榜前和离榜后按整点记录，缺少数据的时段会留空。",
-              "The list covers the last 48 hours. The chart records heat at every ranking update while a story is on the list and hourly while it is off the list. Gaps indicate missing data.",
+              "榜单统计过去 48 小时的讨论。无论是否上榜，活跃事件的热度每 5 分钟记录一次。榜单展示近 24 小时的走势，点进事件最多可回看 7 天。",
+              "Rankings reflect the past 48 hours of discussion. We record heat every 5 minutes for all active stories, including those outside the top 10. The charts here show the last 24 hours. Open a story to see up to 7 days.",
             )}
           </p>
           <p>

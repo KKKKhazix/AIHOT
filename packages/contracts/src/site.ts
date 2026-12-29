@@ -267,7 +267,7 @@ export interface HotEntryView {
   participants: HotParticipant[];
   /** Hourly heat over the 24 hours up to the ranking, oldest first; null where no comparable snapshot exists. */
   spark: Array<number | null>;
-  /** Last 24 hours of published rankings and complete off-list hourly readings. */
+  /** Last 24 hours of observed heat, including readings before first entering the ranking. */
   heatHistory?: HeatPoint[];
   /** A card excerpt of the story's AI digest, else its fact statement; full text is on the event page. */
   summary: string | null;
@@ -284,10 +284,12 @@ export interface HotResponse {
 }
 
 export interface HeatPoint {
-  /** ISO observation time. In heatHistory, ranking updates can fall between whole hours. */
+  /** ISO observation time, including five-minute timestamps in heatHistory. */
   hour: string;
   heat: number;
   participants: number;
+  /** Five-minute observation. Older readings can be more widely spaced. */
+  sampled?: boolean;
 }
 
 export interface StoryReportView {
@@ -361,7 +363,7 @@ export interface StoryDetail {
     recentReports24h: number;
     observationComplete: boolean;
     rank: number | null;
-    /** Same published snapshot as rank. The hourly chart below has its own comparison cohort. */
+    /** Latest heat observed for this ranking. The original hourly field retains its comparison cohort. */
     rankingHeat?: { heat: number; computedAt: string };
   };
   developments: StoryFactView[];

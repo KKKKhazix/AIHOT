@@ -87,7 +87,7 @@ const api = createServer((req, res) => {
   if (path.startsWith("/api/site/stories/heat-")) {
     const kind = path.slice("/api/site/stories/heat-".length);
     const ranked = kind === "ranked" || kind === "new";
-    const last = { hour: "2026-10-04T02:35:00Z", heat: 206.4, participants: 27 };
+    const last = { hour: "2026-10-04T02:35:00Z", heat: 206.4, participants: 27, sampled: true };
     const peak = { hour: "2026-10-04T02:20:00Z", heat: 207.9, participants: 27 };
     const histories: Record<string, StoryDetail["heat"]> = {
       ranked: [
@@ -95,7 +95,13 @@ const api = createServer((req, res) => {
         { hour: "2026-10-04T02:00:00Z", heat: 180.1, participants: 24 },
         peak, last,
       ],
-      unranked: [peak, { hour: "2026-10-04T03:00:00Z", heat: 185.1, participants: 23 }],
+      unranked: [
+        { hour: "2026-10-03T03:00:00Z", heat: 100, participants: 12, sampled: true },
+        { ...peak, sampled: true },
+        { hour: "2026-10-04T02:25:00Z", heat: 207, participants: 27, sampled: true },
+        { hour: "2026-10-04T03:00:00Z", heat: 186, participants: 23, sampled: true },
+        { hour: "2026-10-04T03:05:00Z", heat: 185.1, participants: 23, sampled: true },
+      ],
       new: [last],
       empty: [],
     };
@@ -146,9 +152,15 @@ test("story heat preserves published peaks, the last reading after leaving the l
         assert.equal(stats.length, 0);
         continue;
       }
-      assert.match(stats.eq(0).text(), kind === "unranked" ? /185.*11:00/ : /206.*10:35/);
+      assert.match(stats.eq(0).text(), kind === "unranked" ? /185.*11:05/ : /206.*10:35/);
       assert.match(stats.eq(1).text(), kind === "new" ? /206.*10:35/ : /208.*10:20/);
       if (kind === "ranked") assert.match(stats.eq(2).text(), /\+106%/);
+      if (kind === "unranked") assert.equal(stats.eq(2).text(), "–", "yesterday's matching sample was missing");
+      if (kind !== "new") {
+        const line = panel.find('[role="img"] path[stroke]').attr("d")!;
+        assert.equal(line.match(/M/g)?.length, kind === "unranked" ? 2 : 1, "keep the old cadence until the first sample, then break at missing samples");
+        assert.match(panel.text(), prefix ? /5 minutes.*7 days/ : /5 分钟.*7 天/);
+      }
     }
   }
 });

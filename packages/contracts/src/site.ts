@@ -128,6 +128,7 @@ export interface TimelineCard {
 }
 
 export interface HotStripEntry {
+  computedAt: string;
   rank: number;
   title: string;
   heat: number;
@@ -355,6 +356,8 @@ export interface StoryDetail {
     recentReports24h: number;
     observationComplete: boolean;
     rank: number | null;
+    /** Same published snapshot as rank. The hourly chart below has its own comparison cohort. */
+    rankingHeat?: { heat: number; computedAt: string };
   };
   developments: StoryFactView[];
   officialReports: StoryReportView[];

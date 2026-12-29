@@ -164,9 +164,11 @@ async function relatedStories(storyId: number, now: Date) {
     ) ORDER BY st.latest_at DESC NULLS LAST, st.id DESC LIMIT 8`;
 }
 
-async function storyRank(storyId: number): Promise<number | null> {
-  const ranking = await latestHotRanking();
-  return ranking?.entries.find((entry) => entry.storyId === storyId)?.rank ?? null;
+function storyRanking(storyId: number, ranking: HotRanking | null) {
+  const entry = ranking?.entries.find((entry) => entry.storyId === storyId);
+  return ranking && entry
+    ? { rank: entry.rank, rankingHeat: { heat: entry.heat, computedAt: ranking.computedAt } }
+    : { rank: null };
 }
 
 /** Keep the first and latest direct reports. Between them, prefer the best covered
@@ -185,7 +187,7 @@ function keyReports({ primaryReports, developments }: NonNullable<Awaited<Return
 /** The public fields the share image draws, from the same reports and ranking as the story page. */
 export async function loadStoryShare(storyId: number, now?: Date) {
   const content = await storyContent(storyId, now ?? new Date(), now);
-  return content && { ...content.head, timeline: keyReports(content), signalLatestAt: content.signalLatestAt, rank: await storyRank(storyId) };
+  return content && { ...content.head, timeline: keyReports(content), signalLatestAt: content.signalLatestAt, rank: storyRanking(storyId, await latestHotRanking()).rank };
 }
 
 const clocks = cached(sourceClocks, { freshMs: 30_000, maxStaleMs: 30_000, listenHealthy: isCacheNotifyConnected, requireListen: true });
@@ -202,13 +204,13 @@ async function whyAndPartial(storyId: number, now: Date) {
     FROM cs`;
 }
 
-export async function loadStoryDetail(storyId: number, clock?: Date, knownRank?: number): Promise<StoryDetail | null> {
+export async function loadStoryDetail(storyId: number, clock?: Date, knownRanking?: HotRanking): Promise<StoryDetail | null> {
   const now = clock ?? new Date();
   const content = await storyContent(storyId, now, clock);
   if (!content) return null;
   const { head, reports, primaryReports, developments } = content;
-  const [[why], rank, heat, related, mentions] = await Promise.all([
-    whyAndPartial(storyId, now), knownRank ?? storyRank(storyId), heatSeries(storyId, now),
+  const [[why], ranking, heat, related, mentions] = await Promise.all([
+    whyAndPartial(storyId, now), knownRanking ?? latestHotRanking(), heatSeries(storyId, now),
     relatedStories(storyId, now), mentionsIn([head.digest ?? head.summary ?? head.excerpt?.text]),
   ]);
   return {
@@ -218,7 +220,7 @@ export async function loadStoryDetail(storyId: number, clock?: Date, knownRank?:
       newParticipants6h: Number(why?.p6 ?? 0),
       recentReports24h: Number(why?.r24 ?? 0),
       observationComplete: !why?.partial,
-      rank,
+      ...storyRanking(storyId, ranking),
     },
     developments: developments.map((d) => ({ ...d, representative: reportView(d.representative) })),
     officialReports: reports.filter((r) => r.role !== "mention" && r.first_party).slice(0, 12).map(reportView),

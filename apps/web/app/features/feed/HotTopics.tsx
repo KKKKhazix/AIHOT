@@ -1,5 +1,6 @@
 import type { HotStripEntry } from "@aihot/contracts/site";
 import { IconArrowRight, IconMinus, IconTrendDown, IconTrendUp } from "../../components/icons";
+import { hotLinkState } from "../hot/ranking";
 import { Faces } from "../hot/Faces";
 import { formatCount } from "../../lib/format";
 import { Link } from "../../lib/link";
@@ -51,6 +52,7 @@ export function HotTopics({ entries }: { entries: HotStripEntry[] }) {
           <li key={e.storyPublicId ?? e.itemId ?? e.rank} className={i >= 3 ? "max-sm:hidden" : undefined}>
             <Link viewTransition
               to={hrefOf(e)}
+              state={hotLinkState(e.storyPublicId, e.rank, e.heat, e.computedAt)}
               className="group -mx-2 grid min-h-11 sm:min-h-0 touch:min-h-11 grid-cols-[20px_minmax(0,1fr)_auto] items-center gap-x-3 rounded-tile px-2 py-1.5 transition-colors hover:bg-bg-sunk/70 active:bg-bg-sunk sm:grid-cols-[20px_minmax(0,1fr)_120px_64px_20px] sm:gap-x-4 sm:py-2 dark:hover:bg-bg-muted/40"
             >
               <span className={`num text-center leading-none ${RANK_COLOR[i] ?? "text-ui-body-sm font-bold text-rank-rest"}`}>{e.rank}</span>

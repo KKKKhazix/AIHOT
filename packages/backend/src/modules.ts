@@ -254,6 +254,10 @@ export type TableRetentionClass = "bounded" | "core" | "pending_removal";
 
 export interface WatchdogWindow { eventId: string; from: number; until: number; postedAt?: number; historyOnly?: boolean; historyFrom?: number }
 
+/** Older probes read the primary window directly. Other schedules are independent. */
+type WatchdogSchedule = (WatchdogWindow & { additional?: Record<string, WatchdogWindow> })
+  | { eventId?: never; additional: Record<string, WatchdogWindow> };
+
 export interface ServerModule {
   /** Its folder under modules/. */
   name: string;
@@ -268,7 +272,7 @@ export interface ServerModule {
   /** Its HTTP routes, and hooks on the app such as what to flush when it closes, registered before the engine's v1 fallbacks (apps/api/src/app.ts). */
   http?: (app: FastifyInstance) => void;
   /** Optional public schedule for the existing external health probe (apps/api/src/http/server.ts). */
-  watchdog?: (now: number) => Promise<WatchdogWindow | null>;
+  watchdog?: (now: number) => Promise<WatchdogSchedule | null>;
   /** Worker startup hook (runs after queues, schedules and heartbeat are live). */
   start?: () => Promise<void>;
   /** Flushes any in-memory buffers on non-HTTP process shutdown (worker, media). */

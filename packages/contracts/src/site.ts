@@ -129,6 +129,8 @@ export interface TimelineCard {
 
 export interface HotStripEntry {
   computedAt: string;
+  /** Preserve the clicked chart even if a cached detail predates several updates. */
+  heatHistory?: HeatPoint[];
   rank: number;
   title: string;
   heat: number;
@@ -265,6 +267,8 @@ export interface HotEntryView {
   participants: HotParticipant[];
   /** Hourly heat over the 24 hours up to the ranking, oldest first; null where no comparable snapshot exists. */
   spark: Array<number | null>;
+  /** Last 24 hours of published rankings and complete off-list hourly readings. */
+  heatHistory?: HeatPoint[];
   /** A card excerpt of the story's AI digest, else its fact statement; full text is on the event page. */
   summary: string | null;
   /** The latest development, one line. */
@@ -280,6 +284,7 @@ export interface HotResponse {
 }
 
 export interface HeatPoint {
+  /** ISO observation time. In heatHistory, ranking updates can fall between whole hours. */
   hour: string;
   heat: number;
   participants: number;
@@ -363,6 +368,8 @@ export interface StoryDetail {
   officialReports: StoryReportView[];
   timeline: StoryReportView[];
   heat: HeatPoint[];
+  /** Same observations as the ranking card, extended up to seven days. */
+  heatHistory?: HeatPoint[];
   related: Array<StoryRef & { relation: "storyline" | "related" }>;
   /** The topics its reports belong to, most reports first. */
   topics: TopicLink[];

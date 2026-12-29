@@ -292,6 +292,10 @@ test("story posters attribute the new information in a follow-up and skip repeat
   assert.deepEqual(text.timeline!.points.map(r => [r.time, r.source, r.text]), [
     ["08:13", first.source, first.summary], ["14:45", next.source, "大规模出货前还需通过客户认证。"],
   ]);
+  const claim = "厂商宣称新一代芯片采用了全新的生产工艺和内存架构并在与前代产品进行对比的内部性能测评中取得了大幅提高且能耗降低一半的成绩";
+  const condition = "但这一成绩只适用于极少数特定工作负载和指定硬件环境且独立测试仍未能复现这一结果。";
+  const qualified = posterText({ ...p, summary: claim + "；" + condition });
+  assert.ok(qualified.summary?.includes("但") && qualified.summary.endsWith("…"), "an unfinished claim must retain the qualification and signal the cut");
   const duplicate = { ...p, timeline: [first, { ...next, summary: first.summary }] };
   assert.equal(posterText(duplicate).timeline, undefined);
   assert.notEqual(posterEtag(p), posterEtag(duplicate));
@@ -363,17 +367,22 @@ test("an English card or poster whose words are still Chinese is cut as Chinese,
   const english = cardText({ kicker: "Model Releases", title: "word ".repeat(40), subtitle: "word ".repeat(80), meta: "Source", lang: "en" });
   assert.ok(english.title.endsWith("…") && english.subtitle!.endsWith("…"), "English is cut between words");
   const poster = posterText({ url: "https://example.test/en/items/a", kicker: "Research", title, summary, source: "来源名", date: "November 24, 2026", score: 88, lang: "en" });
-  assert.deepEqual([[...poster.title].length, [...poster.summary!].length, poster.source], [72, 120, "Source: 来源名"]);
+  assert.equal(poster.source, "Source: 来源名");
+  assert.ok(!poster.english && poster.title.endsWith("…") && poster.summary!.endsWith("…"));
+  assert.ok(poster.title.split("\n").every(r => ems(r) * poster.titleSize <= 936));
+  assert.ok(poster.summary!.split("\n").every(r => ems(r, 400) * poster.summarySize <= 936));
+  assert.ok(248 + poster.titleHeight + 40 + poster.summary!.split("\n").length * poster.summaryLine <= 1060, "leave the byline clear");
 });
 
 // A site without an English edition draws no English poster (its tagline has no English).
-test("everything an English poster says is English; a Chinese one says what it always did", { skip: ENGLISH === null }, () => {
+test("a poster labels the score and scan action in the page language and keeps the same domain", { skip: ENGLISH === null }, () => {
   const base = { url: "https://example.test/items/a", kicker: "Research", title: "A small model matches big ones", summary: "It was trained on proofs it wrote.", source: "Example", date: "November 24, 2026", score: 88 };
   const english = posterText({ ...base, lang: "en" });
-  assert.ok(english.english && english.scan === "Scan to read" && english.score === "Top Pick · AI score 88" && english.footer.startsWith(`${SITE.name} · `));
+  assert.ok(english.english && english.scan === "Scan to read" && english.score === "Top Pick · AI score 88");
   assert.doesNotMatch(JSON.stringify(english), /[\u3400-\u9fff]/, "no Chinese anywhere on it");
   const chinese = posterText({ ...base, kicker: "研究", title: "小模型追平大模型", summary: "它用自己写的证明训练。" });
-  assert.deepEqual([chinese.english, chinese.scan, chinese.score, chinese.footer], [false, "长按识别二维码", "精选 · 88 分", `${SITE.name} · ${SITE.tagline}`]);
+  assert.deepEqual([chinese.english, chinese.scan, chinese.score], [false, "扫码查看详情", "精选 · 88 分"]);
+  assert.ok(chinese.host && chinese.host === english.host);
 });
 
 test("without added fonts, share images and posters keep their cache keys", { skip: FALLBACK_FONTS.length > 0 }, () => {

@@ -377,16 +377,62 @@ export async function snapshotHeat(at = new Date()): Promise<{ stories: number; 
   return { stories: rows.length, repaired };
 }
 
+export const HEAT_HISTORY_MS = 7 * 86400_000;
+
+export interface HeatReading {
+  hour: Date;
+  heat: number;
+  participants: number;
+}
+
+/** Read one batch of complete hours for the chart and the original hourly fields. */
+export async function hourlyHeat(storyIds: number[], start: Date, end: Date) {
+  if (!storyIds.length) return new Map<number, HeatReading[]>();
+  const rows = await sql<Array<HeatReading & { story_id: number }>>`
+    SELECT story_id, hour, heat, participants FROM story_heat_hourly
+    WHERE story_id = ANY(${storyIds}::bigint[]) AND complete AND hour >= ${start} AND hour <= ${end}
+    ORDER BY hour`;
+  return Map.groupBy(rows, r => r.story_id);
+}
+
+export interface RankedReading extends HeatReading {
+  until: Date;
+}
+
 /**
- * A story's heat hour by hour for its page chart: the hours observed in full over the
- * last `days`, each computed from the current evidence of one group of participants, those whose
+ * Published readings strictly before this round. Take the preceding round too to tell if a
+ * story was on the list at the left edge. LEAD runs before expanding the entries: even an
+ * empty list ends the preceding tenures. The current round comes from the visibility-checked
+ * ranking itself, avoiding both stale representatives and a millisecond vs microsecond cutoff.
+ */
+export async function queryRankingHistory({ computedAt }: HotRanking) {
+  const end = new Date(computedAt);
+  const start = new Date(+end - HEAT_HISTORY_MS);
+  const rows = await sql<Array<RankedReading & { story_id: number }>>`
+    WITH rounds AS (
+      (SELECT id, computed_at, entries FROM hot_rankings WHERE published AND computed_at < ${start}
+       ORDER BY computed_at DESC, id DESC LIMIT 1)
+      UNION ALL
+      SELECT id, computed_at, entries FROM hot_rankings
+      WHERE published AND computed_at >= ${start} AND computed_at < ${end}
+    ), spans AS (
+      SELECT computed_at, entries, lead(computed_at, 1, ${end}::timestamptz) OVER (ORDER BY computed_at, id) AS until
+      FROM rounds
+    )
+    SELECT e."storyId" AS story_id, s.computed_at AS hour, s.until, e.heat, e."participantCount" AS participants
+    FROM spans s CROSS JOIN LATERAL jsonb_to_recordset(s.entries) AS e("storyId" bigint, heat float8, "participantCount" int)
+    ORDER BY s.computed_at`;
+  return Map.groupBy(rows, r => r.story_id);
+}
+
+/**
+ * Original hourly API series: the hours observed in full over the
+ * last week, each computed from the current evidence of one group of participants, those whose
  * sources were all collecting before the first plotted hour's window began, so the line compares like
  * with like across the whole plot. No such participant: no line.
  */
-export async function heatSeries(storyId: number, now = new Date(), days = 7): Promise<Array<{ hour: Date; heat: number; participants: number }>> {
-  const hours = (await sql<{ hour: Date }[]>`
-    SELECT hour FROM story_heat_hourly WHERE story_id = ${storyId} AND complete AND hour > ${new Date(now.getTime() - days * 86400_000)} AND hour <= ${now}
-    ORDER BY hour`).map((h) => h.hour.getTime());
+export async function heatSeries(storyId: number, now: Date, complete: HeatReading[]): Promise<HeatReading[]> {
+  const hours = complete.map(h => +h.hour).filter(t => t > +now - HEAT_HISTORY_MS && t <= +now);
   if (!hours.length) return [];
   const since = hours[0]! - HEAT_WINDOW_HOURS * 3600_000;
   const rows = await sql<{ participant_key: string; observed_at: Date; source_since: Date }[]>`

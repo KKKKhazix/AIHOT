@@ -106,9 +106,9 @@ function ShareControl({ title, path, poster, posterLabel, posterHint, linkHint, 
   const style = triggerClassName ?? `press inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-full text-ui-label font-medium text-ink-3 transition-colors hover:bg-bg-sunk hover:text-ink aria-expanded:bg-bg-sunk aria-expanded:text-ink ${iconOnly ? "size-11" : "h-11 px-3 lg:h-8 touch:h-11"}`;
   const multiple = actions.length > 1;
   const description = (a: Action) => (
-    <span className="block min-w-0 text-left">
+    <span className="block min-w-0 text-left font-medium">
       {a.label}
-      {a.hint && <span id={a.describedBy} className="mt-0.5 block text-ui-caption leading-snug text-ink-4">{a.hint}</span>}
+      {a.hint && <span id={a.describedBy} className="mt-1 block text-pretty text-ui-caption-lg font-normal leading-snug text-ink-3">{a.hint}</span>}
     </span>
   );
   const control = !multiple || phone ? (
@@ -135,8 +135,8 @@ function ShareControl({ title, path, poster, posterLabel, posterHint, linkHint, 
         <Sheet open={sheet} onClose={() => setSheet(false)} title={name}>
           <div className="px-2">
             {actions.map(a => {
-              const row = "flex min-h-[52px] w-full items-center gap-3.5 rounded-tile px-3 py-2 text-ui-body-lg text-ink active:bg-bg-sunk";
-              const inner = <><span className="text-ink-3">{a.icon}</span>{description(a)}</>;
+              const row = "flex min-h-14 w-full items-center gap-3.5 rounded-tile px-3 py-3 text-ui-body-lg text-ink active:bg-bg-sunk";
+              const inner = <><span className="grid size-9 shrink-0 place-items-center rounded-full bg-bg-sunk text-ink-2">{a.icon}</span>{description(a)}</>;
               return a.download ? (
                 <a key={a.label} className={row} href={a.download} download onClick={() => setSheet(false)}>{inner}</a>
               ) : (

@@ -1,22 +1,18 @@
-// Geometry shared by the heat charts: hourly values split into runs at unobserved hours, each run drawn
-// as a monotone curve, which bends smoothly but never overshoots a reading (no peak above the real
-// peak, no dip below zero), so the smoothing changes the look and not the numbers. Unobserved hours
-// are never drawn: the curve and its wash stop at them.
+import type { HeatPoint } from "@aihot/contracts/site";
 
 export type Pt = readonly [x: number, y: number];
 
-/** Runs of consecutive observed values, as their indexes; an unobserved hour (null) ends a run. */
-export function observedRuns(values: ReadonlyArray<number | null>): number[][] {
-  const runs: number[][] = [];
-  let run: number[] = [];
-  values.forEach((v, i) => {
-    if (v !== null) run.push(i);
-    else if (run.length) {
-      runs.push(run);
-      run = [];
-    }
-  });
-  if (run.length) runs.push(run);
+/** Split at missing observations, never drawing a drop to zero. A quiet board can take an
+ * hour plus one five-minute tick to publish again. Ignore sub-minute scheduler jitter. */
+export function heatRuns(points: readonly HeatPoint[]): HeatPoint[][] {
+  const runs: HeatPoint[][] = [];
+  let lastMinute = -Infinity;
+  for (const point of points) {
+    const minute = Math.floor(Date.parse(point.hour) / 60_000);
+    if (minute - lastMinute > 65) runs.push([]);
+    runs.at(-1)!.push(point);
+    lastMinute = minute;
+  }
   return runs;
 }
 

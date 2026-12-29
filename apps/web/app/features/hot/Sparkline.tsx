@@ -1,29 +1,26 @@
 import { useId } from "react";
-import { areaPath, curvePath, observedRuns, type Pt } from "./curve";
+import type { HeatPoint } from "@aihot/contracts/site";
+import { areaPath, curvePath, heatRuns, type Pt } from "./curve";
 import { useT } from "../../lib/i18n";
 
-// The small 24-hour heat curve beside a hot-list entry, over a wash of its colour that fades to the
-// baseline, ending in a dot for now. Hours without a comparable snapshot break the curve rather than
-// being drawn as zero; with fewer than three observed hours nothing is drawn. The curve fills whatever
-// box the class gives it: strokes and the dot keep their size however the box stretches.
-export function Sparkline({ values, className = "h-6 w-[88px]" }: { values: Array<number | null>; className?: string }) {
-  // A plain id for url(#…); React’s generated ids carry punctuation.
+// Cover the same observed interval as the story's 24-hour view. Ranking updates are
+// irregular: the horizontal distance between two readings is elapsed time, not one slot.
+export function Sparkline({ points = [], className = "h-6 w-[88px]" }: { points?: HeatPoint[]; className?: string }) {
   const id = `spark${useId().replace(/[^\w-]/g, "")}`;
   const t = useT();
-  const W = 100;
-  const H = 100;
-  const seen = values.filter((v): v is number => v !== null);
-  if (seen.length < 3) return <span className={`block ${className}`} aria-hidden="true" />;
-  // Scaled from zero, so a small wobble on a steady story stays a small wobble.
-  const max = Math.max(...seen) || 1;
-  const x = (i: number) => (i / Math.max(1, values.length - 1)) * W;
-  const y = (v: number) => (1 - v / max) * H;
-  const runs = observedRuns(values).map((run) => run.map((i): Pt => [x(i), y(values[i]!)]));
-  const end = runs[runs.length - 1]!.at(-1)!;
-  const dot = `M${end[0]} ${end[1]}h0`;
-  const gaps = seen.length < values.length;
+  if (points.length < 2) return <span className={`block ${className}`} aria-hidden="true" />;
+  const start = Date.parse(points[0]!.hour);
+  const last = points.at(-1)!;
+  const span = Math.max(1, Date.parse(last.hour) - start);
+  const max = Math.max(...points.map(p => p.heat));
+  const runs = heatRuns(points).map(run => run.map((p): Pt => [
+    (Date.parse(p.hour) - start) / span * 100,
+    (1 - p.heat / (max || 1)) * 100,
+  ]));
+  const dot = `M100 ${runs.at(-1)!.at(-1)![1]}h0`;
+  const gaps = runs.length > 1;
   return (
-    <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" className={`overflow-visible text-accent ${className}`} role="img" aria-label={t(`近 24 小时热度走势${gaps ? "，部分时段不可比较" : ""}`, `Heat over the last 24 hours${gaps ? ", some hours not comparable" : ""}`)}>
+    <svg viewBox="0 0 100 100" preserveAspectRatio="none" className={`overflow-visible text-accent ${className}`} role="img" aria-label={t(`近 24 小时热度走势，最新 ${Math.round(last.heat)}，峰值 ${Math.round(max)}${gaps ? "，部分时段缺少数据" : ""}`, `Heat over the last 24 hours: latest ${Math.round(last.heat)}, peak ${Math.round(max)}${gaps ? ", some readings missing" : ""}`)}>
       <defs>
         <linearGradient id={id} x1="0" x2="0" y1="0" y2="1">
           <stop offset="0" stopColor="currentColor" stopOpacity="0.2" />
@@ -31,7 +28,7 @@ export function Sparkline({ values, className = "h-6 w-[88px]" }: { values: Arra
         </linearGradient>
       </defs>
       {runs.map((pts) => (
-        <path key={`a${pts[0]![0]}`} d={areaPath(pts, H)} fill={`url(#${id})`} />
+        <path key={`a${pts[0]![0]}`} d={areaPath(pts, 100)} fill={`url(#${id})`} />
       ))}
       {runs.map((pts) => (
         <path key={`l${pts[0]![0]}`} d={curvePath(pts)} fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinejoin="round" strokeLinecap="round" vectorEffect="non-scaling-stroke" />

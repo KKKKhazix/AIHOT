@@ -73,7 +73,7 @@ export function Menu({ trigger, label, children, triggerClassName }: { triggerCl
                 : (current + (e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
               items[next]?.focus();
             }}
-            className="absolute top-[calc(100%+8px)] z-50 w-max min-w-[176px] max-w-[248px] overflow-hidden rounded-tile border border-line bg-raised py-1 shadow-[var(--shadow-pop)] right-0 origin-top-right"
+            className="absolute top-[calc(100%+8px)] z-50 w-max min-w-[190px] max-w-[280px] overflow-hidden rounded-card border border-line bg-raised p-1.5 shadow-[var(--shadow-pop)] right-0 origin-top-right"
           >
             {children(close)}
           </div>
@@ -85,10 +85,10 @@ export function Menu({ trigger, label, children, triggerClassName }: { triggerCl
 
 /** One entry of a Menu (a button or a link). */
 export function MenuItem({ icon, children, onSelect, href, download, label, describedBy }: { label: string; describedBy?: string; icon?: ReactNode; children: ReactNode; onSelect?: () => void; href?: string; download?: boolean }) {
-  const cls = "flex w-full items-center gap-2.5 px-3 py-2 text-left text-ui-label text-ink-2 transition-colors hover:bg-bg-sunk hover:text-ink focus-visible:bg-bg-sunk focus-visible:text-ink touch:min-h-11";
+  const cls = "flex min-h-10 w-full items-center gap-3 rounded-control px-3 py-2.5 text-left text-ui-body-sm text-ink-2 transition-colors hover:bg-bg-sunk hover:text-ink focus-visible:bg-bg-sunk focus-visible:text-ink touch:min-h-11";
   const inner = (
     <>
-      {icon && <span className="text-ink-4">{icon}</span>}
+      {icon && <span className="shrink-0 text-ink-3">{icon}</span>}
       {children}
     </>
   );

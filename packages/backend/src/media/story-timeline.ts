@@ -2,7 +2,8 @@
 // the events happened. Only quote public copy; keep each excerpt with its own byline.
 import { needsEnglish } from "@aihot/contracts/english";
 import { beijingDate, beijingTime, monthDay, monthDayEn } from "@aihot/contracts/time";
-import { ems, h, plainEnglish, type Node } from "./og.ts";
+import { plainEnglish } from "./og.ts";
+import { box, COLUMN, DIM, END, HEAD, headline, INK, LINE, lineCount, lines, PAPER, TEAL, label } from "./poster-type.ts";
 
 export interface PosterReport {
   publishedAt: string;
@@ -27,47 +28,11 @@ function repeated(text: string, previous: string) {
   return terms.reduce((n, w) => n + (seen.includes(w.segment) ? w.segment.length : 0), 0) / (total || 1);
 }
 
-/** Set actual lines, including mixed Latin and Chinese titles. Leave room for
- * punctuation with the last word, and only break a word wider than the column. */
-function lines(text: string, room: number, count: number, weight: 400 | 700 = 400) {
-  const tokens: string[] = [];
-  for (const { segment } of words.segment(text.replace(/\s+/g, " ").trim())) {
-    if (tokens.length && /^[，。！？：；、）”》,.!?:;)]$/.test(segment)) tokens[tokens.length - 1] += segment;
-    else tokens.push(segment);
-  }
-  const rows = [""];
-  for (const token of tokens) {
-    for (const part of ems(token, weight) > room ? [...token] : [token]) {
-      const next = (rows.at(-1)! + part).trimStart();
-      if (ems(next, weight) <= room) rows[rows.length - 1] = next;
-      else if (rows.length < count) rows.push(part.trimStart());
-      else {
-        let last = rows.pop()!.trimEnd();
-        while (ems(last + "…", weight) > room) last = last.replace(/(?:\s+[a-z0-9'-]+|.)$/iu, "");
-        rows.push(last.trimEnd() + "…");
-        return rows.map(r => r.trim()).join("\n");
-      }
-    }
-  }
-  return rows.map(r => r.trim()).join("\n");
-}
-
-/** Prefer a complete sentence. For a long Chinese sentence, keep its opening
- * clauses together instead of cutting a specification or forecast in half. */
-function excerpt(text: string, room: number, count: number) {
-  const whole = lines(text, room, count);
-  if (!whole.endsWith("…")) return whole;
-  const [a, b, rest] = text.split("，", 3);
-  if (!rest || count < 2 || !b || /[“”《》（）「」]/.test(a + b)) return whole;
-  // Do not end an excerpt on a reporting verb, a condition or the first half of a contrast.
-  if (/(?:后|前|时|表示|认为|称|指出|显示|如果|由于|尽管|虽然)$/.test(b) || /^(?:但|不过|然而|而是|却|否则)/.test(rest)) return whole;
-  if ([a, b].some(c => ems(c, 400) + 1 > room)) return whole;
-  return ems(a + b, 400) + 2 <= room ? a + "，" + b + "。" : a + "，\n" + b + "。";
-}
-
-const lineCount = (text: string) => text.split("\n").length;
-const rowHeight = (text: string) => 42 * lineCount(text) + 38;
-const pointGap = (count: number) => count === 3 ? 10 : 16;
+const POINT_SIZE = 34;
+const rowHeight = (text: string) => 46 * lineCount(text) + 48;
+const HEADER = 102;
+const LEAD_LINE = 54;
+const rowTotal = (rows: { text: string }[]) => rows.reduce((n, r) => n + rowHeight(r.text), 0);
 
 export function timelineLayout(title: string, summary: string | null, reports: PosterReport[], en: boolean) {
   const clean = (s: string) => en ? plainEnglish(s) : s;
@@ -75,17 +40,18 @@ export function timelineLayout(title: string, summary: string | null, reports: P
   let previous = "";
   for (const r of reports) {
     if (en && pendingReport(r)) continue;
+    // Always retain the ellipsis on an unfinished sentence. The omitted part may qualify the claim.
     const details = split(r.summary);
-    const room = en ? 24 : 22.6;
-    let text = lines(clean(r.title), room, 2);
+    const room = (COLUMN - 188) / POINT_SIZE;
+    let text = lines(clean(r.title).replace(/[：:]$/, ""), room, 2, 400, true);
     if (!previous && details.length && repeated(r.title, title) > 0.6) {
-      const lead = excerpt(clean(details[0]), room, 2);
+      const lead = lines(clean(details[0]), room, 2);
       if (!lead.endsWith("…")) text = lead;
     }
     if (previous && repeated(r.title, previous) > 0.5) {
       // Two reports can describe one announcement. Pick a sentence with new
       // information from the later report, or omit a syndicated duplicate.
-      const fresh = details.map(s => excerpt(clean(s), room, 2))
+      const fresh = details.map(s => lines(clean(s), room, 2))
         .map(text => ({ text, overlap: repeated(text, previous) }))
         .filter(d => d.overlap <= 0.7 && !d.text.endsWith("…"))
         .sort((a, b) => a.overlap - b.overlap)[0];
@@ -95,69 +61,68 @@ export function timelineLayout(title: string, summary: string | null, reports: P
       else if (previous.includes(r.title) || points.some(p => repeated(text, p.text) > 0.7)) continue;
     }
     if (points.some(p => p.text === text)) continue;
-    points.push({ day: beijingDate(r.publishedAt), time: beijingTime(r.publishedAt), source: lines(clean(r.source), 28.8, 1), text });
+    points.push({ day: beijingDate(r.publishedAt), time: beijingTime(r.publishedAt), source: lines(clean(r.source), (COLUMN - 188) / 28, 1), text });
     previous += " " + r.title + " " + (r.summary ?? "");
   }
   if (points.length < 2) return null;
+  if (points.length > 3) points.splice(2, points.length - 3);
 
-  let titleSize = 76;
-  let headline = lines(clean(title), 900 / titleSize, 3, 700);
-  for (const size of [66, 58]) {
-    if (lineCount(headline) <= 2 && !headline.endsWith("…")) break;
-    titleSize = size;
-    headline = lines(clean(title), 900 / size, 3, 700);
-  }
-  // 758px between the start of the title and the fixed QR block. Reserve
-  // 32px above the QR, 116px for the rule and heading and 26px before the lead.
-  const left = 758 - 32 - 116 - (summary ? 26 : 0) - Math.ceil(lineCount(headline) * titleSize * 1.3);
-  const leadLines = () => Math.floor((left - points.reduce((sum, p) => sum + rowHeight(p.text), 0) - (points.length - 1) * pointGap(points.length)) / 48);
-  if (points.length === 3 && leadLines() < (summary ? 2 : 0)) points.splice(1, 1);
+  const head = headline(clean(title), true);
   const [first, second] = split(summary);
   const start = points[0].text.replace(/\n/g, en ? " " : "");
   const lead = first && second && repeated(start, first) > 0.6
     && !points.slice(1).some(p => repeated(second, p.text) > 0.65) ? second : first;
-
+  // Allocate the actual height of each headline and byline before setting the lead.
+  // Preserve the first and latest reports if all three would squeeze the overview out.
+  const afterTitle = HEAD + head.titleHeight;
+  const room = COLUMN / 36;
+  const left = () => END - afterTitle - 52 - HEADER - rowTotal(points) - 28 * (points.length - 1);
+  const wanted = lead ? lineCount(lines(clean(lead), room, 3)) * LEAD_LINE + 26 : 0;
+  if (points.length === 3 && left() < wanted) points.splice(1, 1);
+  const leadLines = Math.min(3, Math.floor((left() - 26) / LEAD_LINE));
+  const intro = lead && leadLines > 0 ? lines(clean(lead), room, leadLines) : null;
+  const startY = afterTitle + (intro ? 26 + lineCount(intro) * LEAD_LINE : 0);
+  const extra = END - startY - HEADER - rowTotal(points);
+  const gap = Math.min(72, Math.floor((extra - 52) / points.length));
+  const top = startY + Math.min(124, extra - gap * (points.length - 1));
   const commonDay = points[0].day === points.at(-1)!.day;
   const day = points[0].day;
   const sameYear = day.slice(0, 4) === points.at(-1)!.day.slice(0, 4);
   const zone = en ? "Beijing time" : "北京时间";
   return {
-    title: headline, titleSize,
-    summary: lead ? excerpt(clean(lead), 28, Math.min(3, leadLines())) : null,
+    ...head, summary: intro, summarySize: 36, summaryLine: LEAD_LINE,
     timeline: {
       heading: en ? "Key coverage" : "关键报道时间线",
       stamp: commonDay ? (en ? monthDayEn(day) : monthDay(day)) + " · " + zone : zone,
       points: points.map(p => ({ ...p, day: commonDay ? "" : sameYear ? p.day.slice(5) : p.day })),
-      fontSize: en ? 30 : 32,
+      top, gap,
     },
   };
 }
 
 type Timeline = NonNullable<ReturnType<typeof timelineLayout>>["timeline"];
 
-export function timelineTree(timeline: Timeline, accent: string): Node {
-  const box = (style: Record<string, unknown>, children?: string | Node[]) => h("div", { display: "flex", ...style }, children);
-  const muted = "#5c7175";
-  return box({ flexDirection: "column", marginTop: 34, borderTop: "2px solid #d5dfdf", paddingTop: 22 }, [
-    box({ height: 44, alignItems: "center", justifyContent: "space-between", marginBottom: 14 }, [
-      box({ fontSize: 32, fontWeight: 700, color: accent }, timeline.heading),
-      box({ fontSize: 25, color: muted }, timeline.stamp),
+export function timelineTree(timeline: Timeline) {
+  return box({ flexDirection: "column", width: COLUMN, borderTop: "2px solid " + LINE }, [
+    box({ height: HEADER - 2, alignItems: "center", justifyContent: "space-between" }, [
+      label(timeline.heading, 34, 46, TEAL, 700),
+      label(timeline.stamp, 28, 42, DIM),
     ]),
     ...timeline.points.map(({ time, day, source, text }, i) => {
       const last = i === timeline.points.length - 1;
-      const height = rowHeight(text) + (last ? 0 : pointGap(timeline.points.length));
+      const height = rowHeight(text) + (last ? 0 : timeline.gap);
       return box({ height, alignItems: "flex-start" }, [
-        box({ width: 21, height: 42, justifyContent: "center", alignItems: "center" }, [
-          ...(last ? [] : [box({ position: "absolute", left: 9, top: 21, height, width: 3, backgroundColor: "#9fc7c9" })]),
-          box({ width: 19, height: 19, borderRadius: 20, border: "4px solid " + accent, backgroundColor: last ? accent : "#f5f6f5" }),
+        box({ width: 20, height: 46, justifyContent: "center", alignItems: "center" }, [
+          ...(last ? [] : [box({ position: "absolute", left: 9, top: 23, height, width: 2, backgroundColor: "#9CBEBB" })]),
+          box({ width: 18, height: 18, borderRadius: 9, border: "4px solid " + TEAL, backgroundColor: last ? TEAL : PAPER }),
         ]),
-        box({ flexDirection: "column", width: 132, marginLeft: 23, color: accent }, [
-          box({ fontSize: 31, fontWeight: 700, lineHeight: 1.35 }, time),
-          ...(day ? [box({ fontSize: day.length > 5 ? 20 : 25, marginTop: 3, color: muted }, day)] : []),
+        box({ flexDirection: "column", width: 148, marginLeft: 20 }, [
+          label(time, 34, 46, TEAL, 700),
+          ...(day ? [label(day, day.length > 5 ? 22 : 28, 42, DIM)] : []),
         ]),
-        box({ flexDirection: "column", flex: 1 }, [
-          box({ fontSize: timeline.fontSize, lineHeight: 42 / timeline.fontSize, whiteSpace: "pre" }, text),
-          box({ fontSize: 25, marginTop: 3, color: muted }, source),
+        box({ flexDirection: "column", width: COLUMN - 188 }, [
+          label(text, POINT_SIZE, 46, INK),
+          box({ marginTop: 6 }, [label(source, 28, 40, DIM)]),
         ]),
       ]);
     }),

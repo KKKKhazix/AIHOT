@@ -63,6 +63,12 @@ const api = fakeApi((url, res) => {
   if (p === "/api/site/items/lead-1") {
     return itemDetail({ id: "lead-1", title: "官方发布新模型", story: { publicId: "story-1", title: "新模型发布", indexable: true }, group: eventCard.group, developments });
   }
+  if (p === "/api/site/items/other-1") {
+    return itemDetail({
+      id: "other-1", title: "媒体跟进报道", sameEvent: { id: "lead-1", title: "官方发布新模型" },
+      story: { publicId: "story-1", title: "新模型发布", indexable: true }, followups: { items: [], more: false },
+    });
+  }
   if (p === "/api/site/stories/story-1/followups") {
     const exclude = (url.searchParams.get("exclude") ?? "").split(",").filter(Boolean);
     followupExcludes.push(exclude.join(","));
@@ -111,6 +117,7 @@ test("desktop: the developments stay folded behind one toggle beside the other r
   try {
     await visit(page, `${origin}/`);
     const row = page.locator("article", { has: page.getByRole("heading", { name: "官方发布新模型" }) });
+    await expect(row.getByText("精选", { exact: true })).toBeVisible();
     const toggle = row.getByRole("button", { name: "2 条进展" }).filter({ visible: true });
     const sources = row.getByRole("button", { name: "另外 3 家也报道了" }).filter({ visible: true });
     await expect(toggle).toHaveAttribute("aria-expanded", "false");
@@ -183,8 +190,8 @@ test("phone: one button opens a sheet with the developments first and the other 
 });
 
 // Failure cases: the page of a row's lead counting other reports the row does not ("另外 N 家" not
-// matching home), leaving the day's developments out, or listing them a second time under 事件后续.
-test("the page of a row's lead offers the row's developments and other reports, and 事件后续 does not repeat them", async () => {
+// matching home), leaving the day's developments out, or listing them a second time under 相关报道.
+test("the page of a row's lead offers the row's developments and other reports, and 相关报道 does not repeat them", async () => {
   for (const viewport of [{ width: 1280, height: 900 }, { width: 390, height: 844 }]) {
     const page = await chrome.newPage({ viewport });
     try {
@@ -202,8 +209,8 @@ test("the page of a row's lead offers the row's developments and other reports, 
         await page.getByRole("button", { name: "另外 3 家也报道了" }).filter({ visible: true }).click();
         await expect(page.getByRole("link", { name: "媒体跟进报道", exact: true })).toBeVisible();
       }
-      // 事件后续 keeps the event's earlier developments and leaves out the row's facts listed above, by fact.
-      const followups = page.locator("section", { has: page.getByRole("heading", { name: /事件后续/ }) });
+      // 相关报道 keeps the event's earlier developments and leaves out the row's facts listed above, by fact.
+      const followups = page.locator("section", { has: page.getByRole("heading", { name: /相关报道/ }) });
       await expect(followups.getByRole("link", { name: /上周的预告/ })).toBeVisible();
       assert.equal(await followups.getByRole("link", { name: /模型接入搜索/ }).count(), 0, "a development of the row is not repeated");
       assert.deepEqual(followupExcludes.splice(0), ["f-lead,f-listing,f-search"], "the page asks to leave out its row's facts");
@@ -211,6 +218,15 @@ test("the page of a row's lead offers the row's developments and other reports, 
       await page.close();
     }
   }
+});
+
+test("another report links to the actual pick and has a single link to its story when no other developments are listed", async t => {
+  const page = await chrome.newPage();
+  t.after(() => page.close());
+  await visit(page, `${origin}/items/other-1`);
+  await expect(page.locator("article a[href='/items/lead-1']")).toHaveText("《官方发布新模型》");
+  await expect(page.locator("main").getByText("同事件", { exact: true })).toHaveCount(0);
+  await expect(page.locator("article a[href='/story/story-1']")).toHaveText(["新模型发布"]);
 });
 
 // Failure cases: a topic page listing an event's day without its developments or other reports, or splitting

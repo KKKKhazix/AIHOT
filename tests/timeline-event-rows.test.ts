@@ -193,8 +193,8 @@ test("the article page of a row's lead shows the row's developments and counts, 
 });
 
 // Failure cases: the facts a lead page lists above left out only after the list is cut, so a page whose row
-// has many developments shows nothing older under 事件后续; or "more" counted before they were left out.
-test("事件后续 leaves out the facts a page lists above before it cuts the list", async () => {
+// has many developments shows nothing older under 相关报道; or "more" counted before they were left out.
+test("相关报道 leaves out the facts a page lists above before it cuts the list", async () => {
   const T = `followups-${tag()}`;
   const at = new Date("2026-02-03T02:00:00Z");
   const hours = (n: number) => new Date(+at + n * 3_600_000);

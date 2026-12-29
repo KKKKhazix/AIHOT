@@ -15,7 +15,7 @@ import { articleLd, breadcrumbLd, pageMeta, titled } from "../lib/seo";
 import { useHydrated } from "../lib/hydration";
 import { fullDateTime, timeAgo } from "../lib/format";
 import { markRead } from "../lib/local-state";
-import { SameEventBadge, SelectedBadge } from "../components/ui/Badge";
+import { SelectedBadge } from "../components/ui/Badge";
 import { ScoreLabel, shownScore } from "../components/ui/Score";
 import { PillTabs } from "../components/ui/Tabs";
 import { ArticleLayout, RailSection, useContainedScroll } from "../components/ui/Page";
@@ -264,9 +264,10 @@ function ItemView({ item, followups, arrived = false }: Loaded & { arrived?: boo
       <ShareButton {...share} />
     </div>
   );
-  const verdict = (item.selected || shownScore(item.score) !== null) && (
+  const showSelected = item.selected && !item.sameEvent;
+  const verdict = (showSelected || shownScore(item.score) !== null) && (
     <div className="flex items-center gap-2">
-      {item.selected && (item.sameEvent ? <SameEventBadge /> : <SelectedBadge />)}
+      {showSelected && <SelectedBadge />}
       <ScoreLabel score={item.score} />
     </div>
   );
@@ -379,9 +380,9 @@ function ItemView({ item, followups, arrived = false }: Loaded & { arrived?: boo
             {!item.publishedAt && <span>{t("收录时间", "Added")}</span>}
             <time dateTime={shownAt} className="mono">{shownDate}</time>
             <span className="empty:hidden">{relative && `· ${relative}`}</span>
-            {item.selected && (
+            {showSelected && (
               <span className="ml-1 side:hidden">
-                {item.sameEvent ? <SameEventBadge /> : <SelectedBadge />}
+                <SelectedBadge />
               </span>
             )}
             {shownScore(item.score) !== null && (

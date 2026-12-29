@@ -1,4 +1,4 @@
-// "事件后续" on an article page: the news facts of its event that made 精选, newest first.
+// "相关报道" on an article page: the news facts of its event that made 精选, newest first.
 import { isCacheNotifyConnected, matchesCacheScope, registerLocalCacheInvalidator } from "../lib/cache-notify.ts";
 import { cachedByKey } from "../lib/cache.ts";
 import type { StoryFollowup, StoryFollowupsResponse } from "@aihot/contracts/site";

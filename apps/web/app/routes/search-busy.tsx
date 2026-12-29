@@ -53,9 +53,9 @@ export default function SearchBusy() {
         <RingMark className="mx-auto mb-5 size-10 text-accent" spinning />
       </span>
       <h1 className="text-ui-heading font-bold text-ink">{t("搜索有点忙", "Search is busy")}</h1>
-      <p aria-live="polite" className="mt-2 text-ui-body-sm leading-relaxed text-ink-3">
+      <p aria-live="polite" className={hasSearch ? "sr-only" : "mt-2 text-ui-body-sm leading-relaxed text-ink-3"}>
         {wait > 0
-          ? t("现在搜索的人比较多，稍等几秒再试。列表浏览不受影响。", "A lot of people are searching right now. Try again in a few seconds—you can still browse the news as usual.")
+          ? t("请稍后再试。你仍可浏览动态。", "Try again shortly. You can still browse the news.")
           : t("现在可以再搜一次了。", "You can search again now.")}
       </p>
       <div className="mt-6 flex flex-wrap justify-center gap-2.5">

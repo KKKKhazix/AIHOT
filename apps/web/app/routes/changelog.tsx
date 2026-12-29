@@ -187,12 +187,9 @@ export default function ChangelogPage() {
           })}
         </nav>
       </AsideCard>
-      <AsideCard title={t("有想法或遇到问题", "Ideas or problems?")}>
-        <p className="text-ui-label leading-[1.75] text-ink-3">{t("想要的功能、用着不顺的地方，都可以在反馈页告诉我们。", "Tell us what you’d like to see or what isn’t working for you.")}</p>
-        <MoreLink size="md" to="/feedback" className="mt-3">
-          {t("去反馈", "Send feedback")}
-        </MoreLink>
-      </AsideCard>
+      <MoreLink size="md" to="/feedback" className="min-h-11 side:ml-5">
+        {t("去反馈", "Send feedback")}
+      </MoreLink>
     </>
   );
 
@@ -202,7 +199,6 @@ export default function ChangelogPage() {
     <ReadingLayout aside={aside}>
       <header className="pb-6">
         <h1 data-page-title="" className="text-ui-heading-lg font-semibold leading-[1.3] text-ink">{t("更新日志", "Changelog")}</h1>
-        <p className="mt-1.5 text-ui-label text-ink-3">{t("新功能、调整、下线，都写在这里。", "New features, improvements and retirements.")}</p>
       </header>
       {/* Another type: its releases fade in where the last list was. */}
       <div key={kind ?? "all"} className={`space-y-4 ${filtered ? "anim-fade-in" : ""}`}>

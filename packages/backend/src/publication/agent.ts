@@ -205,8 +205,8 @@ export function storyAnswer(s: Story, limit: number, via: Via, lang: Locale = "z
     t(`# ${SITE.name} 事件：${s.title}`, `# ${SITE.name} story: ${s.title}`),
     "",
     t(
-      `${s.status === "active" ? "持续更新" : "历史事件"} · ${s.reportCount} 篇报道 · ${s.sourceCount} 个信源 · 首次报道 ${stamp(s.firstReportAt)}（北京时间）`,
-      `${s.status === "active" ? "Developing" : "Past story"} · ${count(s.reportCount, "report", "reports")} · ${count(s.sourceCount, "source", "sources")} · first reported ${stamp(s.firstReportAt)} (${BEIJING_EN})`,
+      `${s.reportCount} 篇报道 · ${s.sourceCount} 个信源 · 首次报道 ${stamp(s.firstReportAt)}（北京时间）`,
+      `${count(s.reportCount, "report", "reports")} · ${count(s.sourceCount, "source", "sources")} · first reported ${stamp(s.firstReportAt)} (${BEIJING_EN})`,
     ),
     t(`事件页：${s.links.aihot}`, `Story page: ${s.links.aihot}`),
   ], data, [

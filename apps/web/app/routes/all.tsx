@@ -192,7 +192,6 @@ export default function AllPage() {
                         {t("试试“按相关度”，连正文一起搜", "Try “Most relevant” to search the full text too")}
                       </Link>
                     )}
-                    {/* The way out the text suggests, one press away. */}
                     {filtered && (
                       <Link to={clearFilters} rel={clearFilters.includes("?") ? "nofollow" : undefined} className="inline-flex min-h-11 items-center text-ui-label font-medium text-accent hover:underline lg:min-h-0 touch:min-h-11">
                         {t("去掉筛选", "Clear filters")}
@@ -202,7 +201,7 @@ export default function AllPage() {
                 ) : undefined
               }
             >
-              {f.q ? t("换个说法，或者去掉筛选再试。", "Try different keywords, or clear the filters.") : t("这个筛选下暂时没有内容。", "Nothing here with these filters yet.")}
+              {f.q ? t("换个关键词试试。", "Try different keywords.") : t("这个筛选下暂时没有内容。", "Nothing here with these filters yet.")}
             </EmptyState>
           </div>
         ) : (

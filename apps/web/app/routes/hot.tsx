@@ -66,10 +66,9 @@ export function meta({ loaderData, location }: Route.MetaArgs) {
   });
 }
 
-const BADGES: Record<HotEntryView["badges"][number], { label: Phrase; tone: "hot" | "accent" | "amber"; hint: Phrase }> = {
+const BADGES: Record<Exclude<HotEntryView["badges"][number], "rising">, { label: Phrase; tone: "hot" | "accent"; hint: Phrase }> = {
   surge: { label: L("爆", "Surging"), tone: "hot", hint: L("讨论快速增加", "Discussion is growing fast") },
   new: { label: L("新", "Just in"), tone: "accent", hint: L("首报 6 小时内", "First reported in the last 6 hours") },
-  rising: { label: L("发酵中", "Heating up"), tone: "amber", hint: L("讨论仍在增加", "Discussion is still growing") },
 };
 
 const RANK_COLOR = ["text-rank-1", "text-rank-2", "text-rank-3"];
@@ -109,13 +108,19 @@ function Voices({ e }: { e: HotEntryView }) {
   );
 }
 
-function Badges({ e }: { e: HotEntryView }) {
+function Badges({ e, inline = false }: { e: HotEntryView; inline?: boolean }) {
   const t = useT();
-  return e.badges.map((b) => (
-    <Badge key={b} tone={BADGES[b].tone} title={t(BADGES[b].hint)}>
-      {t(BADGES[b].label)}
-    </Badge>
-  ));
+  const badges = e.badges.filter((b) => b !== "rising");
+  if (!badges.length) return null;
+  return (
+    <span className={inline ? "ml-2 inline-flex translate-y-[-2px] gap-1 align-middle" : "inline-flex gap-2.5"}>
+      {badges.map((b) => (
+        <Badge key={b} tone={BADGES[b].tone} title={t(BADGES[b].hint)}>
+          {t(BADGES[b].label)}
+        </Badge>
+      ))}
+    </span>
+  );
 }
 
 /** The whole card opens the event; the title carries the link and stretches over the card. */
@@ -255,11 +260,7 @@ function Row({ e }: { e: HotEntryView }) {
       <div className="min-w-0">
         <h3 className="text-ui-body font-[650] leading-[1.55] text-ink">
           <StoryLink e={e} />
-          {e.badges.length > 0 && (
-            <span className="ml-2 inline-flex translate-y-[-2px] gap-1 align-middle">
-              <Badges e={e} />
-            </span>
-          )}
+          <Badges e={e} inline />
         </h3>
         {e.summary && <p className="mt-0.5 line-clamp-2 text-ui-label leading-[1.65] text-ink-4 wide:line-clamp-1">{shortAddresses(e.summary)}</p>}
         <div className="mt-2 flex items-center gap-2.5 wide:hidden">
@@ -388,11 +389,7 @@ export default function HotPage() {
         <summary className="flex items-center gap-1.5 py-1 transition-colors hover:text-ink-2">
           <IconInfo size={15} />
           {t("热度是怎么算的？", "How is heat calculated?")}
-          <span className="ml-auto inline-flex items-center gap-0.5">
-            <span className="while-closed group-open/method:hidden">{t("了解榜单", "Learn more")}</span>
-            <span className="while-open hidden group-open/method:inline">{t("收起", "Hide")}</span>
-            <IconChevronDown size={13} className="turn group-open/method:rotate-180" />
-          </span>
+          <IconChevronDown size={13} className="turn ml-auto group-open/method:rotate-180" />
         </summary>
         <div className="max-w-[760px] space-y-2 pb-2 pl-[21px] pt-2 leading-[1.75] text-ink-3">
           <p>

@@ -144,7 +144,8 @@ test("hot poster preserves all ten titles and the time of the ranking without ex
   const lines = await check(page, "/hot?ref=home#hot-method", "/hot", true);
   assert.deepEqual(lines.filter(s => s.startsWith("热点事件")), Array.from({ length: 10 }, (_, i) => `热点事件 ${i + 1}`));
   assert.match(lines.join(" "), /2026-10-04 +16:00/);
-  assert.doesNotMatch(lines.join(" "), /123,?456/);
+  assert.doesNotMatch(lines.join(" "), /123,?456|点进事件/);
+  assert.ok(lines.includes("扫码查看最新热点榜"));
 });
 
 for (const [kind, key] of Object.entries(issues)) {
@@ -164,6 +165,7 @@ test("the topic poster puts the latest milestone first, matching the default tim
   t.after(() => page.close());
   const path = "/topics/example";
   const lines = await check(page, path, path, false);
+  assert.doesNotMatch(lines.join(" "), /共 1 条精选/);
   assert.deepEqual(lines.filter(s => ["Latest milestone", "First public release"].includes(s)), ["Latest milestone", "First public release"]);
 });
 
@@ -173,5 +175,6 @@ test("the topic preserves its public tab without copying the query or showing ti
   const path = (ENGLISH ? "/en" : "") + "/topics/example";
   const lines = await check(page, path + "?q=private#archive", path + "#archive", true);
   assert.ok(lines.includes("A new release"));
+  assert.match(lines.join(" "), ENGLISH ? /1 top pick/ : /共 1 条精选/);
   assert.ok(!lines.includes("First public release"));
 });

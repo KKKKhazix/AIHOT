@@ -13,14 +13,13 @@ function hrefOf(e: HotStripEntry): string {
   return e.storyPublicId ? `/story/${e.storyPublicId}` : e.itemId ? `/items/${e.itemId}` : "/hot";
 }
 
-/** Where the heat is heading, as a small arrow (a "新" mark for a story new to the ranking). */
+/** Only show a trend when a six-hour comparison is available. */
 function TrendMark({ trend }: { trend: HotStripEntry["trend"] }) {
   const t = useT();
-  if (trend === "up") return <IconTrendUp size={14} strokeWidth={2.2} className="text-hot" aria-label={t("热度上升", "Rising")} />;
-  if (trend === "down") return <IconTrendDown size={14} strokeWidth={2.2} className="text-ink-4" aria-label={t("热度回落", "Cooling")} />;
-  if (trend === "new") return <span className="rounded-full bg-accent-soft px-1.5 text-ui-micro-8 font-semibold leading-4 text-accent">{t("新", "New")}</span>;
-  if (trend === "unknown") return null; // sources behind on collection: no comparison to show
-  return <IconMinus size={14} strokeWidth={2.2} className="text-ink-4" aria-label={t("热度持平", "Steady")} />;
+  if (trend === "up") return <IconTrendUp size={14} strokeWidth={2.2} role="img" aria-hidden={false} className="text-hot" aria-label={t("热度上升", "Rising")} />;
+  if (trend === "down") return <IconTrendDown size={14} strokeWidth={2.2} role="img" aria-hidden={false} className="text-ink-4" aria-label={t("热度回落", "Cooling")} />;
+  if (trend === "flat") return <IconMinus size={14} strokeWidth={2.2} role="img" aria-hidden={false} className="text-ink-4" aria-label={t("热度变化不超过 10%", "Heat changed by 10% or less")} />;
+  return null;
 }
 
 /**

@@ -11,7 +11,6 @@ import { breadcrumbLd, pageMeta, storiesArchiveLd, titled } from "../lib/seo";
 import { formatCount, monthDayTime } from "../lib/format";
 import { Pagination } from "../features/feed/DayList";
 import { IntentLink } from "../components/ui/IntentLink";
-import { Badge } from "../components/ui/Badge";
 import { EmptyState } from "../components/ui/Page";
 import { ShareButton } from "../components/ui/ShareButton";
 import { BackLink } from "../components/shell/BackLink";
@@ -98,8 +97,6 @@ function StoryArchiveCard({ entry }: { entry: StoryArchiveEntry }) {
   return (
     <li className="group relative px-4 py-4 transition-colors hover:bg-bg-sunk/60 sm:px-5 lg:px-6 dark:hover:bg-bg-muted/35">
       <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-ui-caption text-ink-4">
-        {entry.status === "active" && <Badge tone="hot">{t("进行中", "Active")}</Badge>}
-        {entry.status === "watching" && <Badge tone="amber">{t("持续跟踪", "Developing")}</Badge>}
         <span className="whitespace-nowrap">
           <span className="num font-semibold text-ink-3">{formatCount(entry.sourceCount, locale)}</span>
           {t(" 个来源", entry.sourceCount === 1 ? " source" : " sources")}

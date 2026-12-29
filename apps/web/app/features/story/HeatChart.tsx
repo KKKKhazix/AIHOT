@@ -5,10 +5,11 @@ import { formatCount, monthDay, monthDayTime } from "../../lib/format";
 import { useEntrance } from "../../lib/hydration";
 import { L, useLocale, useT, type Locale } from "../../lib/i18n";
 import { PillTabs } from "../../components/ui/Tabs";
-import { areaPath, curvePath, type Pt } from "../hot/curve";
+import { areaPath, curvePath, heatRuns, type Pt } from "../hot/curve";
 import { useSwapped } from "../../lib/motion";
 
-const HOUR = 3600 * 1000;
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
 const BEIJING = BEIJING_OFFSET_MS;
 
 function niceStep(max: number): number {
@@ -17,11 +18,7 @@ function niceStep(max: number): number {
   return ([1, 2, 2.5, 5, 10].map((m) => m * pow).find((s) => s >= raw) ?? raw) || 1;
 }
 
-/**
- * Hourly heat of one story over its comparable range. Hours that were not fully observed leave a gap
- * instead of being drawn as zero; with fewer than three observed hours there is no chart. The curve is
- * drawn in a stretchable SVG and every label is page text, so the axes stay legible on a phone.
- */
+// Start with the same day as the ranking card. Longer ranges include the story's earlier history.
 const RANGES = [
   { hours: 24, label: L("24 小时", "24 hours") },
   { hours: 72, label: L("3 天", "3 days") },
@@ -49,19 +46,30 @@ function distinctRanges(points: HeatPoint[]) {
   });
 }
 
-/**
- * Time labels on whole Beijing hours: the finest step that leaves at most six; midnight reads as the
- * date. Beyond four, a phone shows every other one (`wide`: only from sm up).
- */
-function timeTicks(t0: number, t1: number, locale: Locale): Array<{ t: number; label: string; wide: boolean }> {
-  const span = (t1 - t0) / HOUR;
-  const step = ([1, 2, 3, 6, 12, 24, 48].find((s) => span / s <= 6) ?? 72) * HOUR;
-  const out: Array<{ t: number; label: string; wide: boolean }> = [];
-  for (let t = Math.ceil((t0 + BEIJING) / step) * step - BEIJING; t <= t1; t += step) {
-    const time = beijingTime(t);
-    out.push({ t, label: time === "00:00" ? monthDay(beijingDate(t), undefined, locale) : time, wide: Math.round((t + BEIJING) / step) % 2 === 1 });
+/** Read the value available at yesterday's displayed minute, even when just outside
+ * the 24-hour plot. Never carry an old value across a missing hour. */
+function previousDay(points: HeatPoint[], end: number) {
+  const target = Math.floor((end - 24 * HOUR) / MINUTE);
+  for (let i = points.length - 1; i >= 0; i--) {
+    const point = points[i]!;
+    const minute = Math.floor(Date.parse(point.hour) / MINUTE);
+    if (minute <= target) return minute > target - 60 ? point : null;
   }
-  if (out.length <= 4) for (const tick of out) tick.wide = false;
+  return null;
+}
+
+// A young story can have a whole burst of updates between two hours. Use minute ticks then.
+// At midnight use the short calendar date, with fewer labels visible on a phone.
+function timeTicks(t0: number, t1: number, locale: Locale) {
+  const span = (t1 - t0) / MINUTE;
+  const step = ([1, 2, 5, 10, 15, 30, 60, 120, 180, 360, 720, 1440, 2880].find((s) => span / s <= 6) ?? 4320) * MINUTE;
+  const out: Array<{ t: number; label: string; wide: boolean }> = [];
+  const start = Math.floor(t0 / MINUTE) * MINUTE;
+  for (let t = Math.ceil((start + BEIJING) / step) * step - BEIJING; t <= t1; t += step) {
+    const time = beijingTime(t);
+    out.push({ t: Math.max(t, t0), label: time === "00:00" ? monthDay(beijingDate(t), t, locale) : time, wide: out.length % 2 === 1 });
+  }
+  if (out.length <= 3) for (const tick of out) tick.wide = false;
   return out;
 }
 
@@ -80,59 +88,37 @@ export function HeatChart({ points: all, rankingHeat }: { points: HeatPoint[]; r
   const wash = `heat${useId().replace(/[^\w-]/g, "")}`;
   const [active, setActive] = useState<number | null>(null);
   const ranges = useMemo(() => distinctRanges(all), [all]);
-  const [hours, setHours] = useState<number>(168);
-  const range = ranges.find((r) => r.hours === hours) ?? ranges[ranges.length - 1];
+  const [hours, setHours] = useState<number>(24);
+  const range = ranges.find((r) => r.hours === hours) ?? RANGES[0];
   // Another time range redraws the curve in place: the new one fades in over where the old one was.
-  const switched = useSwapped(range?.hours ?? null);
-  const points = useMemo(() => inRange(all, range?.hours ?? 168), [all, range]);
+  const switched = useSwapped(range.hours);
+  const points = useMemo(() => inRange(all, range.hours), [all, range]);
   const entrance = useEntrance();
 
-  const series = useMemo(() => {
-    if (points.length === 0) return [];
-    const byHour = new Map(points.map((p) => [Date.parse(p.hour), p]));
-    const start = Date.parse(points[0]!.hour);
-    const end = Date.parse(points[points.length - 1]!.hour);
-    const out: Array<{ t: number; p: HeatPoint | null }> = [];
-    for (let t = start; t <= end; t += HOUR) out.push({ t, p: byHour.get(t) ?? null });
-    return out;
-  }, [points]);
   const geometry = useMemo(() => {
-    const seen = series.filter((s) => s.p);
-    if (seen.length < 3) return null;
-
+    if (!points.length) return null;
+    const seen = points.map((p) => ({ t: Date.parse(p.hour), p }));
     const last = seen[seen.length - 1]!;
-    const peak = seen.reduce((a, b) => (b.p!.heat > a.p!.heat ? b : a));
-    const dayAgo = series.find((s) => s.t === last.t - 24 * HOUR)?.p;
-    const change = dayAgo && dayAgo.heat > 0 ? Math.round(((last.p!.heat - dayAgo.heat) / dayAgo.heat) * 100) : null;
+    const peak = seen.reduce((a, b) => (b.p.heat > a.p.heat ? b : a));
+    const dayAgo = previousDay(all, last.t);
+    const change = dayAgo && dayAgo.heat > 0 ? Math.round(((last.p.heat - dayAgo.heat) / dayAgo.heat) * 100) : null;
 
-    const step = niceStep(peak.p!.heat);
-    const top = Math.max(step, Math.ceil(peak.p!.heat / step) * step);
+    const step = niceStep(peak.p.heat);
+    const top = Math.max(step, Math.ceil(peak.p.heat / step) * step);
     const ticks = Array.from({ length: Math.round(top / step) + 1 }, (_, i) => i * step);
-    const t0 = series[0]!.t;
-    const t1 = series[series.length - 1]!.t;
-    const span = Math.max(HOUR, t1 - t0);
-    // Both axes in percent of the plot box: the SVG stretches to it, the labels and dots sit on it.
+    const t0 = seen[0]!.t;
+    const span = Math.max(1, last.t - t0);
+    // Use elapsed time, including the gaps between irregular releases, on both the curve and its hit targets.
     const x = (t: number) => ((t - t0) / span) * 100;
     const y = (v: number) => (1 - v / top) * 100;
-
-    // Runs of consecutive observed hours become separate curve and wash pieces.
-    const runs: Pt[][] = [];
-    let run: Pt[] = [];
-    for (const s of series) {
-      if (s.p) run.push([x(s.t), y(s.p.heat)]);
-      else if (run.length) {
-        runs.push(run);
-        run = [];
-      }
-    }
-    if (run.length) runs.push(run);
+    const runs = heatRuns(points).map((run) => run.map((p): Pt => [x(Date.parse(p.hour)), y(p.heat)]));
     const line = runs.map(curvePath).join("");
     const area = runs.map((r) => areaPath(r, 100)).join("");
-    return { seen, last, peak, change, ticks, x, y, line, area, labels: timeTicks(t0, t1, locale) };
-  }, [series, locale]);
-  const reading = rankingHeat ?? (geometry && { heat: geometry.last.p!.heat, computedAt: geometry.last.p!.hour });
+    return { seen, last, peak, dayAgo, change, ticks, x, y, line, area, labels: timeTicks(t0, last.t, locale) };
+  }, [all, points, locale]);
+  const reading = rankingHeat ?? (geometry && { heat: geometry.last.p.heat, computedAt: geometry.last.p.hour });
   const headline = reading && (
-    <Stat label={rankingHeat ? t("榜单热度", "Ranking heat") : t("最近整点", "Latest hour")}>
+    <Stat label={rankingHeat ? t("榜单热度", "Ranking heat") : t("最近热度", "Latest heat")}>
       <span className="mono text-ui-heading-lg-sm font-semibold leading-none tracking-[-0.02em] text-ink">{num(Math.round(reading.heat), locale)}</span>
       <time className="num text-ui-caption text-ink-4" dateTime={reading.computedAt}>{monthDayTime(reading.computedAt, locale)}</time>
     </Stat>
@@ -145,7 +131,7 @@ export function HeatChart({ points: all, rankingHeat }: { points: HeatPoint[]; r
       </>
     );
   }
-  const { seen, last, peak, change, ticks, x, y, line, area, labels } = geometry;
+  const { seen, last, peak, dayAgo, change, ticks, x, y, line, area, labels } = geometry;
   const cur = active !== null ? seen[active] : null;
   const pick = (clientX: number, rect: DOMRect) => {
     const px = ((clientX - rect.left) / rect.width) * 100;
@@ -155,38 +141,55 @@ export function HeatChart({ points: all, rankingHeat }: { points: HeatPoint[]; r
     });
     setActive(best);
   };
-  const at = (s: { t: number; p: HeatPoint | null }) => ({ left: `${x(s.t)}%`, top: `${y(s.p!.heat)}%` });
+  const at = (s: { t: number; p: HeatPoint }) => ({ left: `${x(s.t)}%`, top: `${y(s.p.heat)}%` });
+
+  const summary = (
+    <div className="flex flex-col-reverse gap-4 sm:flex-row sm:items-start sm:justify-between">
+      <dl className="grid grid-cols-3 gap-x-5 sm:flex sm:gap-x-10">
+        {headline}
+        <Stat label={t("区间峰值", "Peak")}>
+          <span className="mono text-ui-heading-lg-sm font-semibold leading-none tracking-[-0.02em] text-ink">{num(Math.round(peak.p.heat), locale)}</span>
+          <time className="num text-ui-caption text-ink-4" dateTime={peak.p.hour}>{monthDayTime(peak.p.hour, locale)}</time>
+        </Stat>
+        <Stat label={t("近 24 小时变化", "24-hour change")}>
+          <span className={`mono text-ui-heading-lg-sm font-semibold leading-none tracking-[-0.02em] ${change === null ? "text-ink-4" : change > 0 ? "text-hot" : "text-ink"}`}>
+            {change === null ? "–" : `${change > 0 ? "+" : ""}${change}%`}
+          </span>
+          {change !== null && dayAgo && (
+            <time className="num text-ui-caption text-ink-4" dateTime={dayAgo.hour}>
+              {t("较 ", "vs ")}{monthDayTime(dayAgo.hour, locale)}
+            </time>
+          )}
+        </Stat>
+      </dl>
+      {ranges.length > 1 && (
+        <PillTabs
+          size="xs"
+          layoutId="heat-range"
+          label={t("时间范围", "Time range")}
+          active={String(range.hours)}
+          onSelect={(key) => {
+            setActive(null);
+            setHours(Number(key));
+          }}
+          items={ranges.map((r) => ({ key: String(r.hours), label: t(r.label) }))}
+          className="self-start"
+        />
+      )}
+    </div>
+  );
+  if (seen.length === 1) {
+    return (
+      <>
+        {summary}
+        <p className="mt-4 text-ui-caption text-ink-4">{t("有下一条记录后即可查看走势。", "The trend will appear after the next reading.")}</p>
+      </>
+    );
+  }
 
   return (
     <div>
-      <div className="flex flex-col-reverse gap-4 sm:flex-row sm:items-start sm:justify-between">
-        <dl className="grid grid-cols-3 gap-x-5 sm:flex sm:gap-x-10">
-          {headline}
-          <Stat label={t("整点峰值", "Hourly peak")}>
-            <span className="mono text-ui-heading-lg-sm font-semibold leading-none tracking-[-0.02em] text-ink">{num(Math.round(peak.p!.heat), locale)}</span>
-            <span className="num text-ui-caption text-ink-4">{monthDayTime(new Date(peak.t).toISOString(), locale)}</span>
-          </Stat>
-          <Stat label={t("近 24 小时变化", "24-hour change")}>
-            <span className={`mono text-ui-heading-lg-sm font-semibold leading-none tracking-[-0.02em] ${change === null ? "text-ink-4" : change > 0 ? "text-hot" : "text-ink"}`}>
-              {change === null ? "–" : `${change > 0 ? "+" : ""}${change}%`}
-            </span>
-          </Stat>
-        </dl>
-        {ranges.length > 1 && (
-          <PillTabs
-            size="xs"
-            layoutId="heat-range"
-            label={t("时间范围", "Time range")}
-            active={String(range!.hours)}
-            onSelect={(key) => {
-              setActive(null);
-              setHours(Number(key));
-            }}
-            items={ranges.map((r) => ({ key: String(r.hours), label: t(r.label) }))}
-            className="self-start"
-          />
-        )}
-      </div>
+      {summary}
 
       <div className="relative mt-6 h-[176px] pl-9 sm:h-[216px] lg:h-[236px]">
         {ticks.map((v) => (
@@ -197,7 +200,7 @@ export function HeatChart({ points: all, rankingHeat }: { points: HeatPoint[]; r
         <div
           className="relative size-full touch-pan-y select-none rounded-mark outline-offset-4"
           role="img"
-          aria-label={t(`整点热度走势：最近一次 ${Math.round(last.p!.heat)}，整点峰值 ${Math.round(peak.p!.heat)}`, `Hourly heat: latest ${num(Math.round(last.p!.heat), locale)}, peak ${num(Math.round(peak.p!.heat), locale)}`)}
+          aria-label={t(`热度走势：最近一次 ${Math.round(last.p.heat)}，区间峰值 ${Math.round(peak.p.heat)}`, `Heat over time: latest ${num(Math.round(last.p.heat), locale)}, peak ${num(Math.round(peak.p.heat), locale)}`)}
           tabIndex={0}
           onKeyDown={(e) => {
             if (e.key === "ArrowRight") setActive((a) => Math.min(seen.length - 1, a === null ? seen.length - 1 : a + 1));
@@ -209,6 +212,7 @@ export function HeatChart({ points: all, rankingHeat }: { points: HeatPoint[]; r
           onPointerMove={(e) => pick(e.clientX, e.currentTarget.getBoundingClientRect())}
           onPointerDown={(e) => pick(e.clientX, e.currentTarget.getBoundingClientRect())}
           onPointerLeave={(e) => e.pointerType === "mouse" && setActive(null)}
+          onPointerCancel={() => setActive(null)}
           onBlur={() => setActive(null)}
         >
           <svg viewBox="0 0 100 100" preserveAspectRatio="none" className="absolute inset-0 size-full overflow-visible" aria-hidden="true">
@@ -216,7 +220,7 @@ export function HeatChart({ points: all, rankingHeat }: { points: HeatPoint[]; r
               <line key={v} x1="0" x2="100" y1={y(v)} y2={y(v)} stroke={v === 0 ? "var(--line-strong)" : "var(--line-soft)"} vectorEffect="non-scaling-stroke" />
             ))}
           </svg>
-          <svg key={range!.hours} viewBox="0 0 100 100" preserveAspectRatio="none" className={`absolute inset-0 size-full overflow-visible text-accent ${switched ? "anim-fade-in" : entrance ? "anim-reveal" : ""}`} aria-hidden="true">
+          <svg key={range.hours} viewBox="0 0 100 100" preserveAspectRatio="none" className={`absolute inset-0 size-full overflow-visible text-accent ${switched ? "anim-fade-in" : entrance ? "anim-reveal" : ""}`} aria-hidden="true">
             <defs>
               <linearGradient id={wash} x1="0" x2="0" y1="0" y2="1">
                 <stop offset="0" stopColor="currentColor" stopOpacity="0.2" />
@@ -242,14 +246,14 @@ export function HeatChart({ points: all, rankingHeat }: { points: HeatPoint[]; r
           </span>
           {cur && (
             <div
-              className="anim-fade-in pointer-events-none absolute top-0 z-10 whitespace-nowrap rounded-control border border-line bg-raised px-2.5 py-1.5 text-ui-caption shadow-[var(--shadow-pop)]"
-              style={x(cur.t) > 55 ? { right: `calc(${100 - x(cur.t)}% + 10px)` } : { left: `calc(${x(cur.t)}% + 10px)` }}
+              className={`anim-fade-in pointer-events-none absolute z-10 w-max max-w-full rounded-control border border-line bg-raised px-2.5 py-1.5 text-ui-caption shadow-[var(--shadow-pop)] ${y(cur.p.heat) < 50 ? "bottom-0" : "top-0"}`}
+              style={{ left: `${x(cur.t)}%`, transform: `translateX(-${x(cur.t)}%)` }}
             >
-              <div className="num text-ink-4">{monthDayTime(new Date(cur.t).toISOString(), locale)}</div>
+              <div className="num text-ink-4">{monthDayTime(cur.p.hour, locale)}</div>
               <div className="text-ink-2">
-                {t("热度 ", "Heat ")}<b className="num font-semibold text-ink">{t(cur.p!.heat.toFixed(1), cur.p!.heat.toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 }))}</b>
+                {t("热度 ", "Heat ")}<b className="num font-semibold text-ink">{t(cur.p.heat.toFixed(1), cur.p.heat.toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 }))}</b>
                 <span className="mx-1 text-ink-4">·</span>
-                <span className="num">{num(cur.p!.participants, locale)}</span>{t(" 位参与者", cur.p!.participants === 1 ? " participant" : " participants")}
+                <span className="num">{num(cur.p.participants, locale)}</span>{t(" 位参与者", cur.p.participants === 1 ? " participant" : " participants")}
               </div>
             </div>
           )}
@@ -271,8 +275,8 @@ export function HeatChart({ points: all, rankingHeat }: { points: HeatPoint[]; r
       </div>
       <p className="mt-4 text-ui-caption leading-relaxed text-ink-4">
         {t(
-          "曲线、峰值和 24 小时变化按整点计算，只比较持续追踪的来源。榜单热度随榜单更新，包含全部参与者。",
-          "The chart, peak and 24-hour change use hourly readings from consistently tracked sources. Ranking heat includes all participants and updates with the list.",
+          "上榜时记录每次榜单更新的热度，榜外按整点记录。缺少数据的时段会留空。",
+          "Heat is recorded at each ranking update while listed and hourly off the list. Gaps indicate missing data.",
         )}
       </p>
     </div>

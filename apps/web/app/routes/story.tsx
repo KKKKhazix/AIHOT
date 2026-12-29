@@ -182,7 +182,8 @@ export default function StoryPage() {
     poster: ogPath(`/og/stories/posters/${story.publicId}.png`, locale),
   };
   const { key: entry, state } = useLocation();
-  const { rank, rankingHeat } = storyReading(story, useNavigationType() === "PUSH" ? state : null);
+  const clicked = useNavigationType() === "PUSH" ? state : null;
+  const { rank, rankingHeat, points } = useMemo(() => storyReading(story, clicked), [story, clicked]);
   const [filter, setFilter] = useState<Filter>(() => viewCache.peek(entry)?.filter ?? "all");
   const [order, setOrder] = useState<Order>(() => viewCache.peek(entry)?.order ?? "desc");
   // A document the browser reloaded on back/forward gets the view back after hydration.
@@ -199,7 +200,7 @@ export default function StoryPage() {
   }, [entry, filter, order]);
   const status = STATUS[story.status];
   // A settled story nobody watched (history pages) has no heat to explain or chart.
-  const observed = story.status !== "settled" || story.heat.length > 0 || story.whyHot.participants48h > 0 || rank !== null;
+  const observed = story.status !== "settled" || points.length > 0 || story.whyHot.participants48h > 0 || rank !== null;
   const sections = observed ? [SECTIONS.overview, SECTIONS.reports, SECTIONS.heat] : [SECTIONS.overview, SECTIONS.reports];
   const [reading, goSection] = useCurrentSection(sections);
   const counts = {
@@ -429,7 +430,7 @@ export default function StoryPage() {
 
           {observed && (
             <Panel id={SECTIONS.heat} title={t("本事件热度走势", "Heat over time")} className="order-5">
-              <HeatChart points={story.heat} rankingHeat={rankingHeat} />
+              <HeatChart points={points} rankingHeat={rankingHeat} />
             </Panel>
           )}
 

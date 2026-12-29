@@ -85,11 +85,24 @@ const api = createServer((req, res) => {
   const article = /^\/api\/site\/items\/([^/]+?)(?:\/original)?$/.exec(path)?.[1];
   if (article && details[article]) return send(details[article]);
   if (path.startsWith("/api/site/stories/heat-")) {
-    const ranked = path !== "/api/site/stories/heat-unranked";
+    const kind = path.slice("/api/site/stories/heat-".length);
+    const ranked = kind === "ranked" || kind === "new";
+    const last = { hour: "2026-10-04T02:35:00Z", heat: 206.4, participants: 27 };
+    const peak = { hour: "2026-10-04T02:20:00Z", heat: 207.9, participants: 27 };
+    const histories: Record<string, StoryDetail["heat"]> = {
+      ranked: [
+        { hour: "2026-10-03T02:20:00Z", heat: 100, participants: 12 },
+        { hour: "2026-10-04T02:00:00Z", heat: 180.1, participants: 24 },
+        peak, last,
+      ],
+      unranked: [peak, { hour: "2026-10-04T03:00:00Z", heat: 185.1, participants: 23 }],
+      new: [last],
+      empty: [],
+    };
     return send({
-      ...story, publicId: path.split("/").at(-1),
-      whyHot: ranked ? { ...story.whyHot, rank: 1, rankingHeat: { heat: 206.4, computedAt: "2026-10-04T02:35:00Z" } } : story.whyHot,
-      heat: path.endsWith("-new") ? [] : [155, 178.8, 189.8].map((heat, i) => ({ hour: `2026-10-04T0${i}:00:00Z`, heat, participants: 25 })),
+      ...story, publicId: path.split("/").at(-1), status: "active",
+      whyHot: ranked ? { ...story.whyHot, rank: 1, rankingHeat: { heat: last.heat, computedAt: last.hour } } : story.whyHot,
+      heatHistory: histories[kind],
     });
   }
   if (path === `/api/site/stories/${story.publicId}`) return send(story);
@@ -121,19 +134,21 @@ function structured($: cheerio.CheerioAPI): Array<Record<string, unknown>> {
   return $("script[type='application/ld+json']").toArray().flatMap((node) => JSON.parse($(node).text()));
 }
 
-test("story heat shows the dated ranking even before a chart exists and keeps hourly comparisons separate", async () => {
+test("story heat preserves published peaks, the last reading after leaving the list and sparse histories", async () => {
   for (const prefix of ENGLISH ? ["", "/en"] : [""]) {
-    for (const kind of ["ranked", "new", "unranked"]) {
+    for (const kind of ["ranked", "new", "unranked", "empty"]) {
       const $ = await page(`${prefix}/story/heat-${kind}`);
       const panel = $("#event-heat");
-      const hasRanking = kind !== "unranked";
-      assert.equal(panel.text().includes("206"), hasRanking);
-      assert.equal(panel.text().includes("10:35"), hasRanking);
-      assert.equal(panel.find('[role="img"]').length, kind === "new" ? 0 : 1);
-      if (kind !== "new") {
-        assert.match(panel.find('[role="img"]').attr("aria-label")!, /190/);
-        assert.doesNotMatch(panel.text(), /当前热度|Now/);
+      const stats = panel.find("dd");
+      assert.equal(panel.length, 1);
+      assert.equal(panel.find('[role="img"]').length, kind === "ranked" || kind === "unranked" ? 1 : 0);
+      if (kind === "empty") {
+        assert.equal(stats.length, 0);
+        continue;
       }
+      assert.match(stats.eq(0).text(), kind === "unranked" ? /185.*11:00/ : /206.*10:35/);
+      assert.match(stats.eq(1).text(), kind === "new" ? /206.*10:35/ : /208.*10:20/);
+      if (kind === "ranked") assert.match(stats.eq(2).text(), /\+106%/);
     }
   }
 });

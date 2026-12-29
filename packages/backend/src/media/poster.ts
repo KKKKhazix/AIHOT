@@ -2,12 +2,12 @@
 // chat apps. Same font pipeline as the share cards; the QR code opens the corresponding page.
 import { createHash } from "node:crypto";
 import { renderSVG } from "uqr";
-import { ENGLISH, needsEnglish } from "@aihot/contracts/english";
-import { SITE } from "@aihot/site";
+import { needsEnglish } from "@aihot/contracts/english";
 import { pendingReport, timelineLayout, timelineTree, type PosterReport } from "./story-timeline.ts";
-import { brandMark, clamp, ENGLISH_LAYOUT_VERSION, ensurePngFile, FALLBACK_FONTS, fitLines, h, nameMark, plainEnglish, renderPng, SITE_HOST, wrapLines, type Node } from "./og.ts";
+import { brandMark, ENGLISH_LAYOUT_VERSION, ensurePngFile, FALLBACK_FONTS, h, nameMark, plainEnglish, renderPng, SITE_HOST, type Node } from "./og.ts";
+import { box, COLUMN, DIM, END, HEAD, headline, INK, LINE, lineCount, lines, MARGIN, PAPER, TEAL, label } from "./poster-type.ts";
 
-export const POSTER_TEMPLATE_VERSION = "poster-2026-09-29.1";
+export const POSTER_TEMPLATE_VERSION = "poster-2026-12-29.2";
 const WIDTH = 1080;
 const HEIGHT = 1440;
 
@@ -17,146 +17,115 @@ export type Poster = {
   title: string;
   summary: string | null;
   date: string;
-  /** Set only on an English poster (its QR code opens the English page), which is set as English (englishText). */
+  /** Set only on an English poster (its QR code opens the English page), which is set as English. */
   lang?: "en";
 } & (
   | { kind?: "item"; source: string; score: number | null }
   | { kind: "story"; coverage: string; timeline: PosterReport[] }
 );
 
-const INK = "#0e191b";
-const ACCENT = "#176b75";
-
 export function posterWaiting(p: Poster): boolean {
   return p.lang === "en" && (needsEnglish(p.title) || needsEnglish(p.summary) || (p.kind === "story" && p.timeline.some(pendingReport)));
 }
 
-/** The poster's own words. */
-interface Words { score: (n: number) => string; source: (name: string) => string; scan: string; read: string; story: string; tagline: string }
-const WORDS: Record<"zh" | "en", Words> = {
-  zh: { score: (n: number) => `精选 · ${n} 分`, source: (name: string) => `来源：${name}`, scan: "长按识别二维码", read: "阅读全文、中文译文与原文链接", story: "查看事件进展和完整报道时间线", tagline: SITE.tagline },
-  en: { score: (n: number) => `Top Pick · AI score ${n}`, source: (name: string) => `Source: ${name}`, scan: "Scan to read", read: "The summary and a link to the original", story: "Follow the story and explore the timeline", tagline: ENGLISH?.tagline ?? SITE.tagline },
-};
-
-/** Every word a poster shows: its text, and its own words in the poster's language. */
-export interface PosterText {
-  kicker: string; title: string; titleSize: number; summary: string | null; source: string;
-  score: string | null; scan: string; read: string; footer: string; date: string; host: string; english: boolean;
+type Lead = ReturnType<typeof headline> & { summary: string | null; summarySize: number; summaryLine: number };
+export interface PosterText extends Lead {
+  kicker: string; source: string; score: string | null; scan: string; date: string; host: string; english: boolean;
   timeline?: NonNullable<ReturnType<typeof timelineLayout>>["timeline"];
 }
 
-/** What a poster shows: as og.ts cardText, an English poster is set as English once its title and summary are. */
+/** A headline, an excerpt and a source must all fit above the QR band. Use a larger
+ * reading size for short articles. For long ones, prefer the last complete sentence. */
+function article(title: string, summary: string | null, story: boolean): Lead {
+  const head = headline(title, false);
+  const room = (story ? END : 1060) - HEAD - head.titleHeight - 40;
+  const fit = (text: string, size: number) => {
+    const available = Math.floor(room / (size * 1.5));
+    return lines(text, COLUMN / size, story ? Math.min(7, available) : available);
+  };
+  const sizes = [44, 40, 38, 36];
+  let text = summary, summarySize = sizes[0];
+  if (summary) {
+    for (const size of sizes) {
+      summarySize = size;
+      text = fit(summary, size);
+      if (!text.endsWith("…")) break;
+    }
+    if (text?.endsWith("…")) {
+      const start = summary.slice(0, text.length);
+      const last = Math.max(start.lastIndexOf("。"), start.lastIndexOf(". "));
+      if (last >= text.length * 0.48) {
+        const sentence = start.slice(0, last + 1);
+        for (const size of sizes) {
+          const larger = fit(sentence, size);
+          if (larger.endsWith("…")) continue;
+          text = larger;
+          summarySize = size;
+          break;
+        }
+      }
+    }
+  }
+  return { ...head, summary: text, summarySize, summaryLine: summarySize * 1.5 };
+}
+
 export function posterText(p: Poster): PosterText {
-  const words = WORDS[p.lang ?? "zh"];
-  const source = p.kind === "story" ? p.coverage : words.source(p.source);
-  const text = p.lang === "en" && !needsEnglish(p.title) && !needsEnglish(p.summary) ? englishText(p, source) : chineseText(p, source);
-  const layout = p.kind === "story" && p.timeline.length >= 2 && (p.lang !== "en" || text.english)
-    ? timelineLayout(p.title, p.summary, p.timeline, text.english) : null;
-  return {
-    ...text,
-    ...(layout ?? { summary: p.kind === "story" ? storyExcerpt(text.summary) : text.summary }),
-    score: p.kind !== "story" && p.score !== null ? words.score(Math.round(p.score)) : null,
-    scan: words.scan, read: p.kind === "story" ? words.story : words.read,
-    footer: `${SITE.name} · ${words.tagline}`, date: p.date, host: SITE_HOST,
-  };
-}
-
-/** When a digest is cut, avoid leaving a fragment of the next sentence on the poster. */
-function storyExcerpt(text: string | null): string | null {
-  if (!text?.endsWith("…")) return text;
-  const end = Math.max(text.lastIndexOf("。"), text.lastIndexOf(". "));
-  return end >= text.length / 2 ? text.slice(0, end + 1) : text;
-}
-
-type SetText = Omit<PosterText, "score" | "scan" | "read" | "footer" | "date" | "host">;
-
-/** A poster's text cut by characters, as Chinese is: the summary takes the room the title leaves. */
-function chineseText(p: Poster, source: string): SetText {
-  const title = clamp(p.title, 72);
-  const len = [...title].length;
-  const limit = p.kind === "story" ? (len > 48 ? 100 : len > 30 ? 124 : 160) : (len > 48 ? 120 : len > 30 ? 150 : 180);
-  return {
-    kicker: clamp(p.kicker, 20),
-    title,
-    titleSize: len > 48 ? 58 : len > 30 ? 66 : 76,
-    summary: p.summary ? clamp(p.summary, limit) : null,
-    source: clamp(source, 34),
-    english: false,
-  };
-}
-
-/** Title sizes, largest first, with the lines each may take (og.ts fits English by lines); the text column and the height title and summary share. */
-const TITLE_SIZES: Array<[size: number, lines: number]> = [[76, 3], [66, 4], [58, 5]];
-const TEXT_WIDTH = WIDTH - 176;
-const TEXT_HEIGHT = 600;
-
-function englishText(p: Poster, source: string): SetText {
-  const title = plainEnglish(p.title);
-  const [titleSize, most] = TITLE_SIZES.find(([size, lines]) => wrapLines(title, TEXT_WIDTH / size).length <= lines) ?? TITLE_SIZES.at(-1)!;
-  const left = Math.min(6, Math.floor((TEXT_HEIGHT - Math.min(most, wrapLines(title, TEXT_WIDTH / titleSize).length) * titleSize * 1.3) / (34 * 1.7)));
-  return {
-    // The kicker shares its line with the score.
-    kicker: fitLines(plainEnglish(p.kicker), 16, 1),
-    title: fitLines(title, TEXT_WIDTH / titleSize, most),
-    titleSize,
-    summary: p.summary && left > 0 ? fitLines(plainEnglish(p.summary), TEXT_WIDTH / 34, left, 400) : null,
-    source: fitLines(plainEnglish(source), TEXT_WIDTH / 28, 1, 400),
-    english: true,
-  };
-}
-
-async function tree(p: Poster): Promise<Node> {
-  // Every word comes from posterText. English breaks a word only wider than its line, where og.ts wrapLines does.
-  const { kicker, title, titleSize, summary, source, score, scan, read, footer, date, host, english, timeline } = posterText(p);
+  const en = p.lang === "en";
+  const english = en && !needsEnglish(p.title) && !needsEnglish(p.summary);
+  const clean = (s: string) => english ? plainEnglish(s) : s;
   const story = p.kind === "story";
-  const wrap = timeline ? { whiteSpace: "pre" } : english || story ? { wordBreak: "break-word" } : {};
-  const qr = `data:image/svg+xml;base64,${Buffer.from(renderSVG(p.url, { border: 0, ecc: "M", blackColor: INK, whiteColor: "#ffffff" })).toString("base64")}`;
-  return h(
-    "div",
-    {
-      width: WIDTH,
-      height: HEIGHT,
-      display: "flex",
-      flexDirection: "column",
-      padding: "84px 88px 72px",
-      fontFamily: "Noto Sans SC",
-      color: INK,
-      backgroundColor: "#f5f6f5",
-      backgroundImage: "radial-gradient(circle at 100% 0%, rgba(23,107,117,0.16), rgba(245,246,245,0) 52%), radial-gradient(circle at 0% 100%, rgba(44,226,232,0.10), rgba(245,246,245,0) 45%)",
-    },
-    [
-      h("div", { display: "flex", alignItems: "center", justifyContent: "space-between" }, [
-        (await brandMark("wordmark.svg", 50)) ?? nameMark(44, INK, ACCENT),
-        h("div", { display: "flex", fontSize: 26, color: "#66757a" }, date),
+  const source = story ? p.coverage : en ? "Source: " + p.source : "来源：" + p.source;
+  const layout = story && p.timeline.length >= 2 && (!en || english)
+    ? timelineLayout(p.title, p.summary, p.timeline, english) : null;
+  const score = !story && p.score !== null ? Math.round(p.score) : null;
+  return {
+    ...(layout ?? article(clean(p.title), p.summary && clean(p.summary), story)),
+    kicker: lines(clean(p.kicker), 15, 1, 700),
+    source: lines(clean(source), story ? 14 : COLUMN / 32, 1),
+    score: score === null ? null : en ? `Top Pick · AI score ${score}` : `精选 · ${score} 分`,
+    scan: story ? (en ? "Scan to follow the story" : "扫码查看事件时间线") : (en ? "Scan to read" : "扫码查看详情"),
+    date: p.date, host: SITE_HOST, english,
+  };
+}
+
+/** Independent coordinates keep the header, byline and QR safe from long text.
+ * The text renderer receives only pre-broken lines, no second wrapping pass. */
+async function tree(p: Poster): Promise<Node> {
+  const t = posterText(p);
+  const at = (top: number, node: Node, left = MARGIN) =>
+    box({ position: "absolute", top, left }, [node]);
+  const mark = await brandMark("wordmark.svg", 82);
+  const qr = `data:image/svg+xml;base64,${Buffer.from(renderSVG(p.url, { border: 4, ecc: "M", blackColor: INK, whiteColor: "#ffffff" })).toString("base64")}`;
+  const item = p.kind !== "story";
+  const height = t.titleHeight + (t.summary ? 40 + t.summaryLine * lineCount(t.summary) : 0);
+  const slack = t.timeline ? 0 : (item ? 1060 : END) - HEAD - height;
+  const top = HEAD + Math.round(slack * 0.35);
+  const right = item ? t.score : t.source;
+  return box({ width: WIDTH, height: HEIGHT, fontFamily: "Noto Sans SC", color: INK, backgroundColor: PAPER }, [
+    at(39, box({ width: 212, height: 82, alignItems: "center", justifyContent: "center" }, [
+      mark ?? nameMark(44, INK, TEAL),
+    ])),
+    at(56, box({ width: COLUMN, justifyContent: "flex-end" }, [label(t.date, 32, 48, DIM)])),
+    at(138, box({ width: COLUMN, height: 2, backgroundColor: LINE })),
+    at(172, box({ width: COLUMN, justifyContent: "space-between", alignItems: "center" }, [
+      box({ alignItems: "center" }, [
+        box({ width: 6, height: 32, marginRight: 18, backgroundColor: TEAL }),
+        label(t.kicker, 34, 48, TEAL, 700),
       ]),
-      h("div", { display: "flex", alignItems: "center", marginTop: timeline ? 64 : 96 }, [
-        h("div", { width: 12, height: 12, borderRadius: 999, backgroundColor: ACCENT, marginRight: 16 }),
-        h("div", { display: "flex", fontSize: 30, fontWeight: 700, color: ACCENT, letterSpacing: 1, ...wrap }, kicker),
-        story ? h("div", { display: "flex", marginLeft: "auto", fontSize: 28, color: "#526469" }, source) : null,
-        score !== null
-          ? h("div", { display: "flex", marginLeft: 20, padding: "4px 16px", borderRadius: 999, backgroundColor: "rgba(23,107,117,0.09)", fontSize: 26, color: "#0f5a63" }, score)
-          : null,
-      ].filter(Boolean)),
-      h("div", { display: "flex", marginTop: timeline ? 24 : 30, fontSize: titleSize, fontWeight: 700, lineHeight: 1.3, color: INK, ...wrap }, title),
-      summary ? h("div", { display: "flex", marginTop: timeline ? 26 : 36, fontSize: timeline ? 32 : 34, lineHeight: timeline ? 1.5 : 1.7, color: "#3a484c", ...wrap }, summary) : null,
-      timeline ? timelineTree(timeline, ACCENT) : null,
-      story ? null : h("div", { display: "flex", marginTop: 36, fontSize: 28, color: "#66757a", ...wrap }, source),
-      h("div", { display: "flex", flex: 1 }),
-      h(
-        "div",
-        { display: "flex", alignItems: "center", padding: "36px 40px", borderRadius: 32, backgroundColor: "#ffffff", boxShadow: "0 1px 2px rgba(14,25,27,0.06), 0 12px 32px rgba(14,25,27,0.07)" },
-        [
-          h("img", { width: 200, height: 200 }, undefined, { src: qr, width: 200, height: 200 }),
-          h("div", { display: "flex", flexDirection: "column", marginLeft: 44, flex: 1 }, [
-            h("div", { display: "flex", fontSize: 36, fontWeight: 700, color: INK }, scan),
-            h("div", { display: "flex", marginTop: 14, fontSize: 28, lineHeight: 1.5, color: "#66757a" }, read),
-            h("div", { display: "flex", marginTop: 22, fontSize: 26, color: ACCENT }, host),
-          ]),
-        ],
-      ),
-      h("div", { display: "flex", justifyContent: "center", marginTop: 40, fontSize: 24, color: "#98a4a7" }, footer),
-    ].filter(Boolean),
-  );
+      ...(right ? [label(right, 31, 48, item ? TEAL : DIM, item ? 700 : 400)] : []),
+    ])),
+    at(top, label(t.title, t.titleSize, t.titleLine, INK, 700)),
+    ...(t.summary ? [at(top + t.titleHeight + (t.timeline ? 26 : 40), label(t.summary, t.summarySize, t.summaryLine, DIM))] : []),
+    ...(t.timeline ? [at(t.timeline.top, timelineTree(t.timeline))] : []),
+    ...(item ? [
+      at(1096, box({ width: COLUMN, height: 2, backgroundColor: LINE })),
+      at(1122, label(t.source, 32, 48, DIM)),
+    ] : []),
+    at(1210, box({ width: WIDTH, height: 230, backgroundColor: "#E6F2EF" }), 0),
+    at(1252, label(t.scan, 40, 56, INK, 700)),
+    at(1330, label(t.host, 32, 48, TEAL, 700)),
+    at(1225, h("img", { width: 200, height: 200 }, undefined, { src: qr, width: 200, height: 200 }), 818),
+  ]);
 }
 
 export function posterEtag(p: Poster): string {

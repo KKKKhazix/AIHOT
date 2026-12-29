@@ -66,8 +66,8 @@ export default function PosterSheet({ source, id, title, open, onClose }: {
 
   return (
     <Sheet open={open} onClose={onClose} title={t("分享海报", "Share as image")} centered>
-      <div className="flex flex-col items-center px-5 sm:px-7">
-        <div className="relative aspect-[3/4] w-full max-w-[min(360px,calc((88dvh-200px)*0.75))] overflow-hidden rounded-card border border-line bg-bg-sunk">
+      <div className="poster-preview mx-auto flex w-full flex-col items-center px-5 pt-1">
+        <div className="poster-print relative aspect-[3/4] w-full overflow-hidden rounded-control bg-bg-sunk shadow-sm ring-1 ring-line">
           {!loaded && !failed && <div className="skeleton absolute inset-0 rounded-none" />}
           {failed ? (
             <p className="absolute inset-0 grid place-items-center px-6 text-center text-ui-label text-ink-3">{t("海报生成失败，请稍后再试。", "Couldn't create the image. Please try again later.")}</p>
@@ -81,11 +81,14 @@ export default function PosterSheet({ source, id, title, open, onClose }: {
             />
           )}
         </div>
-        {!failed && <p className="mt-3 text-ui-caption-lg text-ink-3">
-          {shareFailed ? t("无法直接分享，请先保存图片", "Save the image to share it.") : wechat ? t("长按图片保存或分享", "Long-press the image to save or share it.") : t("长按或右键图片可复制", "Long-press or right-click the image to copy it.")}
+        {!failed && <p className="mt-3 text-center text-ui-label leading-5 text-ink-3">
+          {shareFailed ? t("无法直接分享，请先保存图片", "Save the image to share it.") : wechat ? t("长按图片保存或分享", "Long-press the image to save or share it.") : <>
+            <span className="hidden touch:inline">{t("长按图片可复制", "Long-press the image to copy it.")}</span>
+            <span className="touch:hidden">{t("右键点击图片可复制", "Right-click the image to copy it.")}</span>
+          </>}
         </p>}
         {(!wechat || canShareFile) && (
-          <div className="mt-3 flex w-full max-w-[360px] gap-2">
+          <div className="poster-actions mt-3 flex w-full gap-3">
             {!wechat && (
               <a
                 href={ready ? image.src : undefined}
@@ -93,12 +96,12 @@ export default function PosterSheet({ source, id, title, open, onClose }: {
                 aria-disabled={ready ? undefined : true}
                 className="press inline-flex h-11 flex-1 items-center justify-center gap-1.5 rounded-full bg-accent text-ui-body-sm font-medium text-accent-contrast hover:bg-accent-ink aria-disabled:pointer-events-none aria-disabled:opacity-40 lg:h-10 touch:h-11 sm:text-ui-label-lg"
               >
-                <IconDownload size={15} />{t(" 保存图片", " Save image")}
+                <IconDownload size={17} />{t(" 保存图片", " Save image")}
               </a>
             )}
             {canShareFile && (
               <button type="button" onClick={share} disabled={!ready} className="press inline-flex h-11 flex-1 items-center justify-center gap-1.5 rounded-full border border-line-strong bg-surface text-ui-body-sm font-medium text-ink hover:border-ink-4 disabled:pointer-events-none disabled:opacity-40 lg:h-10 touch:h-11 sm:text-ui-label-lg">
-                <IconShare size={15} />{t(" 分享", " Share")}
+                <IconShare size={17} />{t(" 分享", " Share")}
               </button>
             )}
           </div>

@@ -286,11 +286,11 @@ test("story posters link to the complete story and label the public overview the
   assert.equal(poster.url, `${config.siteUrl}/story/${publicId}`);
   const text = posterText(poster);
   assert.match(text.kicker, /AI 综述/);
-  assert.equal(text.summary, digest);
-  assert.equal(posterText({ ...poster, summary: digest + "未完的长句".repeat(16) }).summary, digest);
+  assert.equal(text.summary?.replaceAll("\n", ""), digest);
+  assert.equal(posterText({ ...poster, summary: digest + "未完的长句".repeat(16) }).summary?.replaceAll("\n", ""), digest);
   assert.equal(text.source, "1 篇报道 · 1 个来源");
   assert.equal(text.score, null);
-  assert.match(text.read, /时间线/);
+  assert.equal(text.scan, "扫码查看事件时间线");
   assert.equal(storyPoster({ ...data, digest: null }).summary, data.summary);
   const excerpt = storyPoster({ ...data, digest: null, summary: null });
   assert.match(excerpt.kicker, /报道摘录/);

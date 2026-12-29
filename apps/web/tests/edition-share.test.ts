@@ -48,11 +48,12 @@ before(async () => {
     const key = issues[kind];
     const index = [{ key, issueNumber: 3 }];
     if (match[2]!.startsWith("navigation/")) return { items: index };
+    const paragraph = "Headline. A complete detail. " + "Extra context ".repeat(50) + "ends here.";
     const items = ["Headline", "Withdrawn", "Another highlight"].map((title, i) => ({
-      itemId: String(i), title, available: i !== 1, sourceName: "Source", sourceUrl: "https://example.org",
+      itemId: String(i), title, available: i !== 1, sourceName: "Source", sourceUrl: "https://example.org", summary: i === 0 ? paragraph : null,
     }));
     const report = {
-      ...index[0], kind, title: "Issue", generatedAt: FIXTURE_AT, leadItemId: "0", lead: { title: "Headline", leadParagraph: "Lead" },
+      ...index[0], kind, title: "Issue", generatedAt: FIXTURE_AT, leadItemId: "0", lead: { title: "Headline", leadParagraph: paragraph },
       highlights: items, sections: [{ label: "News", items }], flashes: [], metrics: {}, readingMinutes: 1, mentions: [],
     };
     return match[2] === "latest-page" ? { report, index } : report;
@@ -152,6 +153,8 @@ for (const [kind, key] of Object.entries(issues)) {
     const path = (kind === "weekly" && ENGLISH ? "/en/" : "/") + kind;
     const lines = await check(page, (kind === "monthly" ? path + "/" + key : path) + "?ref=home", path + "/" + key, false);
     assert.deepEqual(lines.filter(s => ["Headline", "Withdrawn", "Another highlight"].includes(s)), ["Headline", "Another highlight"]);
+    assert.ok(lines.includes("A complete detail."));
+    assert.doesNotMatch(lines.join(" "), /Headline\.|Extra context|…/);
   });
 }
 

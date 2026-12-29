@@ -7,12 +7,18 @@ import { ENGLISH } from "@aihot/contracts/english";
 import type { StoryDetail } from "@aihot/contracts/site";
 import { fakeApi, FIXTURE_AT, startWebServer, visit, type WebServer } from "./web-server.ts";
 
+const hourly = [155, 178.8, 189.8].map((heat, i) => ({ hour: `2026-10-04T0${i}:00:00Z`, heat, participants: 25 }));
+const cached = { hour: "2026-10-04T02:15:00Z", heat: 198.4, participants: 26 };
+const peak = { hour: "2026-10-04T02:20:00Z", heat: 207.9, participants: 27 };
+const clicked = { hour: "2026-10-04T02:35:00Z", heat: 206.4, participants: 27 };
+const boardHistory = [...hourly, cached, peak, clicked];
+const newer = { hour: "2026-10-04T02:55:00Z", heat: 215.1, participants: 28 };
 const story: StoryDetail = {
   publicId: "share-event", title: "事件标题", digest: "事件综述。", status: "active", sourceCount: 1, reportCount: 1,
   firstReportAt: FIXTURE_AT, latestAt: FIXTURE_AT, digestUpdatedAt: FIXTURE_AT, summary: null, excerpt: null, latest: null, latestReport: null,
-  whyHot: { participants48h: 1, newParticipants6h: 1, recentReports24h: 1, observationComplete: true, rank: 2, rankingHeat: { heat: 198.4, computedAt: "2026-10-04T02:15:00Z" } },
+  whyHot: { participants48h: 26, newParticipants6h: 1, recentReports24h: 1, observationComplete: true, rank: 2, rankingHeat: { heat: cached.heat, computedAt: cached.hour } },
   timeline: [{ id: "article", title: "单篇报道", summary: null, publishedAt: FIXTURE_AT, source: { name: "Source", firstParty: true }, selected: false }],
-  developments: [], officialReports: [], topics: [], heat: [155, 178.8, 189.8].map((heat, i) => ({ hour: `2026-10-04T0${i}:00:00Z`, heat, participants: 25 })), related: [], mentions: [],
+  developments: [], officialReports: [], topics: [], heat: hourly, heatHistory: [...hourly, cached], related: [], mentions: [],
 };
 const path = `/story/${story.publicId}`;
 const image = `/stories/posters/${story.publicId}.png`;
@@ -22,17 +28,22 @@ let browser: Browser;
 before(async () => {
   web = await startWebServer(fakeApi((url, res) => {
     const route = url.pathname.replace("/api/site/en/", "/api/site/");
-    const computedAt = "2026-10-04T02:35:00Z";
-    const entry = { rank: 1, heat: 206.4, trend: "up", participantCount: 27, participants: [] };
+    const computedAt = clicked.hour;
+    const entry = { rank: 1, heat: clicked.heat, trend: "up", participantCount: clicked.participants, participants: [] };
     if (route === "/api/site/hot") return { computedAt, windowHours: 48, entries: [{
-      ...entry, story: { publicId: story.publicId, title: story.title }, trendPct: 46, badges: [], sourceCount: 1, sourceNames: ["Source"], spark: [],
+      ...entry, story: { publicId: story.publicId, title: story.title }, trendPct: 46, badges: [], sourceCount: 1, sourceNames: ["Source"],
+      spark: hourly.map(p => p.heat), heatHistory: boardHistory, cover: null,
     }] };
     if (route === "/api/site/timeline") return {
       filters: { channel: "all", category: null, tag: null }, cards: [], nextCursor: null, dayCounts: {},
-      hot: [{ ...entry, computedAt, storyPublicId: story.publicId, title: story.title }],
+      hot: [{ ...entry, computedAt, heatHistory: boardHistory, storyPublicId: story.publicId, title: story.title }],
     };
+    // Exercise both cache orders: the Chinese detail predates the peak, the English one has a later, higher peak.
     if (url.pathname === `/api/site/stories/${story.publicId}`) return story;
-    if (url.pathname === `/api/site/en/stories/${story.publicId}`) return { ...story, title: "Story title" };
+    if (url.pathname === `/api/site/en/stories/${story.publicId}`) return {
+      ...story, title: "Story title", heatHistory: [...boardHistory, newer],
+      whyHot: { ...story.whyHot, participants48h: newer.participants, rankingHeat: { heat: newer.heat, computedAt: newer.hour } },
+    };
     if (url.pathname === `/og${image}` || url.pathname === `/og/en${image}`) {
       res.setHeader("content-type", "image/png");
       res.end(png);
@@ -63,6 +74,8 @@ test("desktop copies the clean story link, then loads and saves the poster only 
   const save = dialog.getByRole("link", { name: "保存图片" });
   await expect(save).toHaveAttribute("href", `/og${image}`);
   assert.deepEqual(requests, [web.origin + "/og" + image]);
+  await expect(dialog.getByRole("img")).toBeInViewport({ ratio: 0.99 });
+  await expect(save).toBeInViewport({ ratio: 0.99 });
   const download = page.waitForEvent("download");
   await save.click();
   assert.deepEqual(await readFile(await (await download).path()), png);
@@ -91,6 +104,12 @@ test("phone shares the English story and its image through the system sheet", { 
   await page.getByRole("button", { name: "Share as image" }).tap();
   const dialog = page.getByRole("dialog", { name: "Share as image" });
   await expect(dialog.getByRole("img")).toHaveAttribute("src", `/og/en${image}`);
+  for (const viewport of [{ width: 320, height: 568 }, { width: 568, height: 320 }, { width: 390, height: 844 }]) {
+    await page.setViewportSize(viewport);
+    await expect(dialog.getByRole("img")).toBeInViewport({ ratio: 0.99 });
+    await expect(dialog.getByRole("link", { name: "Save image" })).toBeInViewport({ ratio: 0.99 });
+    await expect(dialog.getByRole("button", { name: "Share", exact: true })).toBeInViewport({ ratio: 0.99 });
+  }
   await dialog.getByRole("button", { name: "Share", exact: true }).tap();
   await expect(page.locator("body")).toHaveAttribute("data-share", JSON.stringify({ title: "Story title", bytes: png.length }));
 });
@@ -101,15 +120,27 @@ test("hot links keep the clicked ranking across a mismatched story cache without
     t.after(() => page.close());
     for (const from of ["/hot", "/"]) {
       await visit(page, web.origin + prefix + from);
+      if (from === "/hot") await expect(page.locator("main article").first()).toContainText("208");
       await page.locator(`main a[href="${prefix}${path}"]`).first().click({ timeout: 5000 });
       await expect(page).toHaveURL(web.origin + prefix + path);
       const stat = page.locator("#event-heat dd").first();
       await expect(stat).toContainText("206");
-      await expect(page.locator("#event-heat [role=img]")).toHaveAttribute("aria-label", /190/);
       await expect(stat).toContainText("10:35");
+      const chart = page.locator("#event-heat [role=img]");
+      await expect(chart).toHaveAttribute("aria-label", /206/);
+      await chart.press("ArrowRight");
+      await expect(chart).toContainText("206.4");
+      await expect(chart).toContainText("27");
+      const high = page.locator("#event-heat dd").nth(1);
+      await expect(high).toContainText("208");
+      await expect(high).toContainText("10:20");
+      await chart.press("ArrowLeft");
+      await expect(chart).toContainText("207.9");
+      await expect(chart).toContainText("10:20");
       await page.reload();
-      await expect(stat).toContainText("198");
-      await expect(stat).toContainText("10:15");
+      await expect(stat).toContainText(prefix ? "215" : "198");
+      await expect(stat).toContainText(prefix ? "10:55" : "10:15");
+      await expect(chart).toHaveAttribute("aria-label", prefix ? /215/ : /198/);
     }
   }
 });

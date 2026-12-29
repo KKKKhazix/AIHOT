@@ -8,7 +8,7 @@ import type { Locale } from "@aihot/contracts/i18n";
 import { parsePoolTab } from "@aihot/contracts/pool-filters";
 import { ARTICLE_ID_PATTERN, isCategoryKey, isChannelKey, type CategoryKey } from "@aihot/contracts/taxonomy";
 import { isReportKey, isReportKind, type ReportIndexResponse, type ReportLatestPage, type ReportNavigationResponse } from "@aihot/contracts/reports";
-import { STORY_INDEX_MIN_SOURCES, type SearchSuggestions, type SiteContact, type TimelineFilters } from "@aihot/contracts/site";
+import { STORY_INDEX_MIN_SOURCES, type HeatPoint, type SearchSuggestions, type SiteContact, type TimelineFilters } from "@aihot/contracts/site";
 import { monthRange } from "@aihot/contracts/time";
 import { InvalidCursorError } from "@aihot/backend/lib/cursor";
 import { exportMarkdown, loadItemDetail } from "@aihot/backend/publication/detail";
@@ -18,7 +18,7 @@ import { loadPool, SearchBusyError } from "@aihot/backend/publication/pool";
 import { loadTimeline } from "@aihot/backend/publication/timeline";
 import { loadStoryFollowups } from "@aihot/backend/publication/followups";
 import { loadGroupReports, MAX_ALSO_FACTS } from "@aihot/backend/publication/groups";
-import { hotSearchLinks, loadHotStrip } from "@aihot/backend/publication/hot";
+import { hotSearchLinks, loadHotStrip, nextHeatDeadline } from "@aihot/backend/publication/hot";
 import { loadChangelog, siteMeta } from "@aihot/backend/site/meta";
 import { loadContact, loadMakerAvatar } from "@aihot/backend/site/contact";
 import { loadSiteStats } from "@aihot/backend/site/stats";
@@ -90,6 +90,20 @@ export function registerSite(app: FastifyInstance) {
   }));
 }
 
+/** Carry the next observation's absolute deadline into SSR and browser navigation.
+ * A freshly rendered story must not restart a five-minute lifetime just before a tick. */
+function heatCache(reply: FastifyReply, point: HeatPoint | undefined, seconds: number) {
+  const now = Date.now();
+  const due = nextHeatDeadline(point, now);
+  if (due !== null) {
+    const current = reply.getHeader("X-Accel-Expires");
+    const deadline = typeof current === "string" && current.startsWith("@") ? Math.min(due, Number(current.slice(1))) : due;
+    seconds = Math.min(seconds, deadline - Math.floor(now / 1000));
+    reply.header("X-Accel-Expires", seconds > 0 ? `@${deadline}` : "0");
+  }
+  return seconds > 0 ? `public, max-age=${seconds}, s-maxage=${seconds}` : "no-cache";
+}
+
 /** What readers read, in one language: the lists, articles, events, the hot ranking, reports and topics. */
 function registerReading(app: FastifyInstance, lang: Locale, base: string) {
   const en = lang === "en";
@@ -121,7 +135,7 @@ function registerReading(app: FastifyInstance, lang: Locale, base: string) {
     ]);
     // Any cache in front and the home page built from this answer share one absolute deadline.
     reply.header("X-Accel-Expires", `@${Math.floor(Date.now() / 1000) + 60}`);
-    return send(req, reply, { ...data, hot }, english.timeline, { etagPrefix: "tl", cacheControl: "public, max-age=60, s-maxage=60" });
+    return send(req, reply, { ...data, hot }, english.timeline, { etagPrefix: "tl", cacheControl: heatCache(reply, hot?.[0]?.heatHistory?.at(-1), 60) });
   }));
 
   app.get(`${base}/pool`, siteHandler(async (req, reply) => {
@@ -219,7 +233,7 @@ function registerReading(app: FastifyInstance, lang: Locale, base: string) {
   app.get(`${base}/hot`, siteHandler(async (req, reply) => {
     // English cards are clipped once translated (english.hot): the Chinese is read whole.
     const data = await loadHot(en ? (text) => text : undefined);
-    return send(req, reply, data, english.hot, { etagPrefix: "hot", cacheControl: "public, max-age=30, s-maxage=30" });
+    return send(req, reply, data, english.hot, { etagPrefix: "hot", cacheControl: heatCache(reply, data.entries[0]?.heatHistory?.at(-1), 30) });
   }));
 
   app.get(`${base}/stories`, siteHandler(async (req, reply) => {
@@ -265,7 +279,7 @@ function registerReading(app: FastifyInstance, lang: Locale, base: string) {
     if (enDemand || (ENGLISH && data.sourceCount >= STORY_INDEX_MIN_SOURCES && !data.enIndexable)) {
       reply.header("X-Accel-Expires", waitingEnglishDeadline());
     }
-    return sendJsonWithEtag(req, reply, body, { etagPrefix: en ? "en-story" : "story", cacheControl: "public, max-age=60, s-maxage=60" });
+    return sendJsonWithEtag(req, reply, body, { etagPrefix: en ? "en-story" : "story", cacheControl: heatCache(reply, body.heatHistory?.at(-1), 60) });
   }));
 
   app.get(`${base}/reports/:kind`, siteHandler(async (req, reply) => {

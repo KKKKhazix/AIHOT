@@ -491,6 +491,23 @@ test("five-minute samples cover every active story even when the ranking stays u
   assert.equal(off.whyHot.rank, null);
   assert.deepEqual(off.heatHistory?.slice(-2), [sample(0, 18.9, 2), sample(5, 18.8, 2)]);
 
+  // Five seconds before the next tick, neither the API nor a new HTML page built
+  // from its response can cache the previous reading across the boundary.
+  const server = app ??= await buildApp();
+  const due = +time(10);
+  const clock = t.mock.method(Date, "now", () => due - 5000);
+  for (const path of ["hot", "timeline", "stories/" + off.publicId, "stories/" + leader.publicId]) {
+    const res = await server.inject("/api/site/" + path);
+    assert.equal(res.statusCode, 200, path);
+    assert.equal(res.headers["x-accel-expires"], "@" + due / 1000, path);
+    assert.match(String(res.headers["cache-control"]), /max-age=5, s-maxage=5/, path);
+  }
+  clock.mock.mockImplementation(() => due);
+  const pending = await server.inject("/api/site/stories/" + off.publicId);
+  assert.equal(pending.headers["x-accel-expires"], "0");
+  assert.match(String(pending.headers["cache-control"]), /no-cache/);
+  clock.mock.restore();
+
   // Late reports would now put the solo story first. Replaying the same tick must leave
   // both the published board and its samples intact.
   await signal(single, a, time(4));

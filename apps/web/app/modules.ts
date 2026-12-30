@@ -109,7 +109,14 @@ export interface WebModule {
    * to, or null: for data that is kept with its account, so that it is nobody else's to see here. Both are read after
    * hydration; `watch` says when either changes.
    */
-  signIn?: { signedIn: () => boolean; admin?: () => boolean; owner: () => string | null; watch: (changed: () => void) => () => void; open: () => void };
+  signIn?: {
+    signedIn: () => boolean;
+    admin?: () => boolean;
+    owner: () => string | null;
+    syncStatus?: () => "idle" | "syncing" | "offline" | "error";
+    watch: (changed: () => void) => () => void;
+    open: () => void;
+  };
   /** Desktop sidebar: entries in a section between the engine's 内容 and its last one (关于, 更新日志…); modules sharing sectionKey (or section title) share it. */
   sidebar?: { sectionKey?: string; section: Text; items: NavItem[] };
   /** Phone tab bar: tabs before 我的. */

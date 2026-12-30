@@ -8,6 +8,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import {
   classifyInboundRequest,
   createMcpHandler,
+  isInitializeRequest,
   isJsonContentType,
   McpServer,
   SUPPORTED_PROTOCOL_VERSIONS,
@@ -354,7 +355,10 @@ function allowedOrigin(origin: string | undefined): boolean {
 }
 
 // Browser clients on the site or on a local development address (the MCP inspector): a 204 preflight,
-// and the protocol headers and the site's usage-policy headers readable on responses.
+// and the protocol headers and the site's usage-policy headers readable on responses. Stateless MCP only
+// serves POST and OPTIONS (Allow), while CORS preflight also permits GET and DELETE so browser clients
+// can receive the 405 answer instead of failing at preflight.
+const ALLOW_METHODS = "POST, OPTIONS";
 const CORS_METHODS = "POST, GET, DELETE, OPTIONS";
 const CORS_HEADERS = "Content-Type, Accept, MCP-Protocol-Version, MCP-Session-Id, Last-Event-ID, MCP-Method, MCP-Name";
 const CORS_EXPOSE = ["MCP-Protocol-Version", "MCP-Session-Id", "Link", ...Object.keys(POLICY.terms.headers ?? {})].join(", ");
@@ -586,16 +590,9 @@ async function tryStaticMcpResponse(req: FastifyRequest, reply: FastifyReply): P
     const accept = headerValue(req.headers.accept) ?? "";
     if (!accept.includes("application/json") || !accept.includes("text/event-stream")) return null;
     if (method === "initialize" && outcome.reason === "initialize") {
-      if (
-        !paramsObj
-        || typeof paramsObj.protocolVersion !== "string"
-        || !isPlainObject(paramsObj.capabilities)
-        || !isPlainObject(paramsObj.clientInfo)
-        || typeof paramsObj.clientInfo.name !== "string"
-        || typeof paramsObj.clientInfo.version !== "string"
-      ) return null;
-      const negotiated = LEGACY_PROTOCOL_VERSIONS.has(paramsObj.protocolVersion)
-        ? paramsObj.protocolVersion
+      if (!isInitializeRequest(req.body)) return null;
+      const negotiated = LEGACY_PROTOCOL_VERSIONS.has(req.body.params.protocolVersion)
+        ? req.body.params.protocolVersion
         : SUPPORTED_PROTOCOL_VERSIONS[0]!;
       resultJson = cache.initByVersion.get(negotiated) ?? null;
     } else if (method === "tools/list" && outcome.reason === "no-claim") {
@@ -617,7 +614,7 @@ export function registerMcp(app: FastifyInstance) {
   const allowed = allowedHosts();
   const handler = createMcpHandler(({ era, requestInfo }) => acquireMcpServer(era, requestInfo), { legacy: "stateless", maxRequestBodySize: MAX_REQUEST_BODY_SIZE });
 
-  const serve = async (req: FastifyRequest, reply: FastifyReply) => {
+  const guardRequest = (req: FastifyRequest, reply: FastifyReply) => {
     reply.header("Cache-Control", "no-store");
     const authorityHeader = req.headers["x-forwarded-host"] === undefined ? "host" : "x-forwarded-host";
     // Node keeps only the first of repeated Host headers: a request carrying the header in force more
@@ -627,14 +624,20 @@ export function registerMcp(app: FastifyInstance) {
     if (host === null || !allowed.has(host)) return reply.code(421).type("application/json").send({ error: "misdirected_request" });
     if (!allowedOrigin(req.headers.origin)) return reply.code(403).type("application/json").send({ error: "origin_not_allowed" });
     corsHeaders(reply, req.headers.origin);
+    return null;
+  };
+
+  const serve = async (req: FastifyRequest, reply: FastifyReply) => {
+    const denied = guardRequest(req, reply);
+    if (denied !== null) return denied;
     // One JSON-RPC message per request (batches were dropped from the protocol).
-    if (req.method === "POST" && Array.isArray(req.body)) {
+    if (Array.isArray(req.body)) {
       return reply.code(400).type("application/json").send({ jsonrpc: "2.0", error: { code: -32600, message: "Batch requests are not supported" }, id: null });
     }
     for (const m of serverModules()) m.on?.exitServed?.("mcp", req);
     // Nothing is ever pushed, so there is nothing to listen for: subscriptions/listen gets the answer
     // the protocol (and the SDK, for every other one) gives a method the server does not implement.
-    const message = req.method === "POST" && req.body && typeof req.body === "object" ? req.body as { id?: unknown; method?: unknown } : null;
+    const message = req.body && typeof req.body === "object" ? req.body as { id?: unknown; method?: unknown } : null;
     if (message?.method === "subscriptions/listen") {
       const id = typeof message.id === "string" || typeof message.id === "number" ? message.id : null;
       return reply.code(404).type("application/json").send({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } });
@@ -647,7 +650,7 @@ export function registerMcp(app: FastifyInstance) {
       if (v === undefined || k === "content-length" || k === "host") continue;
       headers.set(k, Array.isArray(v) ? v.join(", ") : String(v));
     }
-    const body = req.method === "POST" && typeof req.body === "string" ? req.body : undefined;
+    const body = typeof req.body === "string" ? req.body : undefined;
     // A client that disconnects before the response completes ends the exchange in the SDK too;
     // normal response completion (writableEnded) and pool return disarm the controller first.
     const gone = new AbortController();
@@ -662,7 +665,7 @@ export function registerMcp(app: FastifyInstance) {
     reply.raw.once("close", onRawClose);
     const request = new Request(`${config.siteUrl}${(req.raw.url ?? "/api/mcp")}`, { method: req.method, headers, body, signal: gone.signal });
     requestDisarm.set(request, disarm);
-    const parsed = req.method === "POST" && body === undefined ? { parsedBody: req.body ?? null } : undefined;
+    const parsed = body === undefined ? { parsedBody: req.body ?? null } : undefined;
     try {
       const res = await requestLog.run(req.log, () => handler.fetch(request, parsed));
       if (!res.body || !res.headers.get("content-type")?.startsWith("text/event-stream")) disarm();
@@ -674,9 +677,18 @@ export function registerMcp(app: FastifyInstance) {
     }
   };
 
+  // Stateless MCP only handles POST: reject other methods before body parsing or exitServed
+  // accounting, keeping the Host/Origin checks and RFC 9110 Allow header intact.
+  const notAllowed = async (req: FastifyRequest, reply: FastifyReply) => {
+    const denied = guardRequest(req, reply);
+    if (denied !== null) return denied;
+    return reply.code(405).header("Allow", ALLOW_METHODS).type("application/json")
+      .send({ jsonrpc: "2.0", error: { code: -32000, message: "Method not allowed." }, id: null });
+  };
+
   // parsedBody skips the SDK's byte limit, so enforce it before Fastify parses or copies the body.
   app.route({
-    method: ["GET", "POST", "DELETE"], url: "/api/mcp", bodyLimit: MAX_REQUEST_BODY_SIZE, handler: serve,
+    method: "POST", url: "/api/mcp", bodyLimit: MAX_REQUEST_BODY_SIZE, handler: serve,
     errorHandler: (error, req, reply) => {
       if ((error as { code?: string }).code !== "FST_ERR_CTP_BODY_TOO_LARGE") throw error;
       if (allowedOrigin(req.headers.origin)) corsHeaders(reply, req.headers.origin);
@@ -688,12 +700,12 @@ export function registerMcp(app: FastifyInstance) {
     reply.header("Cache-Control", "no-store");
     if (!allowedOrigin(req.headers.origin)) return reply.code(403).type("application/json").send({ error: "origin_not_allowed" });
     corsHeaders(reply, req.headers.origin);
-    return reply.code(204).header("Access-Control-Allow-Methods", CORS_METHODS).header("Access-Control-Allow-Headers", CORS_HEADERS).header("Access-Control-Max-Age", "600").header("Allow", CORS_METHODS).send();
+    return reply.code(204).header("Access-Control-Allow-Methods", CORS_METHODS).header("Access-Control-Allow-Headers", CORS_HEADERS).header("Access-Control-Max-Age", "600").header("Allow", ALLOW_METHODS).send();
   });
   app.route({
-    method: ["PUT", "PATCH"],
+    method: ["GET", "DELETE", "PUT", "PATCH", "TRACE"],
     url: "/api/mcp",
-    handler: async (_req, reply) =>
-      reply.code(405).header("Allow", CORS_METHODS).header("Cache-Control", "no-store").type("application/json").send({ jsonrpc: "2.0", error: { code: -32000, message: "Method not allowed" }, id: null }),
+    onRequest: notAllowed,
+    handler: notAllowed,
   });
 }

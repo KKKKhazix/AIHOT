@@ -16,7 +16,8 @@ export const TEXT_ENCODER_STREAM_BOOT_SCRIPT = `
     ReadableStream.prototype.pipeThrough = function (transform, options) {
       return streams.ReadableStream.from(this).pipeThrough(transform, options);
     };
-    document.getElementById("aihot-streams-ponyfill")?.remove();
+    const script = document.getElementById("aihot-streams-ponyfill");
+    if (script) script.remove();
     delete window.WebStreamsPolyfill;
   }
   if (typeof TextEncoderStream !== "undefined" || typeof TransformStream === "undefined") return;

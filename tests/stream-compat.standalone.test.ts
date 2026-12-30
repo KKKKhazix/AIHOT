@@ -1,8 +1,17 @@
+import { parse } from "@babel/parser";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import { createContext, runInContext } from "node:vm";
 import { streamsLoaderScript, TEXT_ENCODER_STREAM_BOOT_SCRIPT } from "../apps/web/app/lib/stream-compat.ts";
+
+test("inline stream scripts parse without optional chaining on iOS 12 and Chrome 79", () => {
+  // Inline strings bypass the Vite build target, even in branches the browser never runs.
+  for (const script of [streamsLoaderScript("/assets/ponyfill.js"), TEXT_ENCODER_STREAM_BOOT_SCRIPT]) {
+    const { tokens } = parse(script, { tokens: true });
+    assert.ok(!tokens!.some(token => token.type.label === "?."));
+  }
+});
 
 test("server handoff works when WebKit provides streams but lacks TextEncoderStream", async () => {
   const context = createContext({ TextEncoder, TransformStream, ReadableStream });

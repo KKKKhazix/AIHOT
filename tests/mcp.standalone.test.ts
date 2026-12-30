@@ -1,7 +1,7 @@
 import "./setup.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import Fastify from "fastify";
+import Fastify, { type InjectOptions } from "fastify";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { McpServer } from "@modelcontextprotocol/server";
 import { MCP_TOOLS, mcpToolName } from "@aihot/contracts/mcp";
@@ -141,7 +141,78 @@ test("MCP handles concurrent legacy and modern initialize, discover and tools/li
     });
     assert.equal(modernInitHeader.statusCode, 400, modernInitHeader.body);
     assert.equal(modernInitHeader.json().error.code, -32020);
+
+    // Malformed initialize params must fall through to the SDK schema check instead of returning cached 200 results.
+    for (const [label, params] of [
+      ["bad-capabilities", { protocolVersion: "2025-03-26", capabilities: { roots: "bad" }, clientInfo: { name: "bad", version: "1.0.0" } }],
+      ["bad-client-info", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "bad", version: "1.0.0", websiteUrl: 123 } }],
+    ] as const) {
+      const res = await app.inject({
+        method: "POST", url: "/api/mcp",
+        headers: { host: "localhost", "content-type": "application/json", accept: "application/json, text/event-stream" },
+        payload: { jsonrpc: "2.0", id: label, method: "initialize", params },
+      });
+      const body = res.headers["content-type"]?.startsWith("text/event-stream")
+        ? JSON.parse(res.body.split("\n").find((line) => line.startsWith("data: "))!.slice(6))
+        : res.json();
+      assert.equal(body.id, label);
+      assert.ok(body.error && !body.result, `${label}: ${res.body}`);
+    }
   } finally {
+    await app.close();
+  }
+});
+
+test("stateless MCP rejects unsupported HTTP methods with Allow: POST, OPTIONS before body parsing or exit accounting", async () => {
+  const served: string[] = [];
+  installModules([{ name: "mcp-method-check", on: { exitServed: (exit) => { served.push(exit); } } }]);
+  const app = Fastify();
+  registerMcp(app);
+  try {
+    const preflight = await app.inject({
+      method: "OPTIONS", url: "/api/mcp",
+      headers: { host: "localhost", origin: "http://localhost:3000" },
+    });
+    assert.equal(preflight.statusCode, 204);
+    assert.equal(preflight.headers.allow, "POST, OPTIONS");
+    assert.equal(preflight.headers["access-control-allow-methods"], "POST, GET, DELETE, OPTIONS");
+
+    for (const method of ["GET", "HEAD", "DELETE", "PUT", "PATCH", "TRACE"] as const) {
+      const injectMethod = method as InjectOptions["method"];
+      const res = await app.inject({
+        method: injectMethod, url: "/api/mcp",
+        headers: {
+          host: "localhost",
+          origin: "http://localhost:3000",
+          ...(method === "PUT" || method === "PATCH" ? { "content-type": "text/plain" } : {}),
+        },
+        ...(method === "PUT" || method === "PATCH" ? { payload: "{" } : {}),
+      });
+      assert.equal(res.statusCode, 405, `${method}: ${res.body}`);
+      assert.equal(res.headers.allow, "POST, OPTIONS", method);
+      assert.equal(res.headers["cache-control"], "no-store", method);
+      assert.equal(res.headers["access-control-allow-origin"], "http://localhost:3000", method);
+      if (method === "HEAD") {
+        assert.equal(res.body, "");
+      } else {
+        assert.deepEqual(res.json(), { jsonrpc: "2.0", error: { code: -32000, message: "Method not allowed." }, id: null });
+      }
+
+      const badHost = await app.inject({ method: injectMethod, url: "/api/mcp", headers: { host: "evil.invalid" } });
+      assert.equal(badHost.statusCode, 421, `${method} bad host`);
+      const badOrigin = await app.inject({ method: injectMethod, url: "/api/mcp", headers: { host: "localhost", origin: "https://evil.invalid" } });
+      assert.equal(badOrigin.statusCode, 403, `${method} bad origin`);
+    }
+    const malformedPut = await app.inject({
+      method: "PUT", url: "/api/mcp",
+      headers: { host: "localhost", origin: "http://localhost:3000", "content-type": "application/json" },
+      payload: "{",
+    });
+    assert.equal(malformedPut.statusCode, 405, malformedPut.body);
+    assert.equal(malformedPut.headers.allow, "POST, OPTIONS");
+    assert.deepEqual(served, [], "405 responses must not be counted as served MCP traffic");
+  } finally {
+    installModules([]);
     await app.close();
   }
 });

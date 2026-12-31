@@ -69,7 +69,7 @@ export default function ReportDetailPage() {
   const locale = useLocale();
   return (
     <ReportLayout kind={report.kind} groups={archiveGroups(report.kind, index, locale)} report={report} today={today} outline={reportOutline(report, locale)}>
-      <ReportPaper report={report} index={index} issueTitle={title} />
+      <ReportPaper today={today} report={report} index={index} issueTitle={title} />
     </ReportLayout>
   );
 }

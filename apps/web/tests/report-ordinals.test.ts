@@ -94,10 +94,12 @@ test("a day of another Beijing year carries its year in the phone chip and the p
   const days = ["2027-01-02", "2027-01-01", "2026-12-31"].map((key, i) => ({ key, issueNumber: 402 - i }));
   const chips = recentIssues("daily", archiveGroups("daily", days, "zh"), "2027-01-02", "zh");
   assert.deepEqual(chips.map((c) => c.label), ["今天", "1月1日", "2026年12月31日"]);
-  const endOfYear = Date.parse("2026-12-31T23:30:00+08:00");
+  const endOfYear = "2026-12-31";
   assert.equal(neighbourLabel("daily", "2026-12-30", "prev", endOfYear), "前一日 · 12月30日");
   assert.equal(neighbourLabel("daily", "2027-01-01", "prev", endOfYear), "前一日 · 2027年1月1日");
-  const newYear = Date.parse("2027-01-01T08:00:00+08:00");
+  assert.equal(neighbourLabel("daily", "2026-12-30", "prev", endOfYear, "en"), "Previous · Dec 30");
+  const newYear = "2027-01-01";
+  assert.equal(neighbourLabel("daily", "2026-12-30", "prev", newYear, "en"), "Previous · Dec 30, 2026");
   assert.equal(neighbourLabel("daily", "2026-12-31", "prev", newYear), "前一日 · 2026年12月31日");
   assert.equal(neighbourLabel("daily", "2027-01-02", "next", newYear), "后一日 · 1月2日");
 });

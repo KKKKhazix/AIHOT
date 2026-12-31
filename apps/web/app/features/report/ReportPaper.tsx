@@ -23,7 +23,8 @@ import { Nameplate } from "./Nameplate";
 import { IssueDots } from "./IssueDots";
 import { ReportShare } from "./ReportShare";
 import { Picture } from "../../components/ui/Picture";
-import { formatCount, monthDay } from "../../lib/format.ts";
+import { monthDay, monthDayEn } from "@aihot/contracts/time";
+import { formatCount } from "../../lib/format.ts";
 import { EDITION, MOTTO, dailyWindowLabel, dateLine, dateMark, headline, kindName, metricItems, neighbourLabel, reportPath, shortDay } from "./format";
 import { Link } from "../../lib/link";
 import { L, translator, useLocale, useT, type Locale } from "../../lib/i18n";
@@ -164,10 +165,14 @@ function Coverage({ c }: { c: ReportCitation }) {
   );
 }
 
+// Cached HTML may reach the browser in a different Beijing year. Keep the loader’s date.
+const ReportDay = createContext<string | undefined>(undefined);
+
 /** The mark of an entry an earlier daily covered: this one carries what is new. */
 function FollowUp({ day, className }: { day: string; className?: string }) {
   const t = useT();
-  return <Badge className={className} title={t(`${monthDay(day)}的日报报道过这件事，这里是新进展`, `The ${monthDay(day, undefined, "en")} issue covered this story; here's what's new`)}>{t("跟进", "Update")}</Badge>;
+  const today = useContext(ReportDay);
+  return <Badge className={className} title={t(`${monthDay(day, today)}的日报报道过这件事，这里是新进展`, `The ${monthDayEn(day, today)} issue covered this story; here's what's new`)}>{t("跟进", "Update")}</Badge>;
 }
 
 /** One story: source, headline, at most four lines of summary, and the original at the foot. */
@@ -457,6 +462,7 @@ const COLUMNS = "@[760px]:columns-2 @[760px]:gap-x-12 @[760px]:[column-rule:1px_
 
 /** Issues change through these links, never by a sideways swipe: on iOS that would fight the edge swipe back. */
 function Neighbours({ report, index }: { report: ReportDetail; index: ReportNavigationEntry[] }) {
+  const today = useContext(ReportDay);
   const locale = useLocale();
   const t = useT();
   const titleOf = (key: string) => index.find((e) => e.key === key)?.title ?? `${withSubject(kindName(report.kind, locale))} · ${key}`;
@@ -467,7 +473,7 @@ function Neighbours({ report, index }: { report: ReportDetail; index: ReportNavi
       {report.prev ? (
         <Link to={reportPath(report.kind, report.prev)} className={`${cell} pr-5 @[880px]:pr-10`}>
           <span className="inline-flex items-center gap-1 text-ui-caption text-ink-4">
-            <IconArrowLeft size={13} /> {neighbourLabel(report.kind, report.prev, "prev", undefined, locale)}
+            <IconArrowLeft size={13} /> {neighbourLabel(report.kind, report.prev, "prev", today, locale)}
           </span>
           <span className={title}>{titleOf(report.prev)}</span>
         </Link>
@@ -477,7 +483,7 @@ function Neighbours({ report, index }: { report: ReportDetail; index: ReportNavi
       {report.next ? (
         <Link to={reportPath(report.kind, report.next)} className={`${cell} items-end border-l border-line pl-5 text-right @[880px]:pl-10`}>
           <span className="inline-flex items-center gap-1 text-ui-caption text-ink-4">
-            {neighbourLabel(report.kind, report.next, "next", undefined, locale)} <IconArrowRight size={13} />
+            {neighbourLabel(report.kind, report.next, "next", today, locale)} <IconArrowRight size={13} />
           </span>
           <span className={title}>{titleOf(report.next)}</span>
         </Link>
@@ -524,7 +530,7 @@ export function reportOutline(report: ReportDetail, locale: Locale): OutlineEntr
   ];
 }
 
-export function ReportPaper({ report, index, issueTitle }: { report: ReportDetail; issueTitle?: string; index: ReportNavigationEntry[] }) {
+export function ReportPaper({ report, index, issueTitle, today }: { today: string; report: ReportDetail; issueTitle?: string; index: ReportNavigationEntry[] }) {
   const locale = useLocale();
   const t = useT();
   const daily = report.kind === "daily";
@@ -542,6 +548,7 @@ export function ReportPaper({ report, index, issueTitle }: { report: ReportDetai
   const runs = linkMentions(slots.map(([, text]) => text), report.mentions);
   const linked = new Map(slots.map(([slot], i) => [slot, runs[i]]));
   return (
+    <ReportDay.Provider value={today}>
     <Linked.Provider value={linked}>
     <article className="@container [overflow-wrap:anywhere]">
       <Masthead report={report} index={index} quiet={quiet} issueTitle={issueTitle} />
@@ -609,5 +616,6 @@ export function ReportPaper({ report, index, issueTitle }: { report: ReportDetai
       </footer>
     </article>
     </Linked.Provider>
+    </ReportDay.Provider>
   );
 }

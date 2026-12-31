@@ -251,6 +251,17 @@
       "definition": "商汤日日新大模型、多模态视觉与算力基础设施的最新发布及业务动向。"
     },
     {
+      "slug": "sandai",
+      "name": "三呆科技",
+      "group": "company",
+      "entityId": "sandai",
+      "aliases": [
+        "三呆科技",
+        "Sand.ai"
+      ],
+      "definition": "三呆科技（Sand.ai）的 MAGI 视频生成模型、推理工具与公司动态。"
+    },
+    {
       "slug": "shengshu",
       "name": "生数科技 / Vidu",
       "group": "company",

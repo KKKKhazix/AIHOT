@@ -121,6 +121,7 @@ export const ENTITIES: Record<string, { name: string; displayTag: string | null;
   meituan: { name: "美团 LongCat", displayTag: null, ownerOnly: true, aliases: ["美团", "Meituan", "LongCat"], orgNames: ["美团", "Meituan", "Meituan LongCat", "美团 LongCat"], otherNames: ["龙猫LongCat（美团）", "龙猫 LongCat"] },
   sensetime: { name: "商汤 SenseTime", displayTag: null, ownerOnly: true, aliases: ["商汤", "商汤科技", "SenseTime"], orgNames: ["商汤科技", "商汤", "SenseTime"] },
   shengshu: { name: "生数科技 / Vidu", displayTag: null, ownerOnly: true, aliases: ["生数科技", "Vidu", "Shengshu"], orgNames: ["生数科技", "Shengshu"] },
+  sandai: { name: "三呆科技", displayTag: null, ownerOnly: true, aliases: ["三呆科技", "Sand.ai"], orgNames: ["三呆科技", "Sand.ai"] },
   kunlun: { name: "昆仑万维", displayTag: null, ownerOnly: true, aliases: ["昆仑万维", "Kunlun", "Skywork"], orgNames: ["昆仑万维", "Kunlun", "天工"], otherNames: ["SkyProduction"] },
   xiaohongshu: { name: "小红书技术", displayTag: null, ownerOnly: true, aliases: ["小红书", "REDtech", "Xiaohongshu"], orgNames: ["小红书", "小红书技术团队", "REDtech"] },
   jingdong: { name: "京东 JoyAI", displayTag: null, ownerOnly: true, aliases: ["京东", "JoyAI"], orgNames: ["京东", "京东科技", "JD.com", "JoyAI"] },

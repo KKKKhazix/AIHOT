@@ -247,9 +247,9 @@ export function metricItems(metrics: Record<string, number>, locale: Locale): Ar
  * "前一日 · 9月25日" / "Previous · Sep 25", "上一期 · 9月8日—14日" / "Previous · Sep 8–14", "下一期 · 7 月" / "Next · July".
  * A day of another year than `now` (Beijing) carries its year.
  */
-export function neighbourLabel(kind: ReportKind, key: string, direction: "prev" | "next", now: number = Date.now(), locale: Locale = "zh"): string {
+export function neighbourLabel(kind: ReportKind, key: string, direction: "prev" | "next", today: string | undefined, locale: Locale = "zh"): string {
   const t = translator(locale);
-  if (kind === "daily") return t(`${direction === "prev" ? "前一日" : "后一日"} · ${monthDay(key, now)}`, `${direction === "prev" ? "Previous" : "Next"} · ${monthDay(key, now, "en")}`);
+  if (kind === "daily") return t(`${direction === "prev" ? "前一日" : "后一日"} · ${engineMonthDay(key, today)}`, `${direction === "prev" ? "Previous" : "Next"} · ${monthDayEn(key, today)}`);
   const which = direction === "prev" ? t("上一期", "Previous") : t("下一期", "Next");
   return kind === "weekly" ? t(`${which} · ${reportDateLabel("weekly", key)}`, `${which} · ${reportDateLabelEn("weekly", key)}`) : t(`${which} · ${Number(key.slice(5, 7))} 月`, `${which} · ${monthEn(key)}`);
 }

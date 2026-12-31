@@ -54,6 +54,7 @@ export const TOPIC_EN: Record<string, { name: string; definition: string }> = {
   kling: { name: "Kling AI", definition: "Kuaishou's Kling video and image generation models, creative controls and product updates." },
   meituan: { name: "Meituan LongCat", definition: "Meituan's LongCat models, open-source releases and AI in local services and delivery." },
   sensetime: { name: "SenseTime", definition: "SenseTime's SenseNova models, multimodal vision systems and AI compute infrastructure." },
+  sandai: { name: "Sand.ai", definition: "Sand.ai’s MAGI video generation models, inference tools and company news." },
   shengshu: { name: "Shengshu / Vidu", definition: "Shengshu Technology's Vidu video generation models, multi-subject workflows and company news." },
   kunlun: { name: "Kunlun / Skywork", definition: "Kunlun Tech's Skywork models, open-source releases and AI music and video products." },
   xiaohongshu: { name: "Xiaohongshu REDtech", definition: "Xiaohongshu's technical releases in open models, multimodal generation and AI search." },
